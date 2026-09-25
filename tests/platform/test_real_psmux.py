@@ -16,6 +16,7 @@ Skips cleanly when psmux is not installed or the platform has no psmux
 support (macOS/Linux, and CI runners without the binary).
 """
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -282,6 +283,11 @@ def test_full_chain_create_attach_in_real_wt_window_teardown(tmp_path):
     assert plat.find_window(title) is None, f"cleanup left window {title!r} open"
 
 
+def _unique_socket() -> str:
+    """A psmux socket name no live fleet server can ever share."""
+    return f"mgtest-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
 def test_attach_to_a_session_that_does_not_exist_exits_non_zero():
     """The picker's failed-attach sweep assumes an attach to a DEAD session
     exits non-zero -- psmux has lied with exit codes before (a bare
@@ -290,7 +296,7 @@ def test_attach_to_a_session_that_does_not_exist_exits_non_zero():
     servers: no `new-session`, no `kill-server`, nothing to tear down."""
     binary = psmux.find_psmux()
     assert binary is not None  # module pytestmark guarantees it
-    sock = f"mgtest-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    sock = _unique_socket()
     result = subprocess.run(
         [binary, "-L", sock, "attach", "-t", f"{sock}-absent"],
         capture_output=True,
@@ -302,3 +308,50 @@ def test_attach_to_a_session_that_does_not_exist_exits_non_zero():
         f"attach to a missing session exited 0; stdout={result.stdout!r}, "
         f"stderr={result.stderr!r}"
     )
+
+
+def test_the_products_bare_attach_to_a_session_that_does_not_exist_exits_non_zero():
+    """The same premise on the argv the product RUNS: the picker's
+    ``_attach_session`` and ``attach_psmux`` both spawn ``psmux -L <sid>
+    attach`` with NO ``-t``. A dead session is a socket with no server --
+    exactly where a bare ``has-session`` lies with rc 0 and where psmux may
+    start a spare server -- so the test above, which passes ``-t``, cannot
+    speak for this argv. The socket is unique to this run and is killed in
+    ``finally`` whatever happened, then probed with the truthful ``-t`` form
+    (``psmux.has_session``) to prove nothing survived.
+
+    Measured on psmux 3.3.8 (2026-09-25): rc 1, stderr ``psmux: can't find
+    session: 0``, in about 0.2 s, and no server or registry entry left behind.
+    The premise holds for the bare argv too."""
+    binary = psmux.find_psmux()
+    assert binary is not None  # module pytestmark guarantees it
+    sock = _unique_socket()
+    rc: int | None = None
+    observed = "hung past the 20s timeout"
+    try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            result = subprocess.run(
+                [binary, "-L", sock, "attach"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,  # stdout and stderr both PIPE
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            rc = result.returncode
+            observed = f"rc={rc} stdout={result.stdout!r} stderr={result.stderr!r}"
+    finally:
+        # Only ever this run's own socket. rc ignored: with no server there is
+        # nothing to kill, and that is the expected case.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(
+                [binary, "-L", sock, "kill-server"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        survived = psmux.has_session(sock, psmux=binary, timeout=10)
+    assert not survived, f"cleanup left a server on {sock!r} ({observed})"
+    assert rc is not None, f"bare attach to a dead session {observed}"
+    assert rc != 0, f"bare attach to a dead session exited 0: {observed}"
