@@ -32,6 +32,12 @@ import pytest
 
 from magent import procs, psmux
 
+# BY VALUE, at collection: tests/unit/conftest.py makes the module attribute
+# inert for every unit test, and the tests below are about the real body.
+from magent.upload_server import (
+    _supervise_psmux_priority as _real_supervise_psmux_priority,
+)
+
 
 class _Fleet:
     """A fake machine: image name -> pid -> priority class."""
@@ -439,8 +445,6 @@ class TestTheThreeOwnersAllCallTheOneSeam:
     def test_serve_supervises_the_priority_too(self, monkeypatch):
         import threading
 
-        from magent import upload_server
-
         calls: list[int] = []
         stop = threading.Event()
 
@@ -451,15 +455,13 @@ class TestTheThreeOwnersAllCallTheOneSeam:
 
         monkeypatch.setattr(psmux, "boost_priority", _boost)
 
-        upload_server._supervise_psmux_priority(stop, interval=0.01)
+        _real_supervise_psmux_priority(stop, interval=0.01)
 
         assert calls == [1]
 
     @pytest.mark.skipif(sys.platform != "win32", reason="the sweep is win32-only")
     def test_a_failing_sweep_never_takes_serve_down(self, monkeypatch, caplog):
         import threading
-
-        from magent import upload_server
 
         stop = threading.Event()
 
@@ -470,7 +472,7 @@ class TestTheThreeOwnersAllCallTheOneSeam:
         monkeypatch.setattr(psmux, "boost_priority", boom)
 
         with caplog.at_level("ERROR", logger="magent.launch"):
-            upload_server._supervise_psmux_priority(stop, interval=0.01)
+            _real_supervise_psmux_priority(stop, interval=0.01)
 
         assert "psmux boost" in caplog.text
 
@@ -478,14 +480,12 @@ class TestTheThreeOwnersAllCallTheOneSeam:
     def test_off_windows_serve_does_not_even_spin_a_loop(self, monkeypatch):
         import threading
 
-        from magent import upload_server
-
         monkeypatch.setattr(
             psmux, "boost_priority", lambda: pytest.fail("swept off Windows")
         )
 
         # Returns immediately on a never-set event: no loop, no wait.
-        upload_server._supervise_psmux_priority(threading.Event(), interval=999)
+        _real_supervise_psmux_priority(threading.Event(), interval=999)
 
     def test_serve_starts_the_supervisor_thread(self, monkeypatch):
         """End of the wiring: run_server really spins this thread up."""

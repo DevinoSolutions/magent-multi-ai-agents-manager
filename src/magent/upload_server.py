@@ -690,6 +690,10 @@ def _discover_sessions(config_path: str | None) -> list[dict[str, object]]:
 # snapshot stale at twice that (nodes.sessions_stale).
 SESSION_SNAPSHOT_INTERVAL_S = 10.0
 
+# The floor between the END of one supervisor sweep and the start of the next:
+# a sweep slower than the interval must not re-sweep back to back.
+SNAPSHOT_MIN_GAP_S = 1.0
+
 # Set while snapshot writes are failing, so a full disk or a locked file is ONE
 # warning (and one "writing again" line on recovery), not one per sweep. An
 # Event, not a module global: set/clear/is_set need no `global` statement, and
@@ -1585,9 +1589,16 @@ def _supervise_session_snapshot(
     file), then one every ``interval`` measured START to start, so a slow sweep
     does not stretch the cadence -- the picker calls a snapshot stale after two
     intervals, and a start-to-end pause would push a 15 s sweep past that on
-    every cycle. A failed sweep is ONE exception-level line (Sentry) per
-    failure streak and another try next interval; nothing here may take down
-    the server it rides on.
+    every cycle. The one exception is a sweep that outlasts the interval: the
+    next starts ``SNAPSHOT_MIN_GAP_S`` after it ends, not at once, so an
+    already-loaded host is not swept at 100% duty with ``_sessions_lock`` held
+    almost continuously. A failed sweep is ONE exception-level line (Sentry)
+    per failure streak and another try next interval; nothing here may take
+    down the server it rides on.
+
+    The request cache's TTL equals this cadence, so a supervisor that wakes
+    late can follow a request's own sweep with a redundant one. That duplicate
+    psmux load is accepted.
     """
     log = get_logger("upload")
     failing = False
@@ -1603,7 +1614,8 @@ def _supervise_session_snapshot(
             if failing:
                 log.info("session snapshot: sweeping again")
             failing = False
-        if stop_event.wait(max(0.0, interval - (time.monotonic() - started))):
+        elapsed = time.monotonic() - started
+        if stop_event.wait(max(SNAPSHOT_MIN_GAP_S, interval - elapsed)):
             return
 
 

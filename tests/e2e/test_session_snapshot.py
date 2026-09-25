@@ -175,12 +175,21 @@ def test_serve_writes_the_live_sessions_and_keeps_rewriting_them(tmp_path):
         text=True,
         env=_child_env(home, bin_dir),
     )
+    # The budget CLAMPS every stage (tests/e2e/_pty.py's Budget, in two lines)
+    # rather than being checked at the end, where the stages' own bounds made
+    # it vacuous: no stage may wait past the whole test's allowance.
+    deadline = began + _BUDGET_S
     first = second = None
     try:
-        first = _await_snapshot(snapshot, proc, until=time.monotonic() + window)
+        first = _await_snapshot(
+            snapshot, proc, until=min(time.monotonic() + window, deadline)
+        )
         if first is not None:
             second = _await_snapshot(
-                snapshot, proc, until=time.monotonic() + window, newer_than=first["ts"]
+                snapshot,
+                proc,
+                until=min(time.monotonic() + window, deadline),
+                newer_than=first["ts"],
             )
     finally:
         if proc.poll() is None:
@@ -191,4 +200,3 @@ def test_serve_writes_the_live_sessions_and_keeps_rewriting_them(tmp_path):
     assert first is not None, f"serve wrote no snapshot within {window}s{diag}"
     assert first["sessions"] == [psmux.session_name(up_title)], diag
     assert second is not None, f"serve never rewrote the snapshot{diag}"
-    assert time.monotonic() - began < _BUDGET_S

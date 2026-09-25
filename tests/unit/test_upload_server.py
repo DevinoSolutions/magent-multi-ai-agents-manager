@@ -18,6 +18,16 @@ from magent.upload_server import (
     _parse_multipart,
 )
 
+# BY VALUE, at collection: tests/unit/conftest.py makes the module attribute
+# inert for every test (a real one outlived its HOME redirect), and the tests
+# below that are about the supervisor's own body must still reach the real one.
+from magent.upload_server import (
+    _supervise_psmux_priority as _real_supervise_psmux_priority,
+)
+from magent.upload_server import (
+    _supervise_session_snapshot as _real_supervise_session_snapshot,
+)
+
 
 class TestBuildHtml:
     def test_renders_sessions(self):
@@ -1448,6 +1458,9 @@ class TestBindAddresses:
         monkeypatch.setattr(
             mod, "_supervise_hotkey", lambda url, stop, **kw: supervised.append(url)
         )
+        # ...and the session snapshot, whose never-joined thread would sweep
+        # the REAL fleet into the real ~/.magent once teardown restored HOME.
+        monkeypatch.setattr(mod, "_supervise_session_snapshot", lambda stop, **kw: None)
 
         with pytest.raises(KeyboardInterrupt):
             mod.run_server(port=0)
@@ -1535,6 +1548,8 @@ class TestCrashVisibility:
         monkeypatch.setattr(mod, "_NoFqdnHTTPServer", self._fake_server(fail))
         # Never install a system-wide keyboard hook from a unit test.
         monkeypatch.setattr(mod, "_supervise_hotkey", lambda url, stop, **kw: None)
+        # Never sweep the real fleet from a thread that outlives the test.
+        monkeypatch.setattr(mod, "_supervise_session_snapshot", lambda stop, **kw: None)
         mod.run_server(port=0)
 
     def test_a_clean_stop_logs_one_line_naming_the_reason(
@@ -1969,7 +1984,7 @@ class TestServeKeepsTheSnapshotFresh:
         monkeypatch.setattr(upload_server, "_refresh_sessions", lambda: calls.append(1))
         stop = threading.Event()
         stop.set()
-        upload_server._supervise_session_snapshot(stop, interval=60.0)
+        _real_supervise_session_snapshot(stop, interval=60.0)
         assert calls == [1]
 
     def test_it_sweeps_again_every_interval(self, monkeypatch):
@@ -1982,7 +1997,9 @@ class TestServeKeepsTheSnapshotFresh:
                 stop.set()
 
         monkeypatch.setattr(upload_server, "_refresh_sessions", _sweep)
-        upload_server._supervise_session_snapshot(stop, interval=0.0)
+        # The floor is pinned on its own below; here it would only add seconds.
+        monkeypatch.setattr(upload_server, "SNAPSHOT_MIN_GAP_S", 0.0)
+        _real_supervise_session_snapshot(stop, interval=0.0)
         assert len(calls) == 3
 
     def test_the_interval_runs_from_sweep_start_to_sweep_start(self, monkeypatch):
@@ -1994,11 +2011,15 @@ class TestServeKeepsTheSnapshotFresh:
                 return True
 
         monkeypatch.setattr(upload_server, "_refresh_sessions", lambda: time.sleep(0.2))
-        upload_server._supervise_session_snapshot(_Stop(), interval=10.0)
+        _real_supervise_session_snapshot(_Stop(), interval=10.0)
         assert len(waits) == 1
         assert 9.0 < waits[0] <= 9.8
 
-    def test_a_sweep_longer_than_the_interval_goes_again_at_once(self, monkeypatch):
+    def test_a_sweep_longer_than_the_interval_goes_again_after_the_minimum_gap(
+        self, monkeypatch
+    ):
+        # Not at once: back-to-back sweeps on an already-loaded host would hold
+        # _sessions_lock almost continuously.
         waits: list[float | None] = []
 
         class _Stop(threading.Event):
@@ -2009,8 +2030,8 @@ class TestServeKeepsTheSnapshotFresh:
         monkeypatch.setattr(
             upload_server, "_refresh_sessions", lambda: time.sleep(0.05)
         )
-        upload_server._supervise_session_snapshot(_Stop(), interval=0.01)
-        assert waits == [0.0]
+        _real_supervise_session_snapshot(_Stop(), interval=0.01)
+        assert waits == [1.0]
 
     def test_a_failing_sweep_is_logged_once_per_streak_and_retried(
         self, monkeypatch, caplog
@@ -2022,19 +2043,24 @@ class TestServeKeepsTheSnapshotFresh:
             calls.append(1)
             if len(calls) <= 2:
                 raise RuntimeError("psmux exploded")
-            stop.set()
+            if len(calls) == 4:  # a SECOND streak, after the recovery
+                stop.set()
+                raise RuntimeError("psmux exploded again")
 
         monkeypatch.setattr(upload_server, "_refresh_sessions", _sweep)
+        monkeypatch.setattr(upload_server, "SNAPSHOT_MIN_GAP_S", 0.0)
         with caplog.at_level(logging.INFO, logger="magent.upload"):
-            upload_server._supervise_session_snapshot(stop, interval=0.0)
-        assert len(calls) == 3
+            _real_supervise_session_snapshot(stop, interval=0.0)
+        assert len(calls) == 4
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(errors) == 1
-        assert "session snapshot" in errors[0].getMessage()
+        # One line per streak: the two back-to-back failures share one, and the
+        # recovery re-arms it so the failure after it logs again.
+        assert len(errors) == 2
+        assert all("session snapshot" in e.getMessage() for e in errors)
         assert "session snapshot: sweeping again" in caplog.text
 
     def test_serve_starts_the_supervisor_and_stops_it_on_exit(self, monkeypatch):
-        started: list[tuple[object, tuple[object, ...]]] = []
+        started: list[tuple[object, tuple[object, ...], bool]] = []
         real_thread = threading.Thread
 
         class _Recording(real_thread):
@@ -2045,7 +2071,7 @@ class TestServeKeepsTheSnapshotFresh:
                 self.recorded = (target, tuple(kwargs.get("args", ())))
 
             def start(self) -> None:
-                started.append(self.recorded)
+                started.append((*self.recorded, self.daemon))
 
         monkeypatch.setattr(upload_server.threading, "Thread", _Recording)
         monkeypatch.setattr(upload_server, "_bind_addresses", lambda _h: ["127.0.0.1"])
@@ -2066,9 +2092,58 @@ class TestServeKeepsTheSnapshotFresh:
         monkeypatch.setattr(upload_server, "_NoFqdnHTTPServer", _FakeServer)
         with pytest.raises(KeyboardInterrupt):
             upload_server.run_server(port=0)
-        (args,) = [
-            a for t, a in started if t is upload_server._supervise_session_snapshot
+        ((args, daemon),) = [
+            (a, d)
+            for t, a, d in started
+            if t is upload_server._supervise_session_snapshot
         ]
         stop = args[0]
         assert isinstance(stop, threading.Event)
         assert stop.is_set()
+        # A daemon thread, so a sweep in flight can never hold serve's process
+        # open after the accept loop has gone.
+        assert daemon is True
+
+
+class TestNoUnitTestLetsARealSupervisorOutliveItsHome:
+    """tests/unit/conftest.py makes serve's never-joined supervisors inert for
+    every unit test. The proof: a real ``run_server`` that stubs NOTHING but
+    the accept loop starts no thread whose target is a real supervisor body.
+    Deterministic -- the threads are recorded, never run, so no sleep sits in
+    the assertion path."""
+
+    def test_run_server_starts_no_real_sweeping_supervisor(self, monkeypatch):
+        targets: list[object] = []
+        real_thread = threading.Thread
+
+        class _Recording(real_thread):
+            def __init__(self, *args, target=None, **kwargs) -> None:
+                super().__init__(*args, target=target, **kwargs)
+                self.recorded_target = target
+
+            def start(self) -> None:
+                targets.append(self.recorded_target)
+
+        monkeypatch.setattr(upload_server.threading, "Thread", _Recording)
+        monkeypatch.setattr(upload_server, "_bind_addresses", lambda _h: ["127.0.0.1"])
+
+        class _FakeServer:
+            def __init__(self, addr, _handler) -> None:
+                self.server_address = addr
+
+            def serve_forever(self) -> None:
+                raise KeyboardInterrupt
+
+            def server_close(self) -> None:
+                return None
+
+        monkeypatch.setattr(upload_server, "_NoFqdnHTTPServer", _FakeServer)
+        with pytest.raises(KeyboardInterrupt):
+            upload_server.run_server(port=0)
+
+        # run_server did reach the supervisors' wiring...
+        assert upload_server._supervise_session_snapshot in targets
+        assert upload_server._supervise_psmux_priority in targets
+        # ...and every one it would have started is the inert stand-in.
+        assert _real_supervise_session_snapshot not in targets
+        assert _real_supervise_psmux_priority not in targets
