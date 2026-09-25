@@ -448,7 +448,8 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
     while True:
         # Re-listed every redraw: sessions created or killed while the picker
         # was attached elsewhere show up within one snapshot interval, or at
-        # once on a live paint.
+        # once on a live paint. `force_live` is overloaded -- `r` and a failed
+        # attach both set it -- and is consumed here, so it forces ONE paint.
         live, force_live = force_live, False
         listing = _list_sessions(
             candidates, _sweep, live=live, interval_s=nodes.SESSION_SNAPSHOT_INTERVAL_S

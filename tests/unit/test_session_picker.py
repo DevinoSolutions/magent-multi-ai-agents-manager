@@ -668,6 +668,13 @@ class TestASnapshotMustCoverThePickersConfig:
         assert hints == [session_picker._UNCOVERED_HINT, None]
         assert session_picker._SERVE_HINT not in hints
 
+    def test_coverage_is_by_exact_session_id_not_substring(self, drive_picker):
+        # serve probed `api-v2`, not `api`: a name containing ours is not ours.
+        _write_snapshot(["api-v2", "web"], swept=["api-v2", "web"])
+        run = drive_picker(["api", "web"], ["api", "web"], "q")
+        assert run.events == ["sweep", "paint"]
+        assert run.paints[0]["hint"] == session_picker._UNCOVERED_HINT
+
     def test_a_snapshot_that_probed_every_candidate_is_trusted(self, drive_picker):
         # docs was probed and found dead: not listed, and no sweep.
         _write_snapshot(["api", "web"], swept=["api", "web", "docs", "other"])
