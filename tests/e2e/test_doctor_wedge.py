@@ -183,6 +183,9 @@ class _Run:
         env = {
             k: v for k, v in os.environ.items() if not k.upper().startswith("MAGENT_")
         }
+        env["MAGENT_PSMUX_BOOST"] = "0"
+        env["MAGENT_NODE_SYNC"] = "0"
+        env["MAGENT_MCP_RELAY"] = "0"
         home_s = str(self.home)
         drive, tail = os.path.splitdrive(home_s)
         env["USERPROFILE"] = home_s

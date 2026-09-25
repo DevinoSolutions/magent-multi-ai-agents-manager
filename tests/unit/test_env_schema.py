@@ -618,6 +618,33 @@ class TestNodeSync:
         assert MagentEnv(_env_file=None).node_sync is False
 
 
+class TestMcpRelay:
+    """MAGENT_MCP_RELAY -- may `magent serve` relay MCP servers to nodes?"""
+
+    def test_the_default_outside_the_suite_is_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_magent_env(monkeypatch)
+        assert MagentEnv(_env_file=None).mcp_relay is True
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [("1", True), ("true", True), ("0", False), ("false", False)],
+    )
+    def test_bool_spellings(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool
+    ) -> None:
+        _clear_magent_env(monkeypatch)
+        monkeypatch.setenv("MAGENT_MCP_RELAY", raw)
+        assert MagentEnv(_env_file=None).mcp_relay is expected
+
+    def test_a_non_bool_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _clear_magent_env(monkeypatch)
+        monkeypatch.setenv("MAGENT_MCP_RELAY", "maybe")
+        with pytest.raises(ValidationError):
+            MagentEnv(_env_file=None)
+
+
 class TestLocalUsername:
     """The login name a node falls back to when settings.nodes.<nick>.user is
     absent. The OS sets it; nobody configures it."""

@@ -3,36 +3,23 @@ with the relay on would drive the developer's REAL stealthy CLI."""
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
-
 from magent import env as env_mod
-
-_TESTS = Path(__file__).resolve().parents[1]
-# Files that are ABOUT the psmux boost and flip it on purpose.
-_ABOUT_THE_BOOST = {"test_psmux_boost.py"}
-_BOOST_PIN = re.compile(r"MAGENT_PSMUX_BOOST\"\]?\s*(?:=|,)\s*\"0\"")
-_RELAY_PIN = re.compile(r"MAGENT_MCP_RELAY\"\]?\s*(?:=|,)\s*\"0\"")
+from tests.unit import _env_pin_scan
 
 
 class TestTheRelayIsOffUnderTest:
     def test_the_suite_pins_the_relay_off(self):
-        assert env_mod.MagentEnv().mcp_relay is False
+        assert env_mod.get_env().mcp_relay is False
 
-    def test_the_default_outside_the_suite_is_on(self, monkeypatch):
-        monkeypatch.delenv("MAGENT_MCP_RELAY", raising=False)
-        assert env_mod.MagentEnv().mcp_relay is True
-
-    def test_every_child_env_that_pins_the_boost_pins_the_relay(self):
-        missing = []
-        for path in sorted(_TESTS.rglob("*.py")):
-            if path.name in _ABOUT_THE_BOOST or path.name == Path(__file__).name:
-                continue
-            text = path.read_text(encoding="utf-8")
-            boost = len(_BOOST_PIN.findall(text))
-            if boost and len(_RELAY_PIN.findall(text)) < boost:
-                missing.append(str(path.relative_to(_TESTS)))
-        assert missing == [], (
-            "set MAGENT_MCP_RELAY=0 next to MAGENT_PSMUX_BOOST=0 in: "
-            + ", ".join(missing)
+    def test_every_boost_pin_is_followed_by_its_relay_twin(self):
+        result = _env_pin_scan.scan("MAGENT_MCP_RELAY")
+        assert _env_pin_scan.missing_sentinels(result) == [], (
+            "these files should carry an explicit-env boost pin -- has the "
+            "pin's shape drifted, or was a file removed?"
+        )
+        assert result.violations == (), (
+            "these boost pins are not followed, two lines down (after the "
+            "node-sync pin), by a MAGENT_MCP_RELAY off pin of the same shape "
+            "(a real serve there would drive the real stealthy CLI): "
+            + ", ".join(result.violations)
         )

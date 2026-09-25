@@ -68,6 +68,9 @@ def _env() -> dict[str, str]:
         # below are the whole test.
         and k.upper() not in ("PYTHONPATH", "PYTHONHOME", "COLUMNS", "LINES")
     }
+    env["MAGENT_PSMUX_BOOST"] = "0"
+    env["MAGENT_NODE_SYNC"] = "0"
+    env["MAGENT_MCP_RELAY"] = "0"
     env["NO_COLOR"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
