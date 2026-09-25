@@ -335,6 +335,7 @@ def test_healthy_upload_lands_real_file_and_injects_into_live_session(serve):
 
 
 def test_oversized_body_gets_real_413_envelope_not_a_reset(serve):
+    from magent.sessions import upload_limit_text
     from magent.upload_server import MAX_UPLOAD_BYTES
 
     body = b"x" * (MAX_UPLOAD_BYTES + 1)  # honest Content-Length, really sent
@@ -354,7 +355,11 @@ def test_oversized_body_gets_real_413_envelope_not_a_reset(serve):
         conn.close()
 
     assert resp.status == 413
-    assert json.loads(raw) == {"ok": False, "error": "File too large"}
+    # The refusal names the limit, so a phone user knows what to send instead.
+    assert json.loads(raw) == {
+        "ok": False,
+        "error": f"File too large - {upload_limit_text(MAX_UPLOAD_BYTES)} limit",
+    }
 
 
 def test_garbage_content_length_gets_real_400_envelope(serve):

@@ -236,6 +236,7 @@ def test_installed_serve_answers_health(serve):
 
 
 def test_installed_serve_rejects_oversized_with_413_envelope(serve):
+    from magent.sessions import upload_limit_text
     from magent.upload_server import MAX_UPLOAD_BYTES
 
     body = b"x" * (MAX_UPLOAD_BYTES + 1)  # honest Content-Length, really sent
@@ -255,4 +256,8 @@ def test_installed_serve_rejects_oversized_with_413_envelope(serve):
         conn.close()
 
     assert resp.status == 413
-    assert json.loads(raw) == {"ok": False, "error": "File too large"}
+    # The refusal names the limit, so a phone user knows what to send instead.
+    assert json.loads(raw) == {
+        "ok": False,
+        "error": f"File too large - {upload_limit_text(MAX_UPLOAD_BYTES)} limit",
+    }

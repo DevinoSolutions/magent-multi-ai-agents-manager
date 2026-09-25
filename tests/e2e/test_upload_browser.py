@@ -532,9 +532,54 @@ def test_clipboard_paste_upload_confirms_and_lands_byte_identical(
     assert landed, f"no file landed in {serve.uploads_dir}"
     assert len(landed) == 1, f"expected exactly one upload, got {landed}"
     assert landed[0].read_bytes() == expected, "pasted bytes differ on disk"
-    assert "paste-" in landed[0].name and landed[0].name.endswith(".png"), landed[
-        0
-    ].name
+    # The browser named the pasted file, so it keeps THAT name; only a
+    # nameless blob gets a generated paste-<ts> one.
+    assert landed[0].name.endswith("_clip.png"), landed[0].name
+
+
+def test_a_pasted_non_image_file_shows_a_tile_and_lands_byte_identical(
+    serve, page, tmp_path
+):
+    """Any file pastes, not just images: a copied archive stages as a file
+    tile carrying its own name (there is no image to preview), sends through
+    the same confirm step, and lands byte-identical under its original name."""
+    payload = bytes(range(256)) * 16  # binary, every byte value, CR/LF included
+
+    page.goto(serve.url)
+    expect(page).to_have_title("magent upload")
+
+    page.evaluate(
+        """(b64) => {
+          const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+          const dt = new DataTransfer();
+          dt.items.add(new File([bytes], 'notes.zip', {type: 'application/zip'}));
+          window.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt}));
+        }""",
+        base64.b64encode(payload).decode(),
+    )
+
+    # Staged as a FILE: the tile names it, and no image preview is shown.
+    expect(page.locator("#paste-box")).to_be_visible()
+    expect(page.locator("#paste-file")).to_be_visible()
+    expect(page.locator("#paste-name")).to_have_text("notes.zip")
+    expect(page.locator("#paste-img")).to_be_hidden()
+    expect(page.locator("#paste-send")).to_be_disabled()
+
+    page.locator(".pill", has_text=serve.TITLE).click()
+    page.locator("#paste-send").click()
+    expect(page.locator("#paste-send")).to_contain_text("\N{CHECK MARK}")
+    expect(page.locator("#toast")).to_contain_text("notes.zip")
+
+    landed = _wait_until(
+        lambda: (
+            sorted(serve.uploads_dir.glob("*")) if serve.uploads_dir.is_dir() else []
+        ),
+        timeout=10,
+    )
+    assert landed, f"no file landed in {serve.uploads_dir}"
+    assert len(landed) == 1, f"expected exactly one upload, got {landed}"
+    assert landed[0].read_bytes() == payload, "pasted bytes differ on disk"
+    assert landed[0].name.endswith("_notes.zip"), landed[0].name
 
 
 # Every class/text the result surfaces ever took, recorded from inside the page.
