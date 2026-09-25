@@ -406,11 +406,16 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
         resolved[sid] = path if isinstance(path, str) else ""
 
     # One-listing override of the snapshot, consumed by the next listing:
-    # `r` sets it.
+    # `r` sets it, and so does a failed attach. Bound BEFORE the direct-name
+    # attach below so a failure there reaches the first listing.
     force_live = False
 
     def _attach(target: str) -> None:
-        _attach_session(psmux_bin, target, _reset_terminal)
+        # A failed attach may mean the row was a session that died after the
+        # snapshot was taken: never offer it twice from the same snapshot.
+        nonlocal force_live
+        if not _attach_session(psmux_bin, target, _reset_terminal):
+            force_live = True
 
     if name:
         matches = [s for s in candidates if name.lower() in s.lower()]

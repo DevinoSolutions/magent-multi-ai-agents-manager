@@ -819,3 +819,42 @@ class TestRForcesALiveSweep:
         run = drive_picker(["api"], [], "r")
         assert run.events == ["paint", "sweep"]
         assert "No active psmux sessions." in capsys.readouterr().out
+
+
+class TestAFailedAttachForcesALiveSweep:
+    """A row from the snapshot may be a session that died since it was taken:
+    a failed attach must never be offered the same dead row twice."""
+
+    def test_the_paint_after_a_failed_attach_sweeps(self, drive_picker):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(["api", "web"], ["web"], "1", "q", attach_ok=False)
+        assert run.events == ["paint", "attach:api", "sweep", "paint"]
+        assert run.paints[1]["labels"][0] == "web"
+
+    def test_only_the_next_paint_is_forced(self, drive_picker):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(
+            ["api", "web"], ["api", "web"], "1", "1", "q", attach_ok=[False, True]
+        )
+        assert run.events == [
+            "paint",
+            "attach:api",
+            "sweep",
+            "paint",
+            "attach:api",
+            "paint",
+        ]
+
+    def test_a_failed_named_attach_makes_the_first_paint_live(self, drive_picker):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(
+            ["api", "web"], ["api", "web"], "q", name="api", attach_ok=False
+        )
+        assert run.events == ["attach:api", "sweep", "paint"]
+
+    def test_a_failed_focus_attach_makes_the_next_paint_live(self, drive_picker):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(
+            ["api", "web"], ["api", "web"], "q", focus="web", attach_ok=False
+        )
+        assert run.events == ["attach:web", "sweep", "paint"]
