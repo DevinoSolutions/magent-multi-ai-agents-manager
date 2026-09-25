@@ -22,6 +22,25 @@ from magent import agent_state, attention, nodes
 from magent import psmux as psmux_mod
 from magent.cli import picker, session_picker
 
+# What a scripted driver hands back once its script has run out. Never `None`:
+# `None` is a real answer to the picker ("Back"), so an exhausted script that
+# answered `None` would end the picker quietly instead of failing the test.
+_END = object()
+
+
+@pytest.fixture(autouse=True)
+def _snapshot_in_tmp(monkeypatch, tmp_path):
+    """The node mirror, and with it the local session snapshot, lives in tmp.
+
+    `tests/conftest.py::_isolate_magent_home` redirects `nodes.NODES_DIR`
+    through its `_IMPORT_BOUND_PATHS` table, but only CONDITIONALLY: that whole
+    layer is skipped for any test `_keeps_real_home` answers True for (a
+    `real_home` marker, or a directory kept on the real home). This file must
+    not lean on one entry in a table another module owns, under a condition
+    another module decides, so it pins the directory itself: no test here can
+    ever read a real snapshot."""
+    monkeypatch.setattr(nodes, "NODES_DIR", tmp_path / "nodes")
+
 
 class TestPickerSweepIsTheSharedSeam:
     def test_the_picker_sweeps_through_psmux_live_sessions(
@@ -287,7 +306,13 @@ def fake_fleet(monkeypatch, tmp_config):
         def _prompt(text, **kwargs):
             if record_prompt is not None:
                 record_prompt.append(kwargs.get("default"))
-            return next(seq)
+            nxt = next(seq, _END)
+            if nxt is _END:
+                pytest.fail(
+                    f"prompted past the {len(answers)} scripted answers;"
+                    f" attached so far: {attached}"
+                )
+            return nxt
 
         monkeypatch.setattr(session_picker.click, "prompt", _prompt)
         cfg = tmp_config({"projects": [{"path": n} for n in names]})
@@ -321,16 +346,6 @@ class TestPickerLineInputIsUnchanged:
         assert defaults == ["1"]
 
 
-@pytest.fixture(autouse=True)
-def _snapshot_in_tmp(monkeypatch, tmp_path):
-    """The node mirror, and with it the local session snapshot, lives in tmp.
-
-    conftest already redirects `nodes.NODES_DIR` (B's `_IMPORT_BOUND_PATHS`
-    entry). This makes every picker test here independent of that ordering:
-    no test in this file can ever read a real snapshot."""
-    monkeypatch.setattr(nodes, "NODES_DIR", tmp_path / "nodes")
-
-
 @dataclasses.dataclass
 class _PickerRun:
     events: list[str]
@@ -348,7 +363,14 @@ def drive_picker(monkeypatch, tmp_config):
       order).
     - `focus`: handed out by the focus-target file exactly once.
     - `sweep_s`: makes the fake sweep as slow as a loaded host.
-    - `sweep_raises`: turns any sweep into a test failure.
+    - `sweep_raises`: turns any sweep into a test failure. The sweep is still
+      recorded first, and the failure is `pytest.fail` -- a `BaseException`
+      that no `except Exception` in the picker can swallow -- so a pin on
+      `run.events` can tell "never swept" from "swept and the error was eaten".
+
+    Running out of script is a failure, never a quiet default: a paint past
+    the last answer, or an attach past the last outcome, fails the test with
+    the events so far.
 
     Each paint records its row labels and its header inputs."""
 
@@ -368,20 +390,33 @@ def drive_picker(monkeypatch, tmp_config):
         outcomes = list(attach_ok) if isinstance(attach_ok, list) else None
 
         def _sweep(names, psmux=None, **kw):
-            if sweep_raises:
-                raise AssertionError("the picker swept psmux")
             run.events.append("sweep")
+            if sweep_raises:
+                pytest.fail("the picker swept psmux")
             time.sleep(sweep_s)
             return [n for n in names if n in live]
 
         def _attach(_bin, target, _reset):
             run.events.append(f"attach:{target}")
-            return outcomes.pop(0) if outcomes is not None else attach_ok
+            if outcomes is None:
+                return attach_ok
+            if not outcomes:
+                pytest.fail(
+                    f"attached past the {len(attach_ok)} scripted attach"
+                    f" outcomes; events: {run.events}"
+                )
+            return outcomes.pop(0)
 
         def _read_choice(rows, url, **kw):
             run.events.append("paint")
             run.paints.append({"labels": [r.label for r in rows], **kw})
-            return next(replies)
+            nxt = next(replies, _END)
+            if nxt is _END:
+                pytest.fail(
+                    f"painted past the {len(answers)} scripted answers;"
+                    f" events: {run.events}"
+                )
+            return nxt
 
         monkeypatch.setattr(psmux_mod, "find_psmux", lambda: "psmux")
         monkeypatch.setattr(psmux_mod, "live_sessions", _sweep)
@@ -435,4 +470,4 @@ class TestWithoutASnapshotEveryPaintSweeps:
 
     def test_a_named_attach_resolves_from_config_before_any_sweep(self, drive_picker):
         run = drive_picker(["api", "web"], ["api", "web"], "q", name="we")
-        assert run.events[:2] == ["attach:web", "sweep"]
+        assert run.events == ["attach:web", "sweep", "paint"]
