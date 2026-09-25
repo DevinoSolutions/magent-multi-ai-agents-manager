@@ -349,6 +349,19 @@ class TestEligibleProjectsDedupe:
         assert out[0]["tool"] == "claude"
         assert out[0]["path"] == "/a/api"
 
+    def test_a_host_project_is_not_eligible(self):
+        # A remote project's session lives on a machine this psmux cannot
+        # see, so it must never claim a local session id -- only the local
+        # project should come back.
+        cfg = _cfg(
+            [
+                ProjectConfig(path="/a/api", tool="claude"),
+                ProjectConfig(path="/b/web", tool="claude", host="devino-second"),
+            ]
+        )
+        out = psmux.eligible_projects(cfg)
+        assert [p["session"] for p in out] == ["api"]
+
 
 def _config_sessions_of(tmp_path, projects):
     cfg = tmp_path / "magent.config.json"

@@ -291,9 +291,11 @@ def _unique_socket() -> str:
 def test_attach_to_a_session_that_does_not_exist_exits_non_zero():
     """The picker's failed-attach sweep assumes an attach to a DEAD session
     exits non-zero -- psmux has lied with exit codes before (a bare
-    `has-session` exits 0 for a socket with no server). Measured here, on a
-    socket name unique to this run so it can never reach the live fleet's
-    servers: no `new-session`, no `kill-server`, nothing to tear down."""
+    `has-session` exited 0 for a socket with no server on psmux 3.3.6; on
+    3.3.8 it answers rc 1, but the `-t` form stays the probe the product
+    uses regardless). Measured here, on a socket name unique to this run so
+    it can never reach the live fleet's servers: no `new-session`, no
+    `kill-server`, nothing to tear down."""
     binary = psmux.find_psmux()
     assert binary is not None  # module pytestmark guarantees it
     sock = _unique_socket()
@@ -314,9 +316,11 @@ def test_the_products_bare_attach_to_a_session_that_does_not_exist_exits_non_zer
     """The same premise on the argv the product RUNS: the picker's
     ``_attach_session`` and ``attach_psmux`` both spawn ``psmux -L <sid>
     attach`` with NO ``-t``. A dead session is a socket with no server --
-    exactly where a bare ``has-session`` lies with rc 0 and where psmux may
-    start a spare server -- so the test above, which passes ``-t``, cannot
-    speak for this argv. The socket is unique to this run and is killed in
+    exactly where a bare ``has-session`` lied with rc 0 on psmux 3.3.6 (on
+    3.3.8 it answers rc 1, but the ``-t`` form stays the probe the product
+    uses regardless) and where psmux may start a spare server -- so the
+    test above, which passes ``-t``, cannot speak for this argv. The socket
+    is unique to this run and is killed in
     ``finally`` whatever happened, then probed with the truthful ``-t`` form
     (``psmux.has_session``) to prove nothing survived.
 
