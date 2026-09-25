@@ -19,8 +19,8 @@ live only when it is missing or stale, when it never probed one of this
 config's sessions (serve on a smaller config), when the user presses `r`, or
 after an attach failed. So the picker can list a session up to ~20 s after it
 died, or miss one started in that window, while `status` -- which sweeps
-live -- already disagrees. That is acceptable for a LIST and for nothing else: the
-picker only offers rows, a dead row fails at attach (which forces the next
+live -- already disagrees. That is acceptable for a LIST and for nothing else:
+the picker only offers rows, a dead row fails at attach (which forces the next
 paint live), `r` is one key away, and "No active psmux sessions" is only ever
 said on a live answer. Every surface that decides a kill or reports the truth
 (`status`, `down`, the menu, `sessions --json`) stays on the live sweep; this

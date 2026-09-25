@@ -702,6 +702,10 @@ SNAPSHOT_MIN_GAP_S = 1.0
 # every transition happens under _sessions_lock anyway.
 _snapshot_write_failing = threading.Event()
 
+# Set while serve has no psmux binary, so "nothing to snapshot" is ONE info line
+# per streak, not one per sweep. Same Event device as the write streak above.
+_snapshot_no_psmux = threading.Event()
+
 
 def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
     """Sweep once; refresh the request cache and the local session snapshot.
@@ -721,6 +725,10 @@ def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
     The file's ``swept`` is every candidate the sweep probed, live or not:
     serve reads only ITS config, and a picker on a bigger one must be able to
     tell "probed and dead" from "never asked" (``nodes.NodeSessions``).
+
+    With no psmux binary there is nothing to snapshot, so no file is written
+    (one info line per streak) and the picker sees a missing snapshot, not a
+    fresh one that covers none of its sessions; an old file is left to go stale.
     """
     with _sessions_lock:
         probed, sessions = _discover_sessions(UploadHandler.config_path)
@@ -729,6 +737,14 @@ def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
         # lock-free, so a fresh stamp must never be seen with the old list.
         UploadHandler.cached_sessions = sessions
         UploadHandler.sessions_ts = stamp
+        if psmux.find_psmux() is None:
+            if not _snapshot_no_psmux.is_set():
+                get_logger("upload").info(
+                    "session snapshot: psmux not found, not writing"
+                )
+            _snapshot_no_psmux.set()
+            return sessions
+        _snapshot_no_psmux.clear()
         path = nodes.sessions_path(NODE_LOCAL)
         names = list(dict.fromkeys(_sid(s) for s in sessions))
         try:

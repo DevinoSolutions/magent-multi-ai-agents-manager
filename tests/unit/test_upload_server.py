@@ -1797,6 +1797,10 @@ def snapshot_env(monkeypatch, tmp_path):
     monkeypatch.setattr(UploadHandler, "sessions_ts", 0.0)
     monkeypatch.setattr(UploadHandler, "config_path", None)
     monkeypatch.setattr(upload_server, "_snapshot_write_failing", threading.Event())
+    monkeypatch.setattr(upload_server, "_snapshot_no_psmux", threading.Event())
+    # A multiplexer is installed unless a test says otherwise: without one
+    # serve writes no snapshot at all (TestNoPsmuxNoSnapshot).
+    monkeypatch.setattr(upload_server.psmux, "find_psmux", lambda: "psmux")
     return nodes.sessions_path(NODE_LOCAL)
 
 
@@ -1959,6 +1963,37 @@ class TestRefreshWritesTheLocalSnapshot:
             upload_server._refresh_sessions(2.0)
         assert "session snapshot: writing" in caplog.text
         assert nodes.read_sessions(NODE_LOCAL).ts == 2.0
+
+
+class TestNoPsmuxNoSnapshot:
+    """A serve with no multiplexer has nothing to snapshot. Writing an empty
+    ``swept`` with a fresh stamp made the picker call every paint uncovered
+    while still believing serve was on the job, so it never showed its
+    "no fresh snapshot" hint. With no file, the picker sees a missing snapshot
+    and says so."""
+
+    def test_no_psmux_writes_nothing_and_says_so_once(
+        self, snapshot_env, monkeypatch, caplog
+    ):
+        _discovers(monkeypatch)
+        monkeypatch.setattr(upload_server.psmux, "find_psmux", lambda: None)
+        with caplog.at_level(logging.INFO, logger="magent.upload"):
+            upload_server._refresh_sessions(1.0)
+            upload_server._refresh_sessions(2.0)
+        assert not snapshot_env.exists()
+        lines = [
+            r
+            for r in caplog.records
+            if "session snapshot: psmux not found" in r.getMessage()
+        ]
+        assert [r.levelno for r in lines] == [logging.INFO]
+        # The phone page's cache still carries the sweep's (empty) answer.
+        assert UploadHandler.sessions_ts == 2.0
+
+    def test_with_psmux_it_still_writes(self, snapshot_env, monkeypatch):
+        _discovers(monkeypatch, "api")
+        upload_server._refresh_sessions(1.0)
+        assert nodes.read_sessions(NODE_LOCAL).sessions == ("api",)
 
 
 class TestTheRequestCacheSharesTheSweep:
