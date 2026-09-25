@@ -191,6 +191,9 @@ def _isolate_magent_home(request, tmp_path, monkeypatch):
     # that starts a real serve would dial real machines. Off for every tier; the
     # tests that are ABOUT the supervisor set it back to "1".
     monkeypatch.setenv("MAGENT_NODE_SYNC", "0")
+    # ...and the first law of the family: a real serve supervises the Alt+V
+    # listener, a SYSTEM-WIDE keyboard hook no HOME redirect contains (CLAUDE.md).
+    monkeypatch.setenv("MAGENT_HOTKEY_SUPERVISOR", "0")
     log.reset_logging()
     yield
     log.reset_logging()

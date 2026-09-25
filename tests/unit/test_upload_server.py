@@ -1652,6 +1652,13 @@ class TestHotkeySupervisor:
     it, and `status` reported that as a benign default.
     """
 
+    @pytest.fixture(autouse=True)
+    def _supervision_on(self, monkeypatch):
+        # The suite-wide fixture pins MAGENT_HOTKEY_SUPERVISOR=0; these tests
+        # are ABOUT the supervisor, and every hook it could reach is faked.
+        monkeypatch.setenv("MAGENT_HOTKEY_SUPERVISOR", "1")
+        monkeypatch.setattr("magent.env._cached_env", None)
+
     def _mod(self):
         import magent.upload_server as mod
 

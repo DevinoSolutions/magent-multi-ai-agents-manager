@@ -66,6 +66,35 @@ class TestTheRedirectHolds:
             assert not (REAL_MAGENT_DIR / "home-isolation-pin.lock").exists()
 
 
+class TestTheRestoredKillSwitchesHold:
+    """The fixture strips every MAGENT_* var, then puts back the ones whose
+    default would reach past a HOME redirect: a keyboard hook, a detached
+    server, the whole machine's psmux fleet, a desktop hand-off, real ssh
+    dials. Each is pinned here, so dropping one from the fixture goes red."""
+
+    @pytest.mark.parametrize(
+        ("var", "value"),
+        [
+            ("MAGENT_HOTKEY_SUPERVISOR", "0"),
+            ("MAGENT_UPLOAD_SUPERVISOR", "0"),
+            # Boost then sync, adjacent: test_node_sync scans for that pair.
+            ("MAGENT_PSMUX_BOOST", "0"),
+            ("MAGENT_NODE_SYNC", "0"),
+            ("MAGENT_SESSION0_POLICY", "allow"),
+        ],
+    )
+    def test_the_fixture_restores_it(self, var, value):
+        assert os.environ.get(var) == value
+
+    def test_serve_would_not_supervise_a_real_listener(self):
+        # The law through the product's own question, as test_psmux_boost pins
+        # MAGENT_PSMUX_BOOST: a unit test that starts a real serve must not
+        # install the system-wide Alt+V keyboard hook.
+        from magent import upload_server
+
+        assert upload_server.supervision_enabled() is False
+
+
 class TestToolCachesSurviveTheRedirect:
     """A redirected home moves every tool cache keyed off ``~``, not just
     magent's own state -- and a cache the CI job populated in the runner's real

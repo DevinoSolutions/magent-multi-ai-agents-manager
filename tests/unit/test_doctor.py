@@ -308,6 +308,10 @@ class TestCheckHotkey:
         assert "heartbeat expired" in detail
 
     def test_listener_off_by_design_is_ok_and_names_its_owner(self, monkeypatch):
+        # Supervision on (the suite-wide fixture pins it off): the owner named
+        # is serve, not the user.
+        monkeypatch.setenv("MAGENT_HOTKEY_SUPERVISOR", "1")
+        monkeypatch.setattr("magent.env._cached_env", None)
         self._platform(monkeypatch, supports_hotkey=True)
         monkeypatch.setattr("magent.cli.status._upload_state", lambda port: "off")
         monkeypatch.setattr("magent.cli.status._listener_state", lambda upload: "off")
