@@ -1785,6 +1785,56 @@ supervised-pane and `--no-mux` `wt` spawns in `cli/attach.py`. Pins:
 TestAttachClientKeepsNestingMarkersButNotALeakedNoColor`, and
 `tests/unit/test_attach.py::TestAttachPanesLoseOnlyALeakedColourOverride`.
 
+### The picker paints from a snapshot (2026-09-24)
+
+**The session list is a file, and serve keeps it.** `magent sessions` -- and
+every return to it with F1 -- used to sweep every configured psmux socket with
+`has-session` on every paint: about 19 s for 46 sockets on a loaded host, paid
+again each time an attach returned, and paid in full by every phone that opened
+the picker over ssh, because each of those is a fresh process with nothing in
+memory to reuse. `magent serve` is the one process that is always up on a real
+box, so it is the writer: `_supervise_session_snapshot` sweeps once at start and
+then every `SESSION_SNAPSHOT_INTERVAL_S` (10 s, measured start to start so a
+slow sweep does not stretch the cadence), with the same `psmux.live_sessions`
+call as always (through `discover_sessions` -- a cache of the one enumeration,
+not a fourth sweep). `_refresh_sessions` writes the live names to
+`~/.magent/nodes/local/sessions.json` in the node mirror's `{ts, sessions}`
+shape, atomically, stamped when the sweep RETURNED (a start stamp on a 19 s
+sweep would look nearly stale on arrival). The same sweep refreshes the phone
+page's `/api/sessions` cache, so a request no longer sweeps inside its own
+thread. `local` is a reserved node nick, so no pool machine can share that
+directory. A failed write never costs the cache and is logged once per failure
+streak.
+
+**The picker is the only reader, because a snapshot may be 20 s behind.** It
+lists from the file while `nodes.sessions_stale` says it is at most two
+intervals old, filtered to its own config's sessions in config order (a serve
+on another config writes the same file), and sweeps live when the file is
+missing or stale (with one dim hint naming `magent serve`), when the user
+presses `r`, or on the paint after an attach failed. A snapshot that names none
+of its sessions is not believed, so "No active psmux sessions" is only ever said
+after a live sweep. That lag is acceptable for a LIST and for nothing else: the
+picker only offers rows, and a row that died since the snapshot costs one failed
+attach, which is exactly what forces the next paint live. Everything that
+decides a kill or reports the truth -- `status`, `down`, the menu,
+`sessions --json` -- stays on the live sweep, and a second reader would be a
+second answer to "which sessions are live", the drift the one-enumeration rule
+exists to prevent.
+
+**No env var.** The supervisor probes only the configured session names and
+writes only under `~/.magent`, which every test fixture already redirects. It
+reaches nothing outside HOME, and that is the test a `MAGENT_*` opt-out has to
+pass to join `MAGENT_HOTKEY_SUPERVISOR`, `MAGENT_UPLOAD_SUPERVISOR`,
+`MAGENT_PSMUX_BOOST` and `MAGENT_NODE_SYNC`.
+
+Proof: `tests/unit/test_session_snapshot_readers.py` (an AST scan: the picker
+is the only `read_sessions(NODE_LOCAL)` caller in `src/`, serve the only
+`sessions_path(NODE_LOCAL)` caller), `tests/unit/test_session_picker.py::
+TestThePickerPaintsFromTheSnapshot` (zero `live_sessions` calls on a fresh
+snapshot, against a fake sweep that sleeps 2 s), and
+`tests/e2e/test_session_snapshot.py` (a real serve writes a fake psmux's live
+names within two intervals, then rewrites them).
+
 ## 3. Known debt
 
 Ordered roughly by how likely a future change is to collide with it.
@@ -1810,6 +1860,31 @@ guarantee this test exists for is still covered on Windows by
 by cell, and the test itself runs for real on ubuntu and macOS. Worth trying
 next: pywinpty's WinPTY back end (`PtyProcess.spawn(backend=Backend.WinPTY)`),
 which predates win32-input-mode and may pass the CR through unencoded.
+
+**The local session snapshot can go stale between writes (2026-09-24):**
+`nodes.sessions_stale` calls the picker's snapshot stale at two
+`SESSION_SNAPSHOT_INTERVAL_S` (20 s). The supervisor starts a sweep every 10 s,
+but a sweep cannot start until the last one returned, so when one
+`live_sessions` fan-out takes longer than about 20 s (the measured worst case
+was ~19 s for 46 sockets) the file ages past stale between writes and the
+picker falls back to a live sweep for part of every cycle. That is no worse
+than before the snapshot, only not instant. The fix, if it bites, is for the
+snapshot to carry its sweep's duration and the reader to widen its window by it.
+
+**Every real-serve e2e tier now carries a `has-session` fan-out every 10 s
+(2026-09-24):** any tier that runs a real `magent serve` over a fake `psmux`
+(the Alt+V, serve-watchdog, spawn-no-console, browser, soak and
+session-snapshot tiers) now also sees serve's snapshot supervisor probe every
+configured session at start and every 10 s after. The tiers that assert on
+recorded psmux calls filter by argv, so the probes are invisible to them, with
+one soft spot: `tests/e2e/test_spawn_no_console.py`'s `_await_records(
+at_least=4)` wait can be satisfied early by supervisor records. Its presence
+assertions still require the flash and `send-keys` records, so an early wake
+is a shorter wait, not a false pass. Not observed as a failure; recorded so a
+new flake or latency regression in those tiers is checked against it first.
+There is deliberately no env opt-out (see §2 "The picker paints from a
+snapshot"); a tier that needs silence gives its serve a config with no
+psmux-eligible project.
 
 **Attach-pane reconnect is only reachable from a Windows client (2026-08-09):**
 `attach_client.py` itself is OS-agnostic (stdlib + click; the `Popen` in

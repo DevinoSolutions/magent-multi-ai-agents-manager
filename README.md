@@ -252,6 +252,16 @@ still Quit even if you have a project called `queue-worker`, and pressing Enter
 on an untouched menu still takes the default it always did. Piped or scripted
 input keeps the plain line-based prompt.
 
+**The session list paints instantly while `magent serve` runs.** The server
+re-checks which sessions are live every 10 seconds and keeps the answer on disk,
+so opening the `magent sessions` switcher -- or coming back to it with F1 --
+shows the list without asking every psmux session again. The header says where
+the list came from: `(snapshot 4s ago)` or `(live)`. Press `r` to re-check
+right now. A session that died in the last few seconds can still be listed;
+picking it fails, and the next paint re-checks live. Without `magent serve` the
+switcher still works: it checks live every time, and says once that
+`magent serve` would make it instant.
+
 Or skip the menu with flags:
 
 | Command | What it does |

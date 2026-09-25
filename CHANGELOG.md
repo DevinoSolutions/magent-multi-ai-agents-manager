@@ -5,6 +5,22 @@ All notable changes to magent are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.20.0] - UNRELEASED
+
+### Changed
+
+- **The session picker opens instantly while `magent serve` runs.** Opening
+  `magent sessions` (or returning to it with F1) used to check every psmux
+  session with `has-session` on every paint, which took about 19 seconds for 46
+  sessions on a loaded host and was paid again after every attach. `magent
+  serve` now re-checks which sessions are live every 10 seconds and keeps the
+  answer in `~/.magent/nodes/local/sessions.json`. The picker lists from it
+  while it is at most 20 seconds old. The header says `(snapshot 4s ago)` or
+  `(live)`. `r` re-checks right now, and a failed attach re-checks on the next
+  paint. Without `magent serve` the picker checks live as before and says once
+  that serve would make it instant. `status`, `down` and `sessions --json` still
+  check live. `local` is now a reserved node nick.
+
 ## [3.19.1] - 2026-09-23
 
 ### Fixed
