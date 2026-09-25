@@ -552,12 +552,30 @@ class TestNodeProjectsAreValidated:
         cfg = load_config(_cfg(tmp_config, nodes=_TWO, projects=[{"path": "api"}]))
         assert cfg.projects[0].node is None
 
-    def test_local_is_not_a_placement(self, tmp_config):
+    @pytest.mark.parametrize("pool", [_TWO, None], ids=["populated-pool", "empty-pool"])
+    def test_local_is_not_a_placement(self, tmp_config, pool):
         # Reserving the nick must not make it a `node:` value: a project with
-        # no `node` already runs here, so `"node": "local"` stays unknown.
-        with pytest.raises(ConfigError, match="known nodes: second, third"):
+        # no `node` already runs here. It is refused as what it is -- not a
+        # placement -- rather than as an unknown nick the user could go add.
+        with pytest.raises(ConfigError) as excinfo:
             load_config(
                 _cfg(
-                    tmp_config, nodes=_TWO, projects=[{"path": "api", "node": "local"}]
+                    tmp_config, nodes=pool, projects=[{"path": "api", "node": "local"}]
+                )
+            )
+        assert str(excinfo.value) == (
+            "projects[0].node: 'local' is not a placement; "
+            "omit 'node' to run the project on this machine"
+        )
+
+    def test_local_and_host_together_are_refused_as_exclusive_first(self, tmp_config):
+        with pytest.raises(
+            ConfigError, match=r"^projects\[0\]: 'node' and 'host' are exclusive"
+        ):
+            load_config(
+                _cfg(
+                    tmp_config,
+                    nodes=_TWO,
+                    projects=[{"path": "api", "node": "local", "host": "box"}],
                 )
             )

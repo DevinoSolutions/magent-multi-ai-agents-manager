@@ -675,6 +675,13 @@ def _check_node_projects(
                 f"projects[{i}]: 'node' and 'host' are exclusive -- a node "
                 "project runs on a pool machine, a host project on an ssh host"
             )
+        # `local` is reserved as a nick (this machine's snapshot dir) but is
+        # not a placement: a project with no `node` already runs here.
+        if proj.node == NODE_LOCAL:
+            raise ConfigError(
+                f"projects[{i}].node: 'local' is not a placement; omit 'node' "
+                "to run the project on this machine"
+            )
         if proj.node in _POOLLESS_PLACEMENTS:
             continue
         if not nodes:
