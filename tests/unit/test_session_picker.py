@@ -11,13 +11,14 @@ disagree with it about which sessions exist.
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from magent import agent_state, attention
+from magent import agent_state, attention, nodes
 from magent import psmux as psmux_mod
 from magent.cli import picker, session_picker
 
@@ -318,3 +319,120 @@ class TestPickerLineInputIsUnchanged:
         defaults: list[object] = []
         fake_fleet(["api"], "q", record_prompt=defaults)
         assert defaults == ["1"]
+
+
+@pytest.fixture(autouse=True)
+def _snapshot_in_tmp(monkeypatch, tmp_path):
+    """The node mirror, and with it the local session snapshot, lives in tmp.
+
+    conftest already redirects `nodes.NODES_DIR` (B's `_IMPORT_BOUND_PATHS`
+    entry). This makes every picker test here independent of that ordering:
+    no test in this file can ever read a real snapshot."""
+    monkeypatch.setattr(nodes, "NODES_DIR", tmp_path / "nodes")
+
+
+@dataclasses.dataclass
+class _PickerRun:
+    events: list[str]
+    paints: list[dict[str, object]]
+
+
+@pytest.fixture
+def drive_picker(monkeypatch, tmp_config):
+    """Run `_run_sessions_picker` over a scripted fleet, recording in order
+    every sweep (`sweep`), paint (`paint`) and attach (`attach:<name>`).
+
+    - `live`: what the fake `psmux.live_sessions` answers.
+    - `answers`: what each paint returns.
+    - `attach_ok`: what each attach reports (a bool, or a list consumed in
+      order).
+    - `focus`: handed out by the focus-target file exactly once.
+    - `sweep_s`: makes the fake sweep as slow as a loaded host.
+    - `sweep_raises`: turns any sweep into a test failure.
+
+    Each paint records its row labels and its header inputs."""
+
+    def _run(
+        configured,
+        live,
+        *answers,
+        attach_ok=True,
+        focus=None,
+        name=None,
+        sweep_s=0.0,
+        sweep_raises=False,
+    ):
+        run = _PickerRun(events=[], paints=[])
+        replies = iter(answers)
+        focus_once = iter([focus])
+        outcomes = list(attach_ok) if isinstance(attach_ok, list) else None
+
+        def _sweep(names, psmux=None, **kw):
+            if sweep_raises:
+                raise AssertionError("the picker swept psmux")
+            run.events.append("sweep")
+            time.sleep(sweep_s)
+            return [n for n in names if n in live]
+
+        def _attach(_bin, target, _reset):
+            run.events.append(f"attach:{target}")
+            return outcomes.pop(0) if outcomes is not None else attach_ok
+
+        def _read_choice(rows, url, **kw):
+            run.events.append("paint")
+            run.paints.append({"labels": [r.label for r in rows], **kw})
+            return next(replies)
+
+        monkeypatch.setattr(psmux_mod, "find_psmux", lambda: "psmux")
+        monkeypatch.setattr(psmux_mod, "live_sessions", _sweep)
+        monkeypatch.setattr(
+            session_picker,
+            "_session_cwds",
+            lambda _bin, names, _resolved: dict.fromkeys(names, ""),
+        )
+        monkeypatch.setattr(
+            session_picker,
+            "_session_statuses",
+            lambda cwds, staleness=None: dict.fromkeys(cwds, ""),
+        )
+        monkeypatch.setattr(session_picker, "_running_upload_port", lambda: None)
+        monkeypatch.setattr(
+            session_picker, "_consume_focus_target", lambda: next(focus_once, None)
+        )
+        monkeypatch.setattr(session_picker, "_attach_session", _attach)
+        monkeypatch.setattr(session_picker, "_read_choice", _read_choice)
+        cfg = tmp_config({"projects": [{"path": n} for n in configured]})
+        session_picker._run_sessions_picker(Path(cfg), name)
+        return run
+
+    return _run
+
+
+class TestWithoutASnapshotEveryPaintSweeps:
+    """Characterization, green on the picker before PR-L and after it.
+
+    With no snapshot on disk (serve not running), every paint asks
+    `psmux.live_sessions`, exactly as it always has."""
+
+    def test_the_first_paint_sweeps_once(self, drive_picker):
+        run = drive_picker(["api", "web"], ["api", "web"], "q")
+        assert run.events == ["sweep", "paint"]
+
+    def test_the_paint_after_an_attach_sweeps_again(self, drive_picker):
+        run = drive_picker(["api", "web"], ["api", "web"], "1", "q")
+        assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
+
+    def test_a_focus_target_attaches_without_painting(self, drive_picker):
+        run = drive_picker(["api", "web"], ["api", "web"], "q", focus="web")
+        assert run.events == ["sweep", "attach:web", "sweep", "paint"]
+
+    def test_no_live_session_ends_the_picker_before_any_paint(
+        self, drive_picker, capsys
+    ):
+        run = drive_picker(["api"], [])
+        assert run.events == ["sweep"]
+        assert "No active psmux sessions." in capsys.readouterr().out
+
+    def test_a_named_attach_resolves_from_config_before_any_sweep(self, drive_picker):
+        run = drive_picker(["api", "web"], ["api", "web"], "q", name="we")
+        assert run.events[:2] == ["attach:web", "sweep"]
