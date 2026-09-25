@@ -476,6 +476,10 @@ class TestTheSessionsSnapshot:
             # A non-finite ts would make sessions_stale() answer "fresh" forever.
             '{"ts": NaN, "sessions": []}',
             '{"ts": Infinity, "sessions": []}',
+            # A `swept` that is not a list cannot say what was probed; guessing
+            # "complete" would let the picker hide a live session.
+            '{"ts": 1, "sessions": [], "swept": "api"}',
+            '{"ts": 1, "sessions": [], "swept": {"api": true}}',
         ],
     )
     def test_an_unusable_snapshot_reads_as_none(self, tmp_path, text):
@@ -483,6 +487,39 @@ class TestTheSessionsSnapshot:
         path.parent.mkdir(parents=True)
         path.write_text(text, encoding="utf-8")
         assert nodes.read_sessions("second", nodes_dir=tmp_path) is None
+
+    def test_the_swept_set_round_trips(self, tmp_path):
+        nodes.write_json_atomic(
+            nodes.sessions_path("local", nodes_dir=tmp_path),
+            {"ts": 5.0, "sessions": ["api"], "swept": ["api", "web"]},
+        )
+        assert nodes.read_sessions("local", nodes_dir=tmp_path) == nodes.NodeSessions(
+            ts=5.0, sessions=("api",), swept=("api", "web")
+        )
+
+    @pytest.mark.parametrize("extra", ["", ', "swept": null'], ids=["absent", "null"])
+    def test_no_swept_set_means_the_listing_is_complete(self, tmp_path, extra):
+        # A remote node's listing is tmux `ls` of the whole socket: it never
+        # records a swept set, and must stay a trusted snapshot.
+        path = nodes.sessions_path("second", nodes_dir=tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text(f'{{"ts": 5, "sessions": ["api"]{extra}}}', encoding="utf-8")
+        snap = nodes.read_sessions("second", nodes_dir=tmp_path)
+        assert snap is not None
+        assert snap.swept is None
+
+    def test_a_non_string_swept_entry_is_dropped_alone(self, tmp_path):
+        # Same rule as a non-string session name. Dropping one only makes the
+        # set cover LESS, which sends a reader to a live sweep -- never the
+        # other way round.
+        path = nodes.sessions_path("second", nodes_dir=tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            '{"ts": 5, "sessions": [], "swept": ["api", 3]}', encoding="utf-8"
+        )
+        snap = nodes.read_sessions("second", nodes_dir=tmp_path)
+        assert snap is not None
+        assert snap.swept == ("api",)
 
     def test_a_missing_snapshot_reads_as_none(self, tmp_path):
         assert nodes.read_sessions("second", nodes_dir=tmp_path) is None

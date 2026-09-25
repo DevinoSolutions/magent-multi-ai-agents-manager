@@ -548,19 +548,21 @@ class TestWithoutASnapshotEveryPaintSweeps:
         assert run.events == ["attach:web", "sweep", "paint"]
 
 
-def _write_snapshot(names, *, age_s=0.0):
-    """The local snapshot exactly as serve writes it (E's {ts, sessions})."""
-    nodes.write_json_atomic(
-        nodes.sessions_path(NODE_LOCAL),
-        {"ts": time.time() - age_s, "sessions": list(names)},
-    )
+def _write_snapshot(names, *, age_s=0.0, swept=None):
+    """A local snapshot in the node-mirror shape (E's {ts, sessions}). Serve
+    also writes ``swept``, the candidates it probed; left None the key is
+    omitted, which a reader takes as "this listing is complete"."""
+    payload: dict[str, object] = {"ts": time.time() - age_s, "sessions": list(names)}
+    if swept is not None:
+        payload["swept"] = list(swept)
+    nodes.write_json_atomic(nodes.sessions_path(NODE_LOCAL), payload)
 
 
 class TestThePickerPaintsFromTheSnapshot:
     def test_a_fresh_snapshot_paints_with_zero_sweeps(self, drive_picker):
         # DECISION-20's latency target. The fake sweep costs 2 s, the way a
         # loaded host does; a paint faster than one sweep cannot have run it.
-        _write_snapshot(["api", "web"])
+        _write_snapshot(["api", "web"], swept=["api", "web"])
         began = time.monotonic()
         run = drive_picker(["api", "web"], ["api", "web"], "q", sweep_s=2.0)
         assert run.events == ["paint"]
@@ -644,6 +646,58 @@ class TestThePickerPaintsFromTheSnapshot:
         assert run.events == ["attach:web", "paint"]
 
 
+class TestASnapshotMustCoverThePickersConfig:
+    """Serve sweeps only ITS config's candidates. A picker on a bigger config
+    (serve on {api, web}, picker on {api, web, docs}) must not read "docs is
+    absent" as "docs is not running" -- serve never asked."""
+
+    def test_a_snapshot_that_did_not_probe_a_candidate_sweeps_live(self, drive_picker):
+        _write_snapshot(["api", "web"], swept=["api", "web"])
+        run = drive_picker(["api", "web", "docs"], ["api", "web", "docs"], "q")
+        assert run.events == ["sweep", "paint"]
+        assert run.paints[0]["labels"][:3] == ["api", "web", "docs"]
+        assert run.paints[0]["source"] == "(live)"
+
+    def test_the_serve_hint_is_not_shown_when_serve_is_running_elsewhere(
+        self, drive_picker
+    ):
+        # The snapshot IS fresh -- serve is up, on another config. "no fresh
+        # snapshot ... magent serve makes this instant" would be false here.
+        _write_snapshot(["api"], swept=["api"])
+        run = drive_picker(["api", "docs"], ["api", "docs"], "q")
+        assert run.paints[0]["hint"] is None
+
+    def test_a_snapshot_that_probed_every_candidate_is_trusted(self, drive_picker):
+        # docs was probed and found dead: not listed, and no sweep.
+        _write_snapshot(["api", "web"], swept=["api", "web", "docs", "other"])
+        run = drive_picker(["api", "web", "docs"], [], "q", sweep_raises=True)
+        assert run.events == ["paint"]
+        assert run.paints[0]["labels"][:2] == ["api", "web"]
+
+    def test_the_helper_falls_back_on_an_uncovered_snapshot(self):
+        _write_snapshot(["api", "web"], swept=["api", "web"])
+        listing = session_picker._list_sessions(
+            ["api", "web", "docs"],
+            lambda: ["api", "web", "docs"],
+            live=False,
+            interval_s=10.0,
+        )
+        assert listing.sessions == ["api", "web", "docs"]
+        assert listing.age_s is None
+        assert listing.fell_back
+
+    def test_a_snapshot_without_a_swept_set_is_trusted_as_complete(self):
+        _write_snapshot(["api", "web"])
+        listing = session_picker._list_sessions(
+            ["api", "web", "docs"],
+            lambda: pytest.fail("swept"),
+            live=False,
+            interval_s=10.0,
+        )
+        assert listing.sessions == ["api", "web"]
+        assert not listing.fell_back
+
+
 class TestTheListingHelpers:
     def test_a_forced_live_listing_never_reads_the_snapshot(self, monkeypatch):
         monkeypatch.setattr(
@@ -675,6 +729,23 @@ class TestTheListingHelpers:
             ["api"], lambda: ["api"], live=False, interval_s=10.0, now=120.5
         )
         assert listing == session_picker._Listing(["api"], None, fell_back=True)
+
+    def test_a_snapshot_stamped_in_the_future_is_not_trusted(self):
+        # A wall clock that jumped back: a ts 30 s ahead (interval 10) must
+        # sweep, or the picker would believe that file until `now` caught up.
+        nodes.write_json_atomic(
+            nodes.sessions_path(NODE_LOCAL), {"ts": 130.0, "sessions": ["api"]}
+        )
+        swept: list[int] = []
+        listing = session_picker._list_sessions(
+            ["api", "web"],
+            lambda: (swept.append(1), ["api", "web"])[1],
+            live=False,
+            interval_s=10.0,
+            now=100.0,
+        )
+        assert swept == [1]
+        assert listing == session_picker._Listing(["api", "web"], None, fell_back=True)
 
     def test_the_source_label_counts_whole_seconds(self):
         assert session_picker._source_label(None) == "(live)"

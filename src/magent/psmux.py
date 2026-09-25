@@ -1688,11 +1688,19 @@ def config_sessions(config_path: str | None) -> list[dict[str, object]]:
     return out
 
 
-def discover_sessions(config_path: str | None) -> list[dict[str, object]]:
-    """Active psmux sessions from config — through the one liveness seam."""
+def discover_sessions(
+    config_path: str | None,
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Active psmux sessions from config — through the one liveness seam.
+
+    Returns ``(probed, live)``: the socket ids the sweep asked about (config
+    order, deduped; empty when there is no config or no binary) and the live
+    session dicts. ``probed`` is what a cache of this answer may be trusted
+    ABOUT -- a session outside it was never asked, not found dead."""
     candidates = config_sessions(config_path)
     binary = find_psmux()
     if not candidates or not binary:
-        return []
-    live = set(live_sessions([socket_id(c) for c in candidates], psmux=binary))
-    return [c for c in candidates if socket_id(c) in live]
+        return [], []
+    probed = list(dict.fromkeys(socket_id(c) for c in candidates))
+    live = set(live_sessions(probed, psmux=binary))
+    return probed, [c for c in candidates if socket_id(c) in live]

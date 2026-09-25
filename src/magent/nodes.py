@@ -258,6 +258,8 @@ def resolve(
 
 # --- The per-node mirror (written by node_sync, read by status/recall) -------
 #   <nick>/sessions.json        {"ts": <PC epoch>, "sessions": [...]}: liveness
+#                               (+ "swept": [...] when the writer probed a
+#                               fixed candidate list -- local only)
 #   <nick>/load.jsonl           one LoadSample per line, ts on the PC's clock
 #   <nick>/pull.json            {sid: {"since": <node epoch>, "realpath": ...}}
 #   <nick>/<sid>/transcripts/   the node's ~/.claude/projects/<dir>/ contents
@@ -326,15 +328,24 @@ def write_json_atomic(path: Path, data: object) -> None:
 class NodeSessions:
     """A node's tmux session list as of the last successful pull (``ts`` is
     this PC's clock). The daemon rewrites it every tick the node answers, so
-    an old ``ts`` means unreachable, never dead."""
+    an old ``ts`` means unreachable, never dead.
+
+    ``swept`` is the set of session ids the writer actually probed, for a
+    writer that asks about a fixed candidate list (``magent serve`` sweeping
+    its own config): a name outside it was never asked about, so its absence
+    from ``sessions`` says nothing. None means the listing is complete -- a
+    node's comes from tmux ``ls`` of the whole socket."""
 
     ts: float
     sessions: tuple[str, ...]
+    swept: tuple[str, ...] | None = None
 
 
 def read_sessions(nick: str, *, nodes_dir: Path | None = None) -> NodeSessions | None:
     """``<nick>/sessions.json``, or None when it is missing or not a snapshot.
-    A non-finite ``ts`` is not a snapshot: it would read as fresh forever."""
+    A non-finite ``ts`` is not a snapshot: it would read as fresh forever. A
+    ``swept`` that is present but not a list is not one either: it cannot say
+    what was probed. An absent or null ``swept`` reads as None (complete)."""
     try:
         raw = json.loads(
             sessions_path(nick, nodes_dir=nodes_dir).read_text(encoding="utf-8")
@@ -349,8 +360,17 @@ def read_sessions(nick: str, *, nodes_dir: Path | None = None) -> NodeSessions |
         return None
     if not math.isfinite(ts) or not isinstance(names, list):
         return None
+    raw_swept = raw.get("swept")
+    if raw_swept is not None and not isinstance(raw_swept, list):
+        return None
     return NodeSessions(
-        ts=float(ts), sessions=tuple(n for n in names if isinstance(n, str))
+        ts=float(ts),
+        sessions=tuple(n for n in names if isinstance(n, str)),
+        swept=(
+            None
+            if raw_swept is None
+            else tuple(n for n in raw_swept if isinstance(n, str))
+        ),
     )
 
 

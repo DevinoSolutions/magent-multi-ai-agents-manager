@@ -1800,15 +1800,17 @@ def snapshot_env(monkeypatch, tmp_path):
     return nodes.sessions_path(NODE_LOCAL)
 
 
-def _discovers(monkeypatch, *names, calls=None, delay_s=0.0):
+def _discovers(monkeypatch, *names, probed=None, calls=None, delay_s=0.0):
     """Make `_discover_sessions` answer `names` as live sessions (socket id ==
-    name), recording when each sweep STARTED and taking `delay_s` to answer."""
+    name) out of `probed` candidates (default: exactly `names`), recording
+    when each sweep STARTED and taking `delay_s` to answer."""
 
     def _fake(_config_path):
         if calls is not None:
             calls.append(time.time())
         time.sleep(delay_s)
-        return [{"name": n, "session": n} for n in names]
+        swept = list(names) if probed is None else list(probed)
+        return swept, [{"name": n, "session": n} for n in names]
 
     monkeypatch.setattr(upload_server, "_discover_sessions", _fake)
 
@@ -1822,14 +1824,52 @@ class TestRefreshWritesTheLocalSnapshot:
         assert json.loads(snapshot_env.read_text(encoding="utf-8")) == {
             "ts": 1234.5,
             "sessions": ["api", "web"],
+            "swept": ["api", "web"],
         }
+
+    def test_swept_names_every_probed_candidate_in_config_order(
+        self, snapshot_env, monkeypatch
+    ):
+        # The dead ones too: `swept` is what a reader may trust the snapshot
+        # ABOUT, and a picker on a bigger config must see that `docs` was never
+        # asked about rather than read its absence as "not running".
+        _discovers(monkeypatch, "web", probed=["web", "api", "web", "db"])
+        upload_server._refresh_sessions(1.0)
+        written = json.loads(snapshot_env.read_text(encoding="utf-8"))
+        assert written["sessions"] == ["web"]
+        assert written["swept"] == ["web", "api", "db"]
+
+    def test_the_real_sweep_reports_what_it_probed(self, monkeypatch):
+        # The seam itself, over a fake psmux: the probed set is the configured
+        # candidates, not the live answer.
+        monkeypatch.setattr(
+            upload_server.psmux,
+            "config_sessions",
+            lambda _p: [{"name": "api"}, {"name": "web", "session": "web-1"}],
+        )
+        monkeypatch.setattr(upload_server.psmux, "find_psmux", lambda: "psmux")
+        monkeypatch.setattr(
+            upload_server.psmux,
+            "live_sessions",
+            lambda names, psmux=None, **kw: [n for n in names if n == "web-1"],
+        )
+        probed, live = upload_server._discover_sessions(None)
+        assert probed == ["api", "web-1"]
+        assert live == [{"name": "web", "session": "web-1"}]
+
+    def test_the_real_sweep_probes_nothing_without_a_binary(self, monkeypatch):
+        monkeypatch.setattr(
+            upload_server.psmux, "config_sessions", lambda _p: [{"name": "api"}]
+        )
+        monkeypatch.setattr(upload_server.psmux, "find_psmux", lambda: None)
+        assert upload_server._discover_sessions(None) == ([], [])
 
     def test_the_node_mirror_reader_reads_it_back(self, snapshot_env, monkeypatch):
         # ONE layout and ONE reader for local and node sessions (DECISION-20).
         _discovers(monkeypatch, "api", "web")
         upload_server._refresh_sessions(1234.5)
         assert nodes.read_sessions(NODE_LOCAL) == nodes.NodeSessions(
-            ts=1234.5, sessions=("api", "web")
+            ts=1234.5, sessions=("api", "web"), swept=("api", "web")
         )
 
     def test_a_socket_configured_twice_is_written_once(self, snapshot_env, monkeypatch):
@@ -1851,7 +1891,7 @@ class TestRefreshWritesTheLocalSnapshot:
             calls.append(time.time())
             time.sleep(0.05)
             returned_at.append(time.time())
-            return [{"name": "api", "session": "api"}]
+            return ["api"], [{"name": "api", "session": "api"}]
 
         monkeypatch.setattr(upload_server, "_discover_sessions", _fake)
         upload_server._refresh_sessions()

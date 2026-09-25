@@ -678,8 +678,10 @@ def _sid(session: dict[str, object]) -> str:
     return psmux.socket_id(session)
 
 
-def _discover_sessions(config_path: str | None) -> list[dict[str, object]]:
-    """Delegate to ``psmux.discover_sessions``."""
+def _discover_sessions(
+    config_path: str | None,
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Delegate to ``psmux.discover_sessions``: ``(probed ids, live dicts)``."""
     return psmux.discover_sessions(config_path)
 
 
@@ -715,9 +717,13 @@ def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
     file both stay. A write that fails with OSError never costs the cache: it
     is logged once per failure streak and the sweep's answer is still
     returned.
+
+    The file's ``swept`` is every candidate the sweep probed, live or not:
+    serve reads only ITS config, and a picker on a bigger one must be able to
+    tell "probed and dead" from "never asked" (``nodes.NodeSessions``).
     """
     with _sessions_lock:
-        sessions = _discover_sessions(UploadHandler.config_path)
+        probed, sessions = _discover_sessions(UploadHandler.config_path)
         stamp = time.time() if now is None else now
         # List before stamp: UploadHandler._sessions reads the stamp first,
         # lock-free, so a fresh stamp must never be seen with the old list.
@@ -726,7 +732,14 @@ def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
         path = nodes.sessions_path(NODE_LOCAL)
         names = list(dict.fromkeys(_sid(s) for s in sessions))
         try:
-            nodes.write_json_atomic(path, {"ts": stamp, "sessions": names})
+            nodes.write_json_atomic(
+                path,
+                {
+                    "ts": stamp,
+                    "sessions": names,
+                    "swept": list(dict.fromkeys(probed)),
+                },
+            )
         except OSError as exc:
             if not _snapshot_write_failing.is_set():
                 get_logger("upload").warning(

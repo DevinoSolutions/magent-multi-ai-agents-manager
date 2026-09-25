@@ -14,8 +14,9 @@ The picker no longer runs that sweep on every paint. `magent serve` sweeps
 every `upload_server.SESSION_SNAPSHOT_INTERVAL_S` and writes the answer to
 `~/.magent/nodes/local/sessions.json`; a paint lists from that snapshot while
 it is fresh (`nodes.sessions_stale`: at most two intervals, 20 s) and sweeps
-live only when it is missing or stale, when the user presses `r`, or after an
-attach failed. So the picker can list a session up to ~20 s after it died, or
+live only when it is missing or stale, when it never probed one of this
+config's sessions (serve on a smaller config), when the user presses `r`, or
+after an attach failed. So the picker can list a session up to ~20 s after it died, or
 miss one started in that window, while `status` -- which sweeps live --
 already disagrees. That is acceptable for a LIST and for nothing else: the
 picker only offers rows, a dead row fails at attach (which forces the next
@@ -246,7 +247,10 @@ class _Listing:
 
     sessions: list[str]
     age_s: float | None  # the snapshot's age; None = a live sweep answered
-    fell_back: bool = False  # the snapshot was missing or stale
+    fell_back: bool = False  # the snapshot could not be trusted; swept live
+    # ...because it was fresh but never probed some of our candidates: serve
+    # is running, on another config, so the serve hint would be false.
+    uncovered: bool = False
 
 
 def _list_sessions(
@@ -263,9 +267,13 @@ def _list_sessions(
     ``sweep``. Otherwise a fresh snapshot is filtered to ``candidates`` -- in
     config order, so a row's number means what it did before, and never a
     session this config does not own (a serve on another config writes the
-    same file). A snapshot listing NONE of them is not believed: empty may mean
-    "nothing runs" or "serve reads another config", and only a live sweep may
-    say the former. Missing or stale: sweep, and say it fell back.
+    same file). A snapshot is only believed about what it probed: when its
+    ``swept`` set leaves out any of ``candidates`` (serve on a smaller config),
+    a missing row would mean "never asked", so this sweeps live and says it
+    fell back (``uncovered``). A snapshot listing NONE of the candidates is not
+    believed either: empty may mean "nothing runs" or "serve reads another
+    config", and only a live sweep may say the former. Missing or stale:
+    sweep, and say it fell back.
     """
     if live:
         return _Listing(sweep(), None)
@@ -273,6 +281,8 @@ def _list_sessions(
     t = time.time() if now is None else now
     if snap is None or nodes.sessions_stale(snap, pull_interval_s=interval_s, now=t):
         return _Listing(sweep(), None, fell_back=True)
+    if snap.swept is not None and not set(candidates) <= set(snap.swept):
+        return _Listing(sweep(), None, fell_back=True, uncovered=True)
     known = set(snap.sessions)
     listed = [s for s in candidates if s in known]
     if not listed:
@@ -453,7 +463,9 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
             continue
 
         hint = None
-        if listing.fell_back and not hint_shown:
+        # Only for a missing/stale snapshot: an uncovered one means serve IS
+        # running (on another config), and the hint would say otherwise.
+        if listing.fell_back and not listing.uncovered and not hint_shown:
             hint, hint_shown = _SERVE_HINT, True
         statuses = _session_statuses(
             _session_cwds(psmux_bin, sessions, resolved), staleness
