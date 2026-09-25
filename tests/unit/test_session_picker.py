@@ -12,6 +12,7 @@ disagree with it about which sessions exist.
 from __future__ import annotations
 
 import dataclasses
+import re
 import sys
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest
 from magent import agent_state, attention, nodes
 from magent import psmux as psmux_mod
 from magent.cli import picker, session_picker
+from magent.config import NODE_LOCAL
 
 # What a scripted driver hands back once its script has run out. Never `None`:
 # `None` is a real answer to the picker ("Back"), so an exhausted script that
@@ -133,7 +135,7 @@ class TestThePickerLoopHandsItsConfigCwdsToEveryPaint:
         )
         monkeypatch.setattr(session_picker, "_consume_focus_target", lambda: None)
         monkeypatch.setattr(session_picker, "_running_upload_port", lambda: None)
-        monkeypatch.setattr(session_picker, "_read_choice", lambda rows, url: "q")
+        monkeypatch.setattr(session_picker, "_read_choice", lambda rows, url, **kw: "q")
         cfg = tmp_config(
             {
                 "baseDir": str(tmp_path),
@@ -263,7 +265,7 @@ class TestPickerStalenessComesFromConfig:
         monkeypatch.setattr(
             session_picker,
             "_read_choice",
-            lambda rows, url: (painted.append(rows), "q")[1],
+            lambda rows, url, **kw: (painted.append(rows), "q")[1],
         )
 
         session_picker._run_sessions_picker(Path(cfgpath))
@@ -544,3 +546,166 @@ class TestWithoutASnapshotEveryPaintSweeps:
     def test_a_named_attach_resolves_from_config_before_any_sweep(self, drive_picker):
         run = drive_picker(["api", "web"], ["api", "web"], "q", name="we")
         assert run.events == ["attach:web", "sweep", "paint"]
+
+
+def _write_snapshot(names, *, age_s=0.0):
+    """The local snapshot exactly as serve writes it (E's {ts, sessions})."""
+    nodes.write_json_atomic(
+        nodes.sessions_path(NODE_LOCAL),
+        {"ts": time.time() - age_s, "sessions": list(names)},
+    )
+
+
+class TestThePickerPaintsFromTheSnapshot:
+    def test_a_fresh_snapshot_paints_with_zero_sweeps(self, drive_picker):
+        # DECISION-20's latency target. The fake sweep costs 2 s, the way a
+        # loaded host does; a paint faster than one sweep cannot have run it.
+        _write_snapshot(["api", "web"])
+        began = time.monotonic()
+        run = drive_picker(["api", "web"], ["api", "web"], "q", sweep_s=2.0)
+        assert run.events == ["paint"]
+        assert time.monotonic() - began < 2.0
+
+    def test_the_paint_after_an_attach_reads_the_snapshot_again(self, drive_picker):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(["api", "web"], [], "1", "q", sweep_raises=True)
+        assert run.events == ["paint", "attach:api", "paint"]
+
+    def test_the_snapshot_is_filtered_to_configured_sessions_in_config_order(
+        self, drive_picker
+    ):
+        # A second serve on another config writes the same file; a row this
+        # config does not own is never offered, and row numbers follow config.
+        _write_snapshot(["docs", "ghost", "api"])
+        run = drive_picker(["api", "web", "docs"], [], "q")
+        assert run.paints[0]["labels"][:2] == ["api", "docs"]
+
+    def test_the_header_says_how_old_the_snapshot_is(self, drive_picker):
+        _write_snapshot(["api"], age_s=4.0)
+        run = drive_picker(["api"], ["api"], "q")
+        assert re.fullmatch(r"\(snapshot [45]s ago\)", run.paints[0]["source"])
+
+    def test_a_live_sweep_says_live(self, drive_picker):
+        run = drive_picker(["api"], ["api"], "q")
+        assert run.paints[0]["source"] == "(live)"
+
+    def test_a_stale_snapshot_sweeps_and_names_serve_once(self, drive_picker):
+        _write_snapshot(["api"], age_s=25.0)
+        run = drive_picker(["api"], ["api"], "1", "q")
+        assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
+        assert [p["hint"] for p in run.paints] == [session_picker._SERVE_HINT, None]
+
+    def test_a_missing_snapshot_sweeps_and_names_serve_once(self, drive_picker):
+        run = drive_picker(["api"], ["api"], "1", "q")
+        assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
+        assert [p["hint"] for p in run.paints] == [session_picker._SERVE_HINT, None]
+
+    def test_an_empty_snapshot_defers_to_a_live_sweep(self, drive_picker):
+        _write_snapshot([])
+        run = drive_picker(["api"], ["api"], "q")
+        assert run.events == ["sweep", "paint"]
+        assert run.paints[0]["hint"] is None
+
+    def test_a_snapshot_of_only_foreign_sessions_defers_to_a_live_sweep(
+        self, drive_picker
+    ):
+        _write_snapshot(["someone-elses"])
+        run = drive_picker(["api"], ["api"], "q")
+        assert run.events == ["sweep", "paint"]
+
+    def test_no_active_sessions_is_said_only_after_a_live_sweep(
+        self, drive_picker, capsys
+    ):
+        _write_snapshot([])
+        run = drive_picker(["api"], [])
+        assert run.events == ["sweep"]
+        assert "No active psmux sessions." in capsys.readouterr().out
+
+    def test_a_fresh_snapshot_never_ends_the_picker_on_its_own(
+        self, drive_picker, capsys
+    ):
+        # api already died but the snapshot is 0 s old: the row is offered (the
+        # accepted 20 s trade-off) and the picker does NOT exit.
+        _write_snapshot(["api"])
+        run = drive_picker(["api"], [], "q")
+        assert run.events == ["paint"]
+        assert "No active psmux sessions." not in capsys.readouterr().out
+
+    def test_a_focus_target_in_the_snapshot_attaches_without_a_sweep(
+        self, drive_picker
+    ):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(["api", "web"], [], "q", focus="web", sweep_raises=True)
+        assert run.events == ["attach:web", "paint"]
+
+    def test_a_named_attach_then_paints_from_the_snapshot(self, drive_picker):
+        _write_snapshot(["api", "web"])
+        run = drive_picker(["api", "web"], [], "q", name="web", sweep_raises=True)
+        assert run.events == ["attach:web", "paint"]
+
+
+class TestTheListingHelpers:
+    def test_a_forced_live_listing_never_reads_the_snapshot(self, monkeypatch):
+        monkeypatch.setattr(
+            nodes, "read_sessions", lambda nick, **kw: pytest.fail("read the snapshot")
+        )
+        listing = session_picker._list_sessions(
+            ["api"], lambda: ["api"], live=True, interval_s=10.0
+        )
+        assert listing == session_picker._Listing(["api"], None)
+
+    def test_a_snapshot_exactly_two_intervals_old_is_still_used(self):
+        nodes.write_json_atomic(
+            nodes.sessions_path(NODE_LOCAL), {"ts": 100.0, "sessions": ["api"]}
+        )
+        listing = session_picker._list_sessions(
+            ["api"],
+            lambda: pytest.fail("swept"),
+            live=False,
+            interval_s=10.0,
+            now=120.0,
+        )
+        assert listing == session_picker._Listing(["api"], 20.0)
+
+    def test_a_snapshot_past_two_intervals_sweeps_and_says_it_fell_back(self):
+        nodes.write_json_atomic(
+            nodes.sessions_path(NODE_LOCAL), {"ts": 100.0, "sessions": ["api"]}
+        )
+        listing = session_picker._list_sessions(
+            ["api"], lambda: ["api"], live=False, interval_s=10.0, now=120.5
+        )
+        assert listing == session_picker._Listing(["api"], None, fell_back=True)
+
+    def test_the_source_label_counts_whole_seconds(self):
+        assert session_picker._source_label(None) == "(live)"
+        assert session_picker._source_label(4.9) == "(snapshot 4s ago)"
+
+    def test_the_serve_hint_names_magent_serve_in_ascii(self):
+        # ASCII only: it renders inside psmux panes and legacy code pages.
+        assert "magent serve" in session_picker._SERVE_HINT
+        assert session_picker._SERVE_HINT.isascii()
+
+
+class TestTheHeaderSaysWhereTheListCameFrom:
+    def _render(self, monkeypatch, capsys, **kw) -> str:
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+        monkeypatch.setattr(session_picker.click, "clear", lambda: None)
+        monkeypatch.setattr(session_picker.click, "prompt", lambda text, **k: "q")
+        session_picker._read_choice(
+            session_picker._session_rows(["api"], {}), None, **kw
+        )
+        return capsys.readouterr().out
+
+    def test_the_title_carries_the_snapshot_age(self, monkeypatch, capsys):
+        out = self._render(monkeypatch, capsys, source="(snapshot 3s ago)")
+        assert "psmux sessions" in out
+        assert "(snapshot 3s ago)" in out
+        assert "synced with desktop" not in out
+
+    def test_the_serve_hint_is_printed_when_given(self, monkeypatch, capsys):
+        out = self._render(monkeypatch, capsys, hint=session_picker._SERVE_HINT)
+        assert session_picker._SERVE_HINT in out
+
+    def test_no_hint_is_printed_by_default(self, monkeypatch, capsys):
+        out = self._render(monkeypatch, capsys)
+        assert "magent serve" not in out

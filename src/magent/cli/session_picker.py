@@ -9,6 +9,20 @@ that could see a flapping session -- and `magent down` the one that skipped it.
 Per-session cwds still come from config rather than a psmux probe per paint,
 direct-name attach resolves from config (no sweep dependency), and a failed
 attach is surfaced + retried instead of being wiped by the redraw.
+
+The picker no longer runs that sweep on every paint. `magent serve` sweeps
+every `upload_server.SESSION_SNAPSHOT_INTERVAL_S` and writes the answer to
+`~/.magent/nodes/local/sessions.json`; a paint lists from that snapshot while
+it is fresh (`nodes.sessions_stale`: at most two intervals, 20 s) and sweeps
+live only when it is missing or stale, when the user presses `r`, or after an
+attach failed. So the picker can list a session up to ~20 s after it died, or
+miss one started in that window, while `status` -- which sweeps live --
+already disagrees. That is acceptable for a LIST and for nothing else: the
+picker only offers rows, a dead row fails at attach (which forces the next
+paint live), `r` is one key away, and "No active psmux sessions" is only ever
+said on a live answer. Every surface that decides a kill or reports the truth
+(`status`, `down`, the menu, `sessions --json`) stays on the live sweep; this
+module is the snapshot's one reader (tests/unit/test_session_snapshot_readers.py).
 """
 
 from __future__ import annotations
@@ -18,6 +32,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,11 +41,13 @@ import click
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+from magent import nodes
 from magent.cli import picker
 from magent.cli.app import main
 from magent.cli.background import _running_upload_port, _tailnet_host
 from magent.cli.config_io import _load_config_or_exit
 from magent.cli.ui import _banner, _divider
+from magent.config import NODE_LOCAL
 from magent.paths import find_config
 from magent.style import style
 
@@ -212,6 +229,61 @@ def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> b
     return False
 
 
+# Shown once per picker run, on the first paint that had to sweep live because
+# serve's snapshot was missing or stale. A hint, never an error: the picker
+# keeps working with serve down -- it is just slower. ASCII only (psmux panes,
+# legacy code pages).
+_SERVE_HINT = (
+    "swept live: no fresh snapshot -- `magent serve` keeps one and makes this"
+    " list instant"
+)
+
+
+@dataclass(frozen=True)
+class _Listing:
+    """What one paint lists, and where that answer came from."""
+
+    sessions: list[str]
+    age_s: float | None  # the snapshot's age; None = a live sweep answered
+    fell_back: bool = False  # the snapshot was missing or stale
+
+
+def _list_sessions(
+    candidates: list[str],
+    sweep: Callable[[], list[str]],
+    *,
+    live: bool,
+    interval_s: float,
+    now: float | None = None,
+) -> _Listing:
+    """The sessions one paint lists, from serve's snapshot when it can.
+
+    ``live`` (the user pressed `r`, or the last attach failed) goes straight to
+    ``sweep``. Otherwise a fresh snapshot is filtered to ``candidates`` -- in
+    config order, so a row's number means what it did before, and never a
+    session this config does not own (a serve on another config writes the
+    same file). A snapshot listing NONE of them is not believed: empty may mean
+    "nothing runs" or "serve reads another config", and only a live sweep may
+    say the former. Missing or stale: sweep, and say it fell back.
+    """
+    if live:
+        return _Listing(sweep(), None)
+    snap = nodes.read_sessions(NODE_LOCAL)
+    t = time.time() if now is None else now
+    if snap is None or nodes.sessions_stale(snap, pull_interval_s=interval_s, now=t):
+        return _Listing(sweep(), None, fell_back=True)
+    known = set(snap.sessions)
+    listed = [s for s in candidates if s in known]
+    if not listed:
+        return _Listing(sweep(), None)
+    return _Listing(listed, max(0.0, t - snap.ts))
+
+
+def _source_label(age_s: float | None) -> str:
+    """The header's word on where the list came from."""
+    return "(live)" if age_s is None else f"(snapshot {int(age_s)}s ago)"
+
+
 def _session_rows(
     sessions: list[str], statuses: dict[str, str]
 ) -> list[picker.PickerItem]:
@@ -230,15 +302,25 @@ def _session_rows(
     return rows
 
 
-def _read_choice(rows: list[picker.PickerItem], upload_url: str | None) -> str | None:
+def _read_choice(
+    rows: list[picker.PickerItem],
+    upload_url: str | None,
+    *,
+    source: str = "(live)",
+    hint: str | None = None,
+) -> str | None:
     """Paint the session list and return the answer, lowercased. None means the
-    user escaped out, which is the same as choosing Back."""
+    user escaped out, which is the same as choosing Back.
+
+    ``source`` says where the rows came from (`_source_label`); ``hint`` is the
+    one-time serve hint. Both live in the header because the raw-key picker
+    clears and repaints the header on every keystroke."""
 
     def _header() -> None:
         _banner()
-        click.echo(
-            f"  {style('psmux sessions', bold=True)}  {style('(synced with desktop)', dim=True)}"
-        )
+        click.echo(f"  {style('psmux sessions', bold=True)}  {style(source, dim=True)}")
+        if hint:
+            click.echo(f"  {style(hint, dim=True)}")
         _divider()
         click.echo()
         if upload_url:
@@ -271,18 +353,27 @@ def _read_choice(rows: list[picker.PickerItem], upload_url: str | None) -> str |
 
 
 def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
-    """Looping psmux session picker: list live sessions, attach to a choice, repeat.
+    """Looping psmux session picker: list sessions, attach to a choice, repeat.
 
-    A focus-target file (set by the upload server's /focus endpoint, e.g. from a
-    notification tap) lets the currently-attached session be switched remotely:
-    /focus detaches this picker's client, the attach returns, and the loop jumps
-    straight to the requested project."""
+    Each paint lists from serve's session snapshot while it is fresh and sweeps
+    live otherwise (``_list_sessions``; the module docstring says why the list
+    may be up to 20 s behind ``status``). A focus-target file (set by the upload
+    server's /focus endpoint, e.g. from a notification tap) lets the
+    currently-attached session be switched remotely: /focus detaches this
+    picker's client, the attach returns, and the loop jumps straight to the
+    requested project."""
 
     from magent import psmux as psmux_mod  # heavy subsystem: in-body per policy
 
     # sibling module: the one config -> staleness-window translation, shared with
     # the attention daemon / watch / status so no surface ages states differently.
     from magent.cli.attention_cmd import staleness_from_config
+
+    # _running_upload_port below imports upload_server on every run anyway, so
+    # reading the snapshot cadence from its owner costs nothing extra.
+    from magent.upload_server import (
+        SESSION_SNAPSHOT_INTERVAL_S,  # heavy subsystem: in-body per policy
+    )
 
     psmux_bin = psmux_mod.find_psmux()
     if not psmux_bin:
@@ -321,15 +412,24 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
     port = _running_upload_port()
     upload_url = f"http://{_tailnet_host()}:{port}/" if port else None
 
+    def _sweep() -> list[str]:
+        # The one liveness enumeration -- the SAME call `status` and `down`
+        # make, so a live paint can never list a session they would skip (this
+        # module used to own the only retrying probe in the product, which is
+        # why `down` skipped what the picker was showing).
+        return psmux_mod.live_sessions(candidates, psmux=psmux_bin)
+
+    hint_shown = False
     while True:
-        # Fresh sweep every redraw: sessions created or killed while the
-        # picker was attached elsewhere show up without restarting it. The
-        # sweep is `psmux.live_sessions` -- the SAME call `status` and `down`
-        # make, so the picker can no longer be the only surface that sees a
-        # session (this module used to own the only retrying probe in the
-        # product, which is why `down` skipped what the picker was showing).
-        sessions = psmux_mod.live_sessions(candidates, psmux=psmux_bin)
+        # Re-listed every redraw: sessions created or killed while the picker
+        # was attached elsewhere show up without restarting it.
+        listing = _list_sessions(
+            candidates, _sweep, live=False, interval_s=SESSION_SNAPSHOT_INTERVAL_S
+        )
+        sessions = listing.sessions
         if not sessions:
+            # Only ever a LIVE answer: _list_sessions sweeps rather than trust an
+            # empty snapshot, so a stale file can never say "nothing runs".
             click.echo(f"  {style('x', fg='red')} No active psmux sessions.")
             click.echo(
                 f"  {style('Run', dim=True)} {style('magent up', bold=True)} {style('or', dim=True)} "
@@ -343,10 +443,18 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
             _attach(focus)
             continue
 
+        hint = None
+        if listing.fell_back and not hint_shown:
+            hint, hint_shown = _SERVE_HINT, True
         statuses = _session_statuses(
             _session_cwds(psmux_bin, sessions, resolved), staleness
         )
-        choice = _read_choice(_session_rows(sessions, statuses), upload_url)
+        choice = _read_choice(
+            _session_rows(sessions, statuses),
+            upload_url,
+            source=_source_label(listing.age_s),
+            hint=hint,
+        )
         if choice is None or choice == "q":
             return
 
