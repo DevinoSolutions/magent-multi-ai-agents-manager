@@ -708,8 +708,9 @@ def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
     nearly stale to the picker.
 
     A failed discovery raises and changes nothing: the old cache and the old
-    file both stay. A failed WRITE never costs the cache: it is logged once per
-    failure streak and the sweep's answer is still returned.
+    file both stay. A write that fails with OSError never costs the cache: it
+    is logged once per failure streak and the sweep's answer is still
+    returned.
     """
     with _sessions_lock:
         sessions = _discover_sessions(UploadHandler.config_path)
@@ -1030,6 +1031,11 @@ def _request_focus(project: str) -> None:
         psmux.detach_client(current)
 
 
+def _cache_fresh(now: float) -> bool:
+    """True while ``now`` still falls inside the snapshot's freshness window."""
+    return now - UploadHandler.sessions_ts <= SESSION_SNAPSHOT_INTERVAL_S
+
+
 class UploadHandler(BaseHTTPRequestHandler):
     config_path: str | None = None
     cached_sessions: ClassVar[list[dict[str, object]]] = []
@@ -1040,13 +1046,14 @@ class UploadHandler(BaseHTTPRequestHandler):
 
     def _sessions(self) -> list[dict[str, object]]:
         # Lock-free fast path: serve's snapshot supervisor normally keeps the
-        # cache fresh, and a request must not queue behind a sweep already in
-        # flight. _refresh_sessions assigns the list before the stamp.
-        if time.time() - UploadHandler.sessions_ts <= SESSION_SNAPSHOT_INTERVAL_S:
+        # cache fresh, and a request with a fresh cache never queues behind a
+        # sweep already in flight. _refresh_sessions assigns the list before
+        # the stamp.
+        if _cache_fresh(time.time()):
             return UploadHandler.cached_sessions
         with _sessions_lock:
             # Re-check: whoever held the lock may have just refreshed.
-            if time.time() - UploadHandler.sessions_ts <= SESSION_SNAPSHOT_INTERVAL_S:
+            if _cache_fresh(time.time()):
                 return UploadHandler.cached_sessions
             return _refresh_sessions()
 

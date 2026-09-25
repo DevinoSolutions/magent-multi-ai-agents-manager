@@ -1824,11 +1824,25 @@ class TestRefreshWritesTheLocalSnapshot:
         assert nodes.read_sessions(NODE_LOCAL).sessions == ("api",)
 
     def test_the_stamp_is_when_the_sweep_returned(self, snapshot_env, monkeypatch):
+        # A raw elapsed-time threshold (`ts >= calls[0] + 0.2`) flakes on
+        # Windows Python 3.10-3.12, where time.time() is 15.6ms-quantized:
+        # comparing against the fake's own return-time read is deterministic
+        # regardless of clock resolution, while the real sleep still keeps
+        # the return time distinguishable from the call's start time.
         calls: list[float] = []
-        _discovers(monkeypatch, "api", calls=calls, delay_s=0.2)
+        returned_at: list[float] = []
+
+        def _fake(_config_path):
+            calls.append(time.time())
+            time.sleep(0.05)
+            returned_at.append(time.time())
+            return [{"name": "api", "session": "api"}]
+
+        monkeypatch.setattr(upload_server, "_discover_sessions", _fake)
         upload_server._refresh_sessions()
         ts = json.loads(snapshot_env.read_text(encoding="utf-8"))["ts"]
-        assert ts >= calls[0] + 0.2
+        assert ts >= returned_at[0]
+        assert ts > calls[0]
 
     def test_it_refreshes_the_request_cache_with_the_same_answer(
         self, snapshot_env, monkeypatch
