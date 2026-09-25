@@ -9,6 +9,8 @@ from typing import ClassVar
 
 import pytest
 
+from magent import nodes, upload_server
+from magent.config import NODE_LOCAL
 from magent.psmux import config_sessions
 from magent.upload_server import (
     UploadHandler,
@@ -1769,3 +1771,178 @@ class TestHotkeySupervisor:
 
         assert calls == []  # never spawned behind the other supervisor's back
         assert seen == [1]  # and still slept rather than spinning
+
+
+@pytest.fixture
+def snapshot_env(monkeypatch, tmp_path):
+    """The node mirror in tmp, an empty request cache, a clean write streak.
+    Returns where the local snapshot lands."""
+    monkeypatch.setattr(nodes, "NODES_DIR", tmp_path / "nodes")
+    monkeypatch.setattr(UploadHandler, "cached_sessions", [])
+    monkeypatch.setattr(UploadHandler, "sessions_ts", 0.0)
+    monkeypatch.setattr(UploadHandler, "config_path", None)
+    monkeypatch.setattr(upload_server, "_snapshot_write_failing", threading.Event())
+    return nodes.sessions_path(NODE_LOCAL)
+
+
+def _discovers(monkeypatch, *names, calls=None, delay_s=0.0):
+    """Make `_discover_sessions` answer `names` as live sessions (socket id ==
+    name), recording when each sweep STARTED and taking `delay_s` to answer."""
+
+    def _fake(_config_path):
+        if calls is not None:
+            calls.append(time.time())
+        time.sleep(delay_s)
+        return [{"name": n, "session": n} for n in names]
+
+    monkeypatch.setattr(upload_server, "_discover_sessions", _fake)
+
+
+class TestRefreshWritesTheLocalSnapshot:
+    def test_it_writes_the_live_socket_ids_in_the_node_mirror_shape(
+        self, snapshot_env, monkeypatch
+    ):
+        _discovers(monkeypatch, "api", "web")
+        upload_server._refresh_sessions(1234.5)
+        assert json.loads(snapshot_env.read_text(encoding="utf-8")) == {
+            "ts": 1234.5,
+            "sessions": ["api", "web"],
+        }
+
+    def test_the_node_mirror_reader_reads_it_back(self, snapshot_env, monkeypatch):
+        # ONE layout and ONE reader for local and node sessions (DECISION-20).
+        _discovers(monkeypatch, "api", "web")
+        upload_server._refresh_sessions(1234.5)
+        assert nodes.read_sessions(NODE_LOCAL) == nodes.NodeSessions(
+            ts=1234.5, sessions=("api", "web")
+        )
+
+    def test_a_socket_configured_twice_is_written_once(self, snapshot_env, monkeypatch):
+        # config_sessions does not dedupe two projects sharing a title.
+        _discovers(monkeypatch, "api", "api")
+        upload_server._refresh_sessions(1.0)
+        assert nodes.read_sessions(NODE_LOCAL).sessions == ("api",)
+
+    def test_the_stamp_is_when_the_sweep_returned(self, snapshot_env, monkeypatch):
+        calls: list[float] = []
+        _discovers(monkeypatch, "api", calls=calls, delay_s=0.2)
+        upload_server._refresh_sessions()
+        ts = json.loads(snapshot_env.read_text(encoding="utf-8"))["ts"]
+        assert ts >= calls[0] + 0.2
+
+    def test_it_refreshes_the_request_cache_with_the_same_answer(
+        self, snapshot_env, monkeypatch
+    ):
+        _discovers(monkeypatch, "api")
+        upload_server._refresh_sessions(1234.5)
+        assert UploadHandler.cached_sessions == [{"name": "api", "session": "api"}]
+        assert UploadHandler.sessions_ts == 1234.5
+
+    def test_a_failed_sweep_writes_nothing_and_keeps_the_cache(
+        self, snapshot_env, monkeypatch
+    ):
+        monkeypatch.setattr(
+            UploadHandler, "cached_sessions", [{"name": "old", "session": "old"}]
+        )
+
+        def _boom(_config_path):
+            raise RuntimeError("psmux exploded")
+
+        monkeypatch.setattr(upload_server, "_discover_sessions", _boom)
+        with pytest.raises(RuntimeError):
+            upload_server._refresh_sessions(1.0)
+        assert not snapshot_env.exists()
+        assert UploadHandler.cached_sessions == [{"name": "old", "session": "old"}]
+
+    def test_a_failed_write_keeps_the_sweep_and_warns_once(
+        self, snapshot_env, monkeypatch, caplog
+    ):
+        _discovers(monkeypatch, "api")
+
+        def _full(_path, _data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(nodes, "write_json_atomic", _full)
+        with caplog.at_level(logging.INFO, logger="magent.upload"):
+            assert upload_server._refresh_sessions(1.0) == [
+                {"name": "api", "session": "api"}
+            ]
+            upload_server._refresh_sessions(2.0)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "session snapshot" in warnings[0].getMessage()
+        assert UploadHandler.sessions_ts == 2.0
+
+    def test_a_write_that_recovers_says_so(self, snapshot_env, monkeypatch, caplog):
+        _discovers(monkeypatch, "api")
+        real_write = nodes.write_json_atomic
+        attempts: list[int] = []
+
+        def _flaky(path, data):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise OSError(13, "Permission denied")
+            real_write(path, data)
+
+        monkeypatch.setattr(nodes, "write_json_atomic", _flaky)
+        with caplog.at_level(logging.INFO, logger="magent.upload"):
+            upload_server._refresh_sessions(1.0)
+            upload_server._refresh_sessions(2.0)
+        assert "session snapshot: writing" in caplog.text
+        assert nodes.read_sessions(NODE_LOCAL).ts == 2.0
+
+
+class TestTheRequestCacheSharesTheSweep:
+    def test_a_fresh_cache_is_served_without_a_sweep(self, snapshot_env, monkeypatch):
+        monkeypatch.setattr(
+            upload_server, "_discover_sessions", lambda _p: pytest.fail("swept")
+        )
+        monkeypatch.setattr(
+            UploadHandler, "cached_sessions", [{"name": "api", "session": "api"}]
+        )
+        monkeypatch.setattr(UploadHandler, "sessions_ts", time.time() - 1)
+        handler = UploadHandler.__new__(UploadHandler)
+        assert handler._sessions() == [{"name": "api", "session": "api"}]
+
+    def test_a_stale_cache_sweeps_and_writes_the_snapshot(
+        self, snapshot_env, monkeypatch
+    ):
+        _discovers(monkeypatch, "api")
+        handler = UploadHandler.__new__(UploadHandler)
+        assert handler._sessions() == [{"name": "api", "session": "api"}]
+        assert nodes.read_sessions(NODE_LOCAL).sessions == ("api",)
+
+    def test_a_fresh_cache_is_served_while_a_sweep_holds_the_lock(
+        self, snapshot_env, monkeypatch
+    ):
+        # The supervisor may be mid-sweep (up to ~19 s on a loaded host); a
+        # request with a fresh cache must not queue behind it.
+        monkeypatch.setattr(
+            UploadHandler, "cached_sessions", [{"name": "api", "session": "api"}]
+        )
+        monkeypatch.setattr(UploadHandler, "sessions_ts", time.time())
+        served: list[list[dict[str, object]]] = []
+        worker = threading.Thread(
+            target=lambda: served.append(
+                UploadHandler.__new__(UploadHandler)._sessions()
+            )
+        )
+        with upload_server._sessions_lock:
+            worker.start()
+            worker.join(timeout=2.0)
+            answered_while_locked = list(served)
+        worker.join(timeout=5.0)
+        assert answered_while_locked == [[{"name": "api", "session": "api"}]]
+
+    def test_concurrent_stale_requests_share_one_sweep(self, snapshot_env, monkeypatch):
+        calls: list[float] = []
+        _discovers(monkeypatch, "api", calls=calls, delay_s=0.2)
+        workers = [
+            threading.Thread(target=UploadHandler.__new__(UploadHandler)._sessions)
+            for _ in range(4)
+        ]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=5.0)
+        assert len(calls) == 1

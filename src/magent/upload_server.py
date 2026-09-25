@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     import logging
     from collections.abc import Callable
 
-from magent import psmux, tailnet
+from magent import nodes, psmux, tailnet
+from magent.config import NODE_LOCAL
 from magent.icons import render_icon
 from magent.lockfile import LockHeld, exclusive_lock
 from magent.log import get_logger
@@ -133,10 +134,13 @@ _FLASH_MSG_MS = 4000
 _FLASH_MSG_MS_MIN = 500
 _FLASH_MSG_MS_MAX = 60000
 
-# Guards UploadHandler.cached_sessions / sessions_ts: UploadHandler is
-# instantiated per-request by ThreadingHTTPServer, so refresh must be
-# single-flight or concurrent requests can race the read-check-write.
-_sessions_lock = threading.Lock()
+# Guards UploadHandler.cached_sessions / sessions_ts and the local session
+# snapshot: UploadHandler is instantiated per-request by ThreadingHTTPServer and
+# serve's snapshot supervisor sweeps on its own thread, so a refresh must be
+# single-flight or they race the read-check-write. Re-entrant because
+# UploadHandler._sessions re-checks freshness under the lock and then calls
+# _refresh_sessions, which takes it again.
+_sessions_lock = threading.RLock()
 
 
 def _flash_duration(raw: str) -> int:
@@ -679,6 +683,58 @@ def _discover_sessions(config_path: str | None) -> list[dict[str, object]]:
     return psmux.discover_sessions(config_path)
 
 
+# --- the local session snapshot (DECISION-20) --------------------------------
+# One sweep feeds the phone page's cache AND ~/.magent/nodes/local/sessions.json,
+# which the session picker paints from instead of sweeping every psmux socket on
+# every redraw. 10 s is the TTL the request cache always had; the picker calls a
+# snapshot stale at twice that (nodes.sessions_stale).
+SESSION_SNAPSHOT_INTERVAL_S = 10.0
+
+# Set while snapshot writes are failing, so a full disk or a locked file is ONE
+# warning (and one "writing again" line on recovery), not one per sweep. An
+# Event, not a module global: set/clear/is_set need no `global` statement, and
+# every transition happens under _sessions_lock anyway.
+_snapshot_write_failing = threading.Event()
+
+
+def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
+    """Sweep once; refresh the request cache and the local session snapshot.
+
+    The sweep is ``psmux.discover_sessions`` -- ``psmux.live_sessions`` over the
+    configured candidates, the one liveness enumeration -- so the snapshot is a
+    cache OF that call, never a second opinion. ``now`` stamps both; left at
+    None it is the moment the sweep RETURNED, because a sweep can take ~19 s on
+    a loaded host and a start stamp would make a just-written snapshot look
+    nearly stale to the picker.
+
+    A failed discovery raises and changes nothing: the old cache and the old
+    file both stay. A failed WRITE never costs the cache: it is logged once per
+    failure streak and the sweep's answer is still returned.
+    """
+    with _sessions_lock:
+        sessions = _discover_sessions(UploadHandler.config_path)
+        stamp = time.time() if now is None else now
+        # List before stamp: UploadHandler._sessions reads the stamp first,
+        # lock-free, so a fresh stamp must never be seen with the old list.
+        UploadHandler.cached_sessions = sessions
+        UploadHandler.sessions_ts = stamp
+        path = nodes.sessions_path(NODE_LOCAL)
+        names = list(dict.fromkeys(_sid(s) for s in sessions))
+        try:
+            nodes.write_json_atomic(path, {"ts": stamp, "sessions": names})
+        except OSError as exc:
+            if not _snapshot_write_failing.is_set():
+                get_logger("upload").warning(
+                    "session snapshot: cannot write %s (%s)", path, exc
+                )
+            _snapshot_write_failing.set()
+        else:
+            if _snapshot_write_failing.is_set():
+                get_logger("upload").info("session snapshot: writing %s again", path)
+            _snapshot_write_failing.clear()
+        return sessions
+
+
 def _build_html(sessions: list[dict[str, object]]) -> str:
     pills = []
     for s in sessions:
@@ -983,14 +1039,16 @@ class UploadHandler(BaseHTTPRequestHandler):
     started_at: float = 0.0
 
     def _sessions(self) -> list[dict[str, object]]:
-        now = time.time()
-        with _sessions_lock:
-            if now - UploadHandler.sessions_ts > 10:
-                UploadHandler.cached_sessions = _discover_sessions(
-                    UploadHandler.config_path
-                )
-                UploadHandler.sessions_ts = now
+        # Lock-free fast path: serve's snapshot supervisor normally keeps the
+        # cache fresh, and a request must not queue behind a sweep already in
+        # flight. _refresh_sessions assigns the list before the stamp.
+        if time.time() - UploadHandler.sessions_ts <= SESSION_SNAPSHOT_INTERVAL_S:
             return UploadHandler.cached_sessions
+        with _sessions_lock:
+            # Re-check: whoever held the lock may have just refreshed.
+            if time.time() - UploadHandler.sessions_ts <= SESSION_SNAPSHOT_INTERVAL_S:
+                return UploadHandler.cached_sessions
+            return _refresh_sessions()
 
     def _send_bytes(self, data: bytes, content_type: str, cache: bool = False) -> None:
         self.send_response(200)
