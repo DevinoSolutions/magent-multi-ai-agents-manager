@@ -288,6 +288,15 @@ def fake_fleet(monkeypatch, tmp_config):
         monkeypatch.setattr(
             psmux_mod, "live_sessions", lambda live, psmux=None, **kw: list(names)
         )
+        # The tmp config's project paths do not resolve, so the real
+        # `_session_cwds` would fall back to a `pane_cwd` probe per session --
+        # spawning the machine's real psmux on every paint. Nothing pinned
+        # here reads a cwd; `_read_choice` stays real.
+        monkeypatch.setattr(
+            session_picker,
+            "_session_cwds",
+            lambda _bin, names, _resolved: dict.fromkeys(names, ""),
+        )
         monkeypatch.setattr(
             session_picker,
             "_session_statuses",
