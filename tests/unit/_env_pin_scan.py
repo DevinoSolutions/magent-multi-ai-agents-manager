@@ -11,9 +11,9 @@ this order::
     env["MAGENT_MCP_RELAY"] = "0"
 
 The scan is indexed on the boost line. For every non-comment line that assigns
-the boost (subscript, ``setenv`` and keyword forms alike, and whatever value
-it carries), the value must be ``"0"`` and each twin must sit at its fixed
-offset below it as the SAME line with only the name swapped. Comparing whole
+the boost (subscript, ``setenv``, keyword and dict-literal forms alike, and
+whatever value it carries), the value must be ``"0"`` and each twin must sit
+at its fixed offset below it as the SAME line with only the name swapped. Comparing whole
 lines, not per-file counts, is the point: a commented-out twin, a twin moved
 to another function, or a boost pin rewritten into a shape the twins no
 longer mirror each fail, naming the file and the line.
@@ -34,8 +34,9 @@ TESTS = Path(__file__).resolve().parents[1]
 BOOST = "MAGENT_PSMUX_BOOST"
 # The twins, in the order they follow the boost line (offset = index + 1).
 TWINS = ("MAGENT_NODE_SYNC", "MAGENT_MCP_RELAY")
-# Any assignment of the boost: env["X"] = "v", setenv("X", "v"), update(X="v").
-_BOOST_ASSIGN = re.compile(BOOST + r'"?\]?\s*[=,]\s*"([^"]*)"')
+# Any assignment of the boost: env["X"] = "v", setenv("X", "v"), update(X="v"),
+# and the dict literal {"X": "v"}.
+_BOOST_ASSIGN = re.compile(BOOST + r'"?\]?\s*[=,:]\s*"([^"]*)"')
 _EXEMPT = {
     # The boost's own tests flip it on purpose; it has no twins to check.
     "test_psmux_boost.py",
