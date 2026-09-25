@@ -99,6 +99,56 @@ class TestSessionCwds:
         }
 
 
+class TestThePickerLoopHandsItsConfigCwdsToEveryPaint:
+    """`TestSessionCwds` pins `_session_cwds` alone; this pins the loop's call.
+
+    Every other loop-driving test here fakes `_session_cwds`, so a loop that
+    stopped passing its config-built `resolved` map (say, `{}`) would leave the
+    file green while every paint probed psmux once per session again -- ~3.4s
+    of first paint, and a real binary spawn against this machine's live fleet.
+    """
+
+    def test_a_paint_reads_the_config_paths_and_never_probes_psmux(
+        self, monkeypatch, tmp_path, tmp_config
+    ):
+        for n in ("api", "web"):
+            (tmp_path / n).mkdir()
+
+        def _probe(name, psmux=None):
+            pytest.fail(f"probed psmux for the cwd of {name!r}")
+
+        painted_cwds: list[dict[str, str]] = []
+        monkeypatch.setattr(psmux_mod, "pane_cwd", _probe)
+        monkeypatch.setattr(psmux_mod, "find_psmux", lambda: "psmux")
+        monkeypatch.setattr(
+            psmux_mod, "live_sessions", lambda names, psmux=None, **kw: list(names)
+        )
+        monkeypatch.setattr(
+            session_picker,
+            "_session_statuses",
+            lambda cwds, staleness=None: (
+                painted_cwds.append(dict(cwds)),
+                dict.fromkeys(cwds, ""),
+            )[1],
+        )
+        monkeypatch.setattr(session_picker, "_consume_focus_target", lambda: None)
+        monkeypatch.setattr(session_picker, "_running_upload_port", lambda: None)
+        monkeypatch.setattr(session_picker, "_read_choice", lambda rows, url: "q")
+        cfg = tmp_config(
+            {
+                "baseDir": str(tmp_path),
+                "projects": [{"path": "api"}, {"path": "web"}],
+            }
+        )
+
+        session_picker._run_sessions_picker(Path(cfg))
+
+        # `_session_cwds` stayed REAL: the cwds reached the paint from config.
+        assert painted_cwds == [
+            {"api": str(tmp_path / "api"), "web": str(tmp_path / "web")}
+        ]
+
+
 class TestSessionStatuses:
     def test_state_is_looked_up_by_the_config_resolved_path(self, monkeypatch):
         seen: list[str] = []
@@ -223,13 +273,27 @@ class TestPickerStalenessComesFromConfig:
 
 
 class TestAttachSession:
-    def _run(self, monkeypatch, rcs):
+    @staticmethod
+    def _rc_script(rcs):
+        """Hand out `rcs` one per attach; one attach too many fails the test
+        by name instead of escaping as a bare StopIteration."""
         seq = iter(rcs)
+
+        def _next_rc():
+            rc = next(seq, _END)
+            if rc is _END:
+                pytest.fail(f"attached past the {len(rcs)} scripted exit codes")
+            return rc
+
+        return _next_rc
+
+    def _run(self, monkeypatch, rcs):
+        next_rc = self._rc_script(rcs)
         calls: list[list[str]] = []
         monkeypatch.setattr(
             session_picker.subprocess,
             "call",
-            lambda cmd: (calls.append(cmd), next(seq))[1],
+            lambda cmd: (calls.append(cmd), next_rc())[1],
         )
         monkeypatch.setattr(session_picker.time, "sleep", lambda s: None)
         resets: list[bool] = []
@@ -255,8 +319,8 @@ class TestAttachSession:
         assert "failed twice" in out and "overloaded" in out
 
     def _outcome(self, monkeypatch, rcs):
-        seq = iter(rcs)
-        monkeypatch.setattr(session_picker.subprocess, "call", lambda cmd: next(seq))
+        next_rc = self._rc_script(rcs)
+        monkeypatch.setattr(session_picker.subprocess, "call", lambda cmd: next_rc())
         monkeypatch.setattr(session_picker.time, "sleep", lambda s: None)
         return session_picker._attach_session("psmux", "sess", lambda: None)
 
@@ -295,7 +359,7 @@ def fake_fleet(monkeypatch, tmp_config):
         monkeypatch.setattr(
             session_picker,
             "_session_cwds",
-            lambda _bin, names, _resolved: dict.fromkeys(names, ""),
+            lambda _bin, sessions, _resolved: dict.fromkeys(sessions, ""),
         )
         monkeypatch.setattr(
             session_picker,
@@ -368,8 +432,8 @@ def drive_picker(monkeypatch, tmp_config):
 
     - `live`: what the fake `psmux.live_sessions` answers.
     - `answers`: what each paint returns.
-    - `attach_ok`: what each attach reports (a bool, or a list consumed in
-      order).
+    - `attach_ok`: what each attach reports (a bool, or a list or tuple
+      consumed in order).
     - `focus`: handed out by the focus-target file exactly once.
     - `sweep_s`: makes the fake sweep as slow as a loaded host.
     - `sweep_raises`: turns any sweep into a test failure. The sweep is still
@@ -396,7 +460,7 @@ def drive_picker(monkeypatch, tmp_config):
         run = _PickerRun(events=[], paints=[])
         replies = iter(answers)
         focus_once = iter([focus])
-        outcomes = list(attach_ok) if isinstance(attach_ok, list) else None
+        outcomes = list(attach_ok) if isinstance(attach_ok, (list, tuple)) else None
 
         def _sweep(names, psmux=None, **kw):
             run.events.append("sweep")
