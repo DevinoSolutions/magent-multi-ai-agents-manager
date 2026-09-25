@@ -1946,3 +1946,115 @@ class TestTheRequestCacheSharesTheSweep:
         for w in workers:
             w.join(timeout=5.0)
         assert len(calls) == 1
+
+
+class TestServeKeepsTheSnapshotFresh:
+    def test_the_first_sweep_runs_before_any_wait(self, monkeypatch):
+        # A picker opened a second after serve starts should find a file.
+        calls: list[int] = []
+        monkeypatch.setattr(upload_server, "_refresh_sessions", lambda: calls.append(1))
+        stop = threading.Event()
+        stop.set()
+        upload_server._supervise_session_snapshot(stop, interval=60.0)
+        assert calls == [1]
+
+    def test_it_sweeps_again_every_interval(self, monkeypatch):
+        stop = threading.Event()
+        calls: list[int] = []
+
+        def _sweep():
+            calls.append(1)
+            if len(calls) == 3:
+                stop.set()
+
+        monkeypatch.setattr(upload_server, "_refresh_sessions", _sweep)
+        upload_server._supervise_session_snapshot(stop, interval=0.0)
+        assert len(calls) == 3
+
+    def test_the_interval_runs_from_sweep_start_to_sweep_start(self, monkeypatch):
+        waits: list[float | None] = []
+
+        class _Stop(threading.Event):
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return True
+
+        monkeypatch.setattr(upload_server, "_refresh_sessions", lambda: time.sleep(0.2))
+        upload_server._supervise_session_snapshot(_Stop(), interval=10.0)
+        assert len(waits) == 1
+        assert 9.0 < waits[0] <= 9.8
+
+    def test_a_sweep_longer_than_the_interval_goes_again_at_once(self, monkeypatch):
+        waits: list[float | None] = []
+
+        class _Stop(threading.Event):
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return True
+
+        monkeypatch.setattr(
+            upload_server, "_refresh_sessions", lambda: time.sleep(0.05)
+        )
+        upload_server._supervise_session_snapshot(_Stop(), interval=0.01)
+        assert waits == [0.0]
+
+    def test_a_failing_sweep_is_logged_once_per_streak_and_retried(
+        self, monkeypatch, caplog
+    ):
+        stop = threading.Event()
+        calls: list[int] = []
+
+        def _sweep():
+            calls.append(1)
+            if len(calls) <= 2:
+                raise RuntimeError("psmux exploded")
+            stop.set()
+
+        monkeypatch.setattr(upload_server, "_refresh_sessions", _sweep)
+        with caplog.at_level(logging.INFO, logger="magent.upload"):
+            upload_server._supervise_session_snapshot(stop, interval=0.0)
+        assert len(calls) == 3
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        assert "session snapshot" in errors[0].getMessage()
+        assert "session snapshot: sweeping again" in caplog.text
+
+    def test_serve_starts_the_supervisor_and_stops_it_on_exit(self, monkeypatch):
+        started: list[tuple[object, tuple[object, ...]]] = []
+        real_thread = threading.Thread
+
+        class _Recording(real_thread):
+            """Records WHAT run_server wanted to run and runs none of it."""
+
+            def __init__(self, *args, target=None, **kwargs) -> None:
+                super().__init__(*args, target=target, **kwargs)
+                self.recorded = (target, tuple(kwargs.get("args", ())))
+
+            def start(self) -> None:
+                started.append(self.recorded)
+
+        monkeypatch.setattr(upload_server.threading, "Thread", _Recording)
+        monkeypatch.setattr(upload_server, "_bind_addresses", lambda _h: ["127.0.0.1"])
+
+        class _FakeServer:
+            def __init__(self, addr, _handler) -> None:
+                self.server_address = addr
+
+            def serve_forever(self) -> None:
+                raise KeyboardInterrupt
+
+            def shutdown(self) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        monkeypatch.setattr(upload_server, "_NoFqdnHTTPServer", _FakeServer)
+        with pytest.raises(KeyboardInterrupt):
+            upload_server.run_server(port=0)
+        (args,) = [
+            a for t, a in started if t is upload_server._supervise_session_snapshot
+        ]
+        stop = args[0]
+        assert isinstance(stop, threading.Event)
+        assert stop.is_set()

@@ -1568,6 +1568,38 @@ def _supervise_psmux_priority(
             return
 
 
+def _supervise_session_snapshot(
+    stop_event: threading.Event, interval: float = SESSION_SNAPSHOT_INTERVAL_S
+) -> None:
+    """Keep the local session snapshot fresh for as long as serve runs.
+
+    Runs on a daemon thread off ``run_server``: one ``_refresh_sessions`` right
+    away (a picker opened a second after serve starts should already find a
+    file), then one every ``interval`` measured START to start, so a slow sweep
+    does not stretch the cadence -- the picker calls a snapshot stale after two
+    intervals, and a start-to-end pause would push a 15 s sweep past that on
+    every cycle. A failed sweep is ONE exception-level line (Sentry) per
+    failure streak and another try next interval; nothing here may take down
+    the server it rides on.
+    """
+    log = get_logger("upload")
+    failing = False
+    while True:
+        started = time.monotonic()
+        try:
+            _refresh_sessions()
+        except Exception:
+            if not failing:
+                log.exception("session snapshot: sweep failed")
+            failing = True
+        else:
+            if failing:
+                log.info("session snapshot: sweeping again")
+            failing = False
+        if stop_event.wait(max(0.0, interval - (time.monotonic() - started))):
+            return
+
+
 def _serve_bind(server: ThreadingHTTPServer, log: logging.Logger) -> None:
     """``serve_forever`` for a SECONDARY bind, on its own daemon thread.
 
@@ -1640,6 +1672,14 @@ def run_server(
         target=_supervise_psmux_priority, args=(boost_stop,), daemon=True
     ).start()
 
+    # ...and the session picker paints from a snapshot of the live sessions
+    # instead of sweeping every psmux socket on every redraw. serve is the one
+    # process that is always up, so it is the one that keeps the snapshot.
+    snapshot_stop = threading.Event()
+    threading.Thread(
+        target=_supervise_session_snapshot, args=(snapshot_stop,), daemon=True
+    ).start()
+
     # Why this is not a bare `try/finally` any more: serve died silently twice
     # in one day and left NOTHING behind -- no traceback (a detached process has
     # no console), no log line, only a pid file whose process was gone. The
@@ -1661,6 +1701,7 @@ def run_server(
     finally:
         hotkey_stop.set()
         boost_stop.set()
+        snapshot_stop.set()
         for s in servers[1:]:
             s.shutdown()  # called from a different thread than its serve_forever -> safe
         for s in servers:
