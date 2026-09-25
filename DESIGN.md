@@ -1811,7 +1811,13 @@ lists from the file while `nodes.sessions_stale` says it is at most two
 intervals old, filtered to its own config's sessions in config order (a serve
 on another config writes the same file), and sweeps live when the file is
 missing or stale (with one dim hint naming `magent serve`), when the user
-presses `r`, or on the paint after an attach failed. A snapshot that names none
+presses `r`, or on the paint after an attach failed. A snapshot is also only
+believed about what it actually probed: when its `swept` list leaves out any of
+this config's candidates -- serve is running, just on another (smaller)
+`--config` -- that sweeps live too and shows `_UNCOVERED_HINT` once per run,
+because a missing row there would mean "never asked", not "not running"; an
+absent or null `swept` reads as None, a complete listing that covers
+everything. A snapshot that names none
 of its sessions is not believed, so "No active psmux sessions" is only ever said
 after a live sweep. That lag is acceptable for a LIST and for nothing else: the
 picker only offers rows, and a row that died since the snapshot costs one failed
