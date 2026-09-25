@@ -193,6 +193,12 @@ def _isolate_magent_home(request, tmp_path, monkeypatch):
     # that starts a real serve would dial real machines. Off for every tier; the
     # tests that are ABOUT the supervisor set it back to "1".
     monkeypatch.setenv("MAGENT_NODE_SYNC", "0")
+    # ...and a fifth, same family as the psmux boost: a real `serve` with the
+    # MCP relay on runs the developer's REAL `stealthy status` -- and, when no
+    # backend answers, stealthy's own cold start, which can evict a wedged
+    # backend (DESIGN.md §2 "The relay is token-gated; the upload page is
+    # not"). Tests that are ABOUT the relay set it back to "1".
+    monkeypatch.setenv("MAGENT_MCP_RELAY", "0")
     log.reset_logging()
     yield
     log.reset_logging()

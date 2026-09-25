@@ -141,6 +141,16 @@ class MagentEnv(BaseSettings):
     # and psmux_boost, 0 is also a TEST-ISOLATION law: a test that starts a real
     # serve would otherwise start a daemon that dials real machines over ssh.
     node_sync: bool = True
+    # Should `magent serve` relay the MCP servers named in settings.mcpRelay to
+    # nodes? (default: 1 / on.) The relay is token-gated (DESIGN.md §2 "The
+    # relay is token-gated; the upload page is not"); 0 turns every
+    # /relay/<name>/mcp route into a 404 and makes provisioning ship no relayed
+    # entry. Like MAGENT_PSMUX_BOOST this is ALSO a test-isolation law: a real
+    # serve with the relay on runs the developer's REAL `stealthy status` and,
+    # when no backend is running, stealthy's own cold start -- no HOME redirect
+    # contains a binary on PATH. tests/conftest.py pins it to 0 for every tier
+    # and every fixture that builds an explicit child env= carries it.
+    mcp_relay: bool = True
 
     @model_validator(mode="after")
     def _no_unknown_magent_vars(self) -> MagentEnv:
