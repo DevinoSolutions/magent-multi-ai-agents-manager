@@ -236,7 +236,7 @@ class TestPickerStalenessComesFromConfig:
             ),
         )
 
-        assert [r.label for r in rows] == ["api", "Back"]
+        assert [r.label for r in rows] == ["api", "Refresh (live sweep)", "Back"]
         assert rows[0].extra == ""
 
     def test_the_default_config_still_paints_a_live_working_session(
@@ -709,3 +709,41 @@ class TestTheHeaderSaysWhereTheListCameFrom:
     def test_no_hint_is_printed_by_default(self, monkeypatch, capsys):
         out = self._render(monkeypatch, capsys)
         assert "magent serve" not in out
+
+
+class TestRForcesALiveSweep:
+    def test_the_rows_end_with_refresh_then_back(self):
+        rows = session_picker._session_rows(["api", "web"], {})
+        assert [r.key for r in rows] == ["1", "2", "r", "q"]
+        assert rows[2].label == "Refresh (live sweep)"
+        assert rows[2].gap_before
+        assert not rows[3].gap_before
+
+    def test_r_is_a_command_not_a_search(self):
+        # A session named `refresh-api` must not swallow the key.
+        state = picker.PickerState(
+            session_picker._session_rows(["refresh-api"], {}),
+            commands=session_picker._PICKER_COMMANDS,
+        )
+        state.press("r")
+        assert state.press(picker.ENTER) == picker.PickerResult(picker.TEXT, "r")
+
+    def test_r_sweeps_live_and_says_so(self, drive_picker):
+        _write_snapshot(["api"])
+        run = drive_picker(["api"], ["api"], "r", "q")
+        assert run.events == ["paint", "sweep", "paint"]
+        assert run.paints[1]["source"] == "(live)"
+        assert run.paints[1]["hint"] is None
+
+    def test_the_paint_after_a_refresh_returns_to_the_snapshot(self, drive_picker):
+        _write_snapshot(["api"])
+        run = drive_picker(["api"], ["api"], "r", "1", "q")
+        assert run.events == ["paint", "sweep", "paint", "attach:api", "paint"]
+
+    def test_a_refresh_that_finds_nothing_live_ends_the_picker(
+        self, drive_picker, capsys
+    ):
+        _write_snapshot(["api"])
+        run = drive_picker(["api"], [], "r")
+        assert run.events == ["paint", "sweep"]
+        assert "No active psmux sessions." in capsys.readouterr().out

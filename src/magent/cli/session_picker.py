@@ -51,9 +51,10 @@ from magent.config import NODE_LOCAL
 from magent.paths import find_config
 from magent.style import style
 
-# The one answer that is a command rather than a search here, so a session
-# literally named `queue` can never shadow "go back".
-_PICKER_COMMANDS = frozenset({"q"})
+# The answers that are commands rather than searches here, so a session
+# literally named `queue` can never shadow "go back" and one named
+# `refresh-api` can never shadow "sweep live now".
+_PICKER_COMMANDS = frozenset({"q", "r"})
 
 
 def _session_cwds(
@@ -287,7 +288,7 @@ def _source_label(age_s: float | None) -> str:
 def _session_rows(
     sessions: list[str], statuses: dict[str, str]
 ) -> list[picker.PickerItem]:
-    """The picker's rows: one per live session, then Back.
+    """The picker's rows: one per live session, then Refresh and Back.
 
     A row's key is its PRINTED number, so filtering the list never renumbers
     what you can see -- and the caller's index math is the same one it has
@@ -298,7 +299,10 @@ def _session_rows(
         status = statuses.get(sess, "")
         extra = (" " * max(2, 26 - len(sess)) + status) if status else ""
         rows.append(picker.PickerItem(str(i), sess, extra=extra))
-    rows.append(picker.PickerItem("q", "Back", key_fg="yellow", gap_before=True))
+    rows.append(
+        picker.PickerItem("r", "Refresh (live sweep)", key_fg="yellow", gap_before=True)
+    )
+    rows.append(picker.PickerItem("q", "Back", key_fg="yellow"))
     return rows
 
 
@@ -398,6 +402,10 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
         path = proj.get("resolved")
         resolved[sid] = path if isinstance(path, str) else ""
 
+    # One-paint override of the snapshot, consumed by the very next paint:
+    # `r` sets it.
+    force_live = False
+
     def _attach(target: str) -> None:
         _attach_session(psmux_bin, target, _reset_terminal)
 
@@ -423,8 +431,9 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
     while True:
         # Re-listed every redraw: sessions created or killed while the picker
         # was attached elsewhere show up without restarting it.
+        live, force_live = force_live, False
         listing = _list_sessions(
-            candidates, _sweep, live=False, interval_s=SESSION_SNAPSHOT_INTERVAL_S
+            candidates, _sweep, live=live, interval_s=SESSION_SNAPSHOT_INTERVAL_S
         )
         sessions = listing.sessions
         if not sessions:
@@ -457,6 +466,9 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
         )
         if choice is None or choice == "q":
             return
+        if choice == "r":
+            force_live = True
+            continue
 
         target = None
         try:
