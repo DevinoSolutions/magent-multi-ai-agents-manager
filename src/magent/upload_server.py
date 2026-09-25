@@ -26,6 +26,7 @@ from magent.config import NODE_LOCAL
 from magent.icons import render_icon
 from magent.lockfile import LockHeld, exclusive_lock
 from magent.log import get_logger
+from magent.nodes import SESSION_SNAPSHOT_INTERVAL_S
 from magent.sessions import FLASH_MSG_MAX, FLASH_TINT_ERR, FLASH_TINT_OK
 
 
@@ -688,9 +689,8 @@ def _discover_sessions(
 # --- the local session snapshot (DECISION-20) --------------------------------
 # One sweep feeds the phone page's cache AND ~/.magent/nodes/local/sessions.json,
 # which the session picker paints from instead of sweeping every psmux socket on
-# every redraw. 10 s is the TTL the request cache always had; the picker calls a
-# snapshot stale at twice that (nodes.sessions_stale).
-SESSION_SNAPSHOT_INTERVAL_S = 10.0
+# every redraw. The cadence, SESSION_SNAPSHOT_INTERVAL_S, lives in the nodes leaf
+# so the picker can read it without importing this module.
 
 # The floor between the END of one supervisor sweep and the start of the next:
 # a sweep slower than the interval must not re-sweep back to back.

@@ -437,7 +437,6 @@ def drive_picker(monkeypatch, tmp_config):
     - `attach_ok`: what each attach reports (a bool, or a list or tuple
       consumed in order).
     - `focus`: handed out by the focus-target file exactly once.
-    - `sweep_s`: makes the fake sweep as slow as a loaded host.
     - `sweep_raises`: turns any sweep into a test failure. The sweep is still
       recorded first, and the failure is `pytest.fail` -- a `BaseException`
       that no `except Exception` in the picker can swallow -- so a pin on
@@ -456,7 +455,6 @@ def drive_picker(monkeypatch, tmp_config):
         attach_ok=True,
         focus=None,
         name=None,
-        sweep_s=0.0,
         sweep_raises=False,
     ):
         run = _PickerRun(events=[], paints=[])
@@ -468,7 +466,6 @@ def drive_picker(monkeypatch, tmp_config):
             run.events.append("sweep")
             if sweep_raises:
                 pytest.fail("the picker swept psmux")
-            time.sleep(sweep_s)
             return [n for n in names if n in live]
 
         def _attach(_bin, target, _reset):
@@ -560,13 +557,11 @@ def _write_snapshot(names, *, age_s=0.0, swept=None):
 
 class TestThePickerPaintsFromTheSnapshot:
     def test_a_fresh_snapshot_paints_with_zero_sweeps(self, drive_picker):
-        # DECISION-20's latency target. The fake sweep costs 2 s, the way a
-        # loaded host does; a paint faster than one sweep cannot have run it.
+        # DECISION-20's latency target: no sweep at all. The fake records
+        # "sweep" before it fails, so `["paint"]` alone proves none ran.
         _write_snapshot(["api", "web"], swept=["api", "web"])
-        began = time.monotonic()
-        run = drive_picker(["api", "web"], ["api", "web"], "q", sweep_s=2.0)
+        run = drive_picker(["api", "web"], ["api", "web"], "q", sweep_raises=True)
         assert run.events == ["paint"]
-        assert time.monotonic() - began < 2.0
 
     def test_the_paint_after_an_attach_reads_the_snapshot_again(self, drive_picker):
         _write_snapshot(["api", "web"])
@@ -580,7 +575,12 @@ class TestThePickerPaintsFromTheSnapshot:
         # config does not own is never offered, and row numbers follow config.
         _write_snapshot(["docs", "ghost", "api"])
         run = drive_picker(["api", "web", "docs"], [], "q")
-        assert run.paints[0]["labels"][:2] == ["api", "docs"]
+        assert run.paints[0]["labels"] == [
+            "api",
+            "docs",
+            "Refresh (live sweep)",
+            "Back",
+        ]
 
     def test_the_header_says_how_old_the_snapshot_is(self, drive_picker):
         _write_snapshot(["api"], age_s=4.0)
@@ -591,13 +591,10 @@ class TestThePickerPaintsFromTheSnapshot:
         run = drive_picker(["api"], ["api"], "q")
         assert run.paints[0]["source"] == "(live)"
 
-    def test_a_stale_snapshot_sweeps_and_names_serve_once(self, drive_picker):
-        _write_snapshot(["api"], age_s=25.0)
-        run = drive_picker(["api"], ["api"], "1", "q")
-        assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
-        assert [p["hint"] for p in run.paints] == [session_picker._SERVE_HINT, None]
-
-    def test_a_missing_snapshot_sweeps_and_names_serve_once(self, drive_picker):
+    @pytest.mark.parametrize("stale", [True, False], ids=["stale", "missing"])
+    def test_no_fresh_snapshot_sweeps_and_names_serve_once(self, drive_picker, stale):
+        if stale:
+            _write_snapshot(["api"], age_s=25.0)
         run = drive_picker(["api"], ["api"], "1", "q")
         assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
         assert [p["hint"] for p in run.paints] == [session_picker._SERVE_HINT, None]
@@ -756,14 +753,18 @@ class TestTheListingHelpers:
         assert "magent serve" in session_picker._SERVE_HINT
         assert session_picker._SERVE_HINT.isascii()
 
+    def test_the_serve_hint_fits_a_narrow_tiled_pane(self):
+        # Printed with a 2-space indent; tiled panes are often under 80 wide.
+        assert len("  " + session_picker._SERVE_HINT) < 80
+
 
 class TestTheHeaderSaysWhereTheListCameFrom:
-    def _render(self, monkeypatch, capsys, **kw) -> str:
+    def _render(self, monkeypatch, capsys, source="(live)", **kw) -> str:
         monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
         monkeypatch.setattr(session_picker.click, "clear", lambda: None)
         monkeypatch.setattr(session_picker.click, "prompt", lambda text, **k: "q")
         session_picker._read_choice(
-            session_picker._session_rows(["api"], {}), None, **kw
+            session_picker._session_rows(["api"], {}), None, source=source, **kw
         )
         return capsys.readouterr().out
 

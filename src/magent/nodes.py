@@ -268,6 +268,14 @@ def resolve(
 # so the test-isolation redirect of NODES_DIR covers all of them.
 
 
+# How often `magent serve` rewrites the LOCAL session snapshot
+# (upload_server._supervise_session_snapshot) -- the TTL its request cache
+# always had. The picker calls that snapshot stale at twice this
+# (sessions_stale). Here, in the leaf both sides already import, so the picker
+# never imports upload_server just to learn the cadence.
+SESSION_SNAPSHOT_INTERVAL_S = 10.0
+
+
 def node_dir(nick: str, *, nodes_dir: Path | None = None) -> Path:
     return (nodes_dir if nodes_dir is not None else NODES_DIR) / nick
 
