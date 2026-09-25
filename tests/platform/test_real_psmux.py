@@ -280,3 +280,25 @@ def test_full_chain_create_attach_in_real_wt_window_teardown(tmp_path):
 
     assert not psmux.has_session(name), f"cleanup left psmux session {name!r} alive"
     assert plat.find_window(title) is None, f"cleanup left window {title!r} open"
+
+
+def test_attach_to_a_session_that_does_not_exist_exits_non_zero():
+    """The picker's failed-attach sweep assumes an attach to a DEAD session
+    exits non-zero -- psmux has lied with exit codes before (a bare
+    `has-session` exits 0 for a socket with no server). Measured here, on a
+    socket name unique to this run so it can never reach the live fleet's
+    servers: no `new-session`, no `kill-server`, nothing to tear down."""
+    binary = psmux.find_psmux()
+    assert binary is not None  # module pytestmark guarantees it
+    sock = f"mgtest-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    result = subprocess.run(
+        [binary, "-L", sock, "attach", "-t", f"{sock}-absent"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode != 0, (
+        f"attach to a missing session exited 0; stdout={result.stdout!r}, "
+        f"stderr={result.stderr!r}"
+    )

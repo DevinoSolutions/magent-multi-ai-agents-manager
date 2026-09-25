@@ -870,3 +870,32 @@ class TestAFailedAttachForcesALiveSweep:
             ["api", "web"], ["api", "web"], "q", focus="web", attach_ok=False
         )
         assert run.events == ["attach:web", "sweep", "paint"]
+
+    def test_a_failed_substring_attach_makes_the_next_paint_live(self, drive_picker):
+        # The fourth row path: a typed fragment, not a digit, name or focus.
+        _write_snapshot(["api", "web"])
+        run = drive_picker(["api", "web"], ["api", "web"], "we", "q", attach_ok=False)
+        assert run.events == ["paint", "attach:web", "sweep", "paint"]
+
+    def test_a_forced_sweep_says_live_and_repeats_no_hint(
+        self, drive_picker, monkeypatch
+    ):
+        # Paint 1 fell back on a stale snapshot and carried the serve hint;
+        # the forced paint 2 is live, says so, and carries none. The snapshot
+        # is still stale on paint 2, so the `live` flag is what proves the
+        # sweep was forced rather than another fallback.
+        real = session_picker._list_sessions
+        forced: list[bool] = []
+
+        def _spy(candidates, sweep, *, live, **kw):
+            forced.append(live)
+            return real(candidates, sweep, live=live, **kw)
+
+        monkeypatch.setattr(session_picker, "_list_sessions", _spy)
+        _write_snapshot(["api", "web"], age_s=25.0)
+        run = drive_picker(["api", "web"], ["api", "web"], "1", "q", attach_ok=False)
+        assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
+        assert forced == [False, True]
+        assert run.paints[0]["hint"] == session_picker._SERVE_HINT
+        assert run.paints[1]["source"] == "(live)"
+        assert run.paints[1]["hint"] is None

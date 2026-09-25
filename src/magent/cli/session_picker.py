@@ -419,8 +419,12 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
     force_live = False
 
     def _attach(target: str) -> None:
-        # A failed attach may mean the row was a session that died after the
-        # snapshot was taken: never offer it twice from the same snapshot.
+        # A failed attach has two causes: the row was a session that died after
+        # the snapshot was taken, or -- more often, per `_attach_session` -- the
+        # host is overloaded. Either way the next paint sweeps live, so a dead
+        # row is never offered twice from the same snapshot. That sweep (~19 s
+        # on a loaded box) lands when the host is least able to take it: a
+        # deliberate trade of load for correctness.
         nonlocal force_live
         if not _attach_session(psmux_bin, target, _reset_terminal):
             force_live = True
