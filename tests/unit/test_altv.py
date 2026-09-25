@@ -336,14 +336,19 @@ class TestFailuresAreSpecific:
         assert set(altv.ALTV_OUTCOMES) == {
             "ok",
             "ok-native",
+            "ok-paths",
             "not-a-magent-window",
             "no-image",
             "clipboard-unreadable",
+            "folder-refused",
+            "file-missing",
+            "too-large",
             "serve-unreachable",
             "upload-rejected",
             "inject-failed",
             "inject-pending",
             "native-failed",
+            "paths-failed",
             "error",
         }
         # Every outcome the user can SEE needs words for the bar. The
@@ -357,8 +362,14 @@ class TestFailuresAreSpecific:
         # into "every outcome that is not an exception". Exactly three
         # outcomes leave the screenshot recoverable: the paste landed (upload
         # or native -- native consumes nothing, the clipboard still holds it),
-        # or it has not landed YET.
-        assert set(altv.ALTV_SAFE_OUTCOMES) == {"ok", "ok-native", "inject-pending"}
+        # or it has not landed YET. `ok-paths` is the local file press: the
+        # paths landed and the files themselves were never touched.
+        assert set(altv.ALTV_SAFE_OUTCOMES) == {
+            "ok",
+            "ok-native",
+            "ok-paths",
+            "inject-pending",
+        }
         assert set(altv.ALTV_SAFE_OUTCOMES) <= set(altv.ALTV_OUTCOMES)
 
 
@@ -516,6 +527,13 @@ class TestStatusBarHygiene:
         from magent.sessions import FLASH_MSG_MAX
 
         assert len(altv._ascii_clip("x" * 400)) == FLASH_MSG_MAX
+
+    def test_no_image_covers_copied_files_too(self):
+        # A press with nothing usable on the clipboard must not tell a user who
+        # copied a file in Explorer that only images count.
+        assert altv.OUTCOME_REASONS["no-image"] == (
+            "clipboard has no image or file - copy one first"
+        )
 
     def test_every_shipped_phrase_is_ascii(self):
         for text in [
@@ -775,3 +793,335 @@ class TestNativeEnabledGate:
         monkeypatch.setenv("MAGENT_ALTV_NATIVE", "0")
         monkeypatch.setattr("magent.env._cached_env", None)
         assert altv.native_enabled() is False
+
+
+class TestTheUploadLimitIsShared:
+    """One number, named the same way on every path that enforces it."""
+
+    def test_the_limit_is_one_hundred_megabytes(self):
+        from magent import sessions, upload_server
+
+        assert sessions.MAX_UPLOAD_BYTES == 100 * 1024 * 1024
+        # The server enforces the very constant the listener pre-checks against.
+        assert upload_server.MAX_UPLOAD_BYTES == sessions.MAX_UPLOAD_BYTES
+
+    def test_the_limit_reads_in_megabytes(self):
+        from magent.sessions import upload_limit_text
+
+        assert upload_limit_text(100 * 1024 * 1024) == "100 MB"
+        # A test-lowered cap still names itself honestly instead of "0 MB".
+        assert upload_limit_text(10) == "10 bytes"
+
+    def test_the_too_large_reason_names_the_limit(self):
+        assert "100 MB" in altv.OUTCOME_REASONS["too-large"]
+
+
+class TestPathsLine:
+    """Several files paste as ONE line; a path is quoted only when it has to be."""
+
+    def test_plain_paths_are_space_separated_and_bare(self):
+        from magent.sessions import paths_line
+
+        assert paths_line(["C:\\a\\x.py", "/tmp/y.zip"]) == "C:\\a\\x.py /tmp/y.zip"
+
+    def test_a_single_plain_path_is_byte_for_byte_itself(self):
+        # Compatibility: the server's one-file inject pasted str(dest) verbatim.
+        from magent.sessions import paths_line
+
+        assert paths_line(["/home/u/.magent/uploads/1_x.png"]) == (
+            "/home/u/.magent/uploads/1_x.png"
+        )
+
+    def test_spaces_and_shell_specials_are_double_quoted(self):
+        from magent.sessions import paths_line
+
+        assert paths_line(["C:\\My Docs\\a b.txt", "/tmp/plain"]) == (
+            '"C:\\My Docs\\a b.txt" /tmp/plain'
+        )
+        for special in ("a;b", "a&b", "a(1)", "a'b", "a|b", "a<b>", "a#b"):
+            assert paths_line([f"/tmp/{special}"]) == f'"/tmp/{special}"', special
+
+    def test_what_double_quotes_still_expand_falls_back_to_single_quotes(self):
+        # Inside "..." a POSIX shell still expands $ and backticks and ends the
+        # string at a ", so those paths go in '...' (a ' inside is '\'').
+        from magent.sessions import paths_line
+
+        assert paths_line(['/tmp/say "hi"']) == "'/tmp/say \"hi\"'"
+        assert paths_line(['/tmp/it\'s "x"']) == "'/tmp/it'\\''s \"x\"'"
+        assert paths_line(["/tmp/a$b"]) == "'/tmp/a$b'"
+        assert paths_line(["/tmp/a`b"]) == "'/tmp/a`b'"
+
+
+def _files(tmp_path, **named: bytes) -> list[str]:
+    """Real files on disk. ``__`` in a key becomes a space, ``_dot_`` a dot."""
+    out = []
+    for name, data in named.items():
+        path = tmp_path / name.replace("__", " ").replace("_dot_", ".")
+        path.write_bytes(data)
+        out.append(str(path))
+    return out
+
+
+class TestFilePress:
+    """Alt+V with files copied in Explorer (CF_HDROP).
+
+    LOCAL (no ssh host): the pane's agent shares this filesystem, so the
+    ORIGINAL paths are pasted -- nothing is uploaded or copied, and there is no
+    size cap. REMOTE: every file travels in ONE upload request and the server
+    pastes all their paths in one line. Either way: one paste attempt, never a
+    retry, and a folder anywhere in the copy refuses the whole press.
+    """
+
+    def _flashes(self, monkeypatch) -> list[tuple[str, str | None]]:
+        seen: list[tuple[str, str | None]] = []
+        monkeypatch.setattr(
+            altv,
+            "flash_async",
+            lambda url, project, message, duration_ms=None, tint=None: seen.append(
+                (message, tint)
+            ),
+        )
+        return seen
+
+    def _sends(self, monkeypatch, delivered: bool = True) -> list[tuple]:
+        from magent import psmux
+
+        calls: list[tuple] = []
+
+        def _send_keys(name, *keys, target=None, literal=False, **kw):
+            calls.append((name, keys, target, literal))
+            return delivered
+
+        monkeypatch.setattr(psmux, "send_keys", _send_keys)
+        return calls
+
+    def _no_upload(self, monkeypatch):
+        monkeypatch.setattr(
+            altv,
+            "upload_files",
+            lambda *a, **k: pytest.fail("this press must never upload"),
+        )
+
+    def test_local_pastes_the_original_paths_in_one_line_and_uploads_nothing(
+        self, monkeypatch, tmp_path
+    ):
+        from magent.sessions import FLASH_TINT_OK, paths_line
+
+        seen = self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch)
+        self._no_upload(monkeypatch)
+        paths = _files(tmp_path, a_dot_py=b"print(1)", my__notes_dot_txt=b"hi")
+
+        outcome = altv.handle_file_press(
+            "http://127.0.0.1:1", "proj", lambda: paths, local=True
+        )
+
+        assert outcome == "ok-paths"
+        # ONE send, the whole selection, literal text, aimed at the pane.
+        assert calls == [("proj", (paths_line(paths),), "proj", True)]
+        assert f'"{paths[1]}"' in calls[0][1][0]  # the spaced one is quoted
+        assert seen[-1] == (f"{altv.FLASH_PREFIX}2 file paths pasted", FLASH_TINT_OK)
+
+    def test_local_has_no_size_cap(self, monkeypatch, tmp_path):
+        self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch)
+        monkeypatch.setattr(altv, "MAX_UPLOAD_BYTES", 4)
+        paths = _files(tmp_path, big_dot_bin=b"x" * 64)
+        assert (
+            altv.handle_file_press("http://x:1", "proj", lambda: paths, local=True)
+            == "ok-paths"
+        )
+        assert len(calls) == 1
+
+    def test_local_narrates_acknowledgement_then_pasting_then_outcome(
+        self, monkeypatch, tmp_path
+    ):
+        from magent import psmux
+
+        order: list[str] = []
+        monkeypatch.setattr(
+            altv,
+            "flash_async",
+            lambda url, project, message, duration_ms=None, tint=None: order.append(
+                message
+            ),
+        )
+        monkeypatch.setattr(
+            psmux, "send_keys", lambda *a, **k: order.append("send") or True
+        )
+        paths = _files(tmp_path, a_dot_py=b"x")
+
+        def _capture():
+            order.append("capture")
+            return paths
+
+        altv.handle_file_press("http://x:1", "proj", _capture, local=True)
+        assert order == [
+            altv.FLASH_PREFIX + altv.PHASE_CAPTURING,
+            "capture",
+            altv.FLASH_PREFIX + altv.PHASE_PASTING,
+            "send",
+            altv.FLASH_PREFIX + "file path pasted",
+        ]
+
+    def test_a_failed_local_paste_is_reported_once_and_never_retried(
+        self, monkeypatch, tmp_path
+    ):
+        from magent.sessions import FLASH_TINT_ERR
+
+        seen = self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch, delivered=False)
+        self._no_upload(monkeypatch)
+        paths = _files(tmp_path, a_dot_py=b"x")
+
+        outcome = altv.handle_file_press(
+            "http://x:1", "proj", lambda: paths, local=True
+        )
+
+        assert outcome == "paths-failed"
+        assert len(calls) == 1  # exactly one attempt: a killed send may have landed
+        assert seen[-1] == (
+            altv.FLASH_PREFIX + altv.OUTCOME_REASONS["paths-failed"],
+            FLASH_TINT_ERR,
+        )
+
+    @pytest.mark.parametrize("local", [True, False])
+    def test_a_folder_refuses_the_whole_press_and_nothing_moves(
+        self, monkeypatch, tmp_path, local
+    ):
+        seen = self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch)
+        self._no_upload(monkeypatch)
+        folder = tmp_path / "some dir"
+        folder.mkdir()
+        # Mixed: a real file AND a folder -- still refused whole, no partial.
+        paths = [*_files(tmp_path, a_dot_py=b"x"), str(folder)]
+
+        outcome = altv.handle_file_press(
+            "http://127.0.0.1:1", "proj", lambda: paths, local=local
+        )
+
+        assert outcome == "folder-refused"
+        assert calls == []
+        assert seen[-1][0] == altv.FLASH_PREFIX + "folders not supported - copy files"
+
+    @pytest.mark.parametrize("local", [True, False])
+    def test_a_file_that_vanished_is_named_and_nothing_moves(
+        self, monkeypatch, tmp_path, local
+    ):
+        seen = self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch)
+        self._no_upload(monkeypatch)
+        paths = [*_files(tmp_path, a_dot_py=b"x"), str(tmp_path / "gone.txt")]
+
+        outcome = altv.handle_file_press(
+            "http://127.0.0.1:1", "proj", lambda: paths, local=local
+        )
+
+        assert outcome == "file-missing"
+        assert calls == []
+        assert seen[-1][0] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["file-missing"]
+
+    def test_an_empty_read_is_unreadable_not_no_image(self, monkeypatch):
+        seen = self._flashes(monkeypatch)
+        self._no_upload(monkeypatch)
+        outcome = altv.handle_file_press("http://x:1", "proj", list, local=True)
+        assert outcome == "clipboard-unreadable"
+        assert "copied files" in seen[-1][0]
+
+    def test_remote_uploads_every_file_in_one_request(self, monkeypatch, tmp_path):
+        seen = self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch)
+        zip_bytes = bytes(range(256)) * 3  # binary, CR/LF included
+        paths = _files(tmp_path, a_dot_zip=zip_bytes, script_dot_py=b"print(1)\r\n")
+        server = _Upload({"ok": True, "paths": ["/u/1", "/u/2"], "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+
+        assert outcome == "ok"
+        assert calls == [], "the SERVER pastes a remote press, never the listener"
+        assert len(server.requests) == 1, "one request carries the whole selection"
+        path, body = server.requests[0]
+        assert path == "/upload?project=proj"
+        assert b'filename="a.zip"' in body and zip_bytes in body
+        assert b'filename="script.py"' in body and b"print(1)\r\n" in body
+        assert b'name="inject"\r\n\r\n1\r\n' in body
+        assert seen[-1][0] == f"{altv.FLASH_PREFIX}2 files sent"
+
+    def test_remote_narrates_uploading_before_the_post(self, monkeypatch, tmp_path):
+        order: list[str] = []
+        monkeypatch.setattr(
+            altv,
+            "flash_async",
+            lambda url, project, message, duration_ms=None, tint=None: order.append(
+                message
+            ),
+        )
+        monkeypatch.setattr(
+            altv,
+            "upload_files",
+            lambda url, project, files: (
+                order.append("upload") or ("ok", "file sent", "")
+            ),
+        )
+        paths = _files(tmp_path, a_dot_py=b"x")
+        altv.handle_file_press("http://x:1", "proj", lambda: paths, local=False)
+        assert order == [
+            altv.FLASH_PREFIX + altv.PHASE_CAPTURING,
+            altv.FLASH_PREFIX + altv.PHASE_UPLOADING,
+            "upload",
+            altv.FLASH_PREFIX + "file sent",
+        ]
+
+    def test_remote_over_the_limit_is_refused_before_any_file_is_read(
+        self, monkeypatch, tmp_path
+    ):
+        import pathlib
+
+        seen = self._flashes(monkeypatch)
+        self._no_upload(monkeypatch)
+        monkeypatch.setattr(altv, "MAX_UPLOAD_BYTES", 10)
+        paths = _files(tmp_path, a_dot_bin=b"x" * 8, b_dot_bin=b"y" * 8)
+        monkeypatch.setattr(
+            pathlib.Path,
+            "read_bytes",
+            lambda self: pytest.fail("an over-limit file must never be read"),
+        )
+
+        outcome = altv.handle_file_press(
+            "http://x:1", "proj", lambda: paths, local=False
+        )
+
+        assert outcome == "too-large"
+        assert seen[-1][0] == altv.FLASH_PREFIX + "too large - 10 bytes limit"
+
+    def test_remote_pending_keeps_its_meaning(self, monkeypatch, tmp_path):
+        seen = self._flashes(monkeypatch)
+        paths = _files(tmp_path, a_dot_py=b"x")
+        server = _Upload({"ok": True, "injected": False, "inject_pending": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "inject-pending"
+        assert seen[-1][0] == (
+            altv.FLASH_PREFIX + "file saved - psmux is slow, paste still pending"
+        )
+
+    def test_an_unexpected_error_is_caught_logged_and_shown(self, monkeypatch, caplog):
+        seen = self._flashes(monkeypatch)
+
+        def _boom():
+            raise OSError("clipboard went away")
+
+        with caplog.at_level("INFO", logger="magent.hotkey"):
+            outcome = altv.handle_file_press("http://x:1", "proj", _boom, local=True)
+        assert outcome == "error"
+        assert "ALTV outcome=error project=proj" in caplog.text
+        assert seen[-1][0] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["error"]

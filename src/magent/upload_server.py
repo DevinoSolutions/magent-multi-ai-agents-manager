@@ -25,7 +25,14 @@ from magent import psmux, tailnet
 from magent.icons import render_icon
 from magent.lockfile import LockHeld, exclusive_lock
 from magent.log import get_logger
-from magent.sessions import FLASH_MSG_MAX, FLASH_TINT_ERR, FLASH_TINT_OK
+from magent.sessions import (
+    FLASH_MSG_MAX,
+    FLASH_TINT_ERR,
+    FLASH_TINT_OK,
+    paths_line,
+    upload_limit_text,
+)
+from magent.sessions import MAX_UPLOAD_BYTES as _SHARED_MAX_UPLOAD_BYTES
 
 
 def _pid_path(port: int) -> Path:
@@ -73,8 +80,10 @@ _UPLOAD_DIR = Path.home() / ".magent" / "uploads"
 
 # Memory-exhaustion guard: reject a declared/actual body past this size
 # instead of reading it all into memory. Not an auth control -- just an
-# operability ceiling on the hot path.
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+# operability ceiling on the hot path. Per REQUEST, so an Alt+V press carrying
+# several files shares one budget. The number lives in `magent.sessions`
+# because the Alt+V listener pre-checks it before reading a file off disk.
+MAX_UPLOAD_BYTES = _SHARED_MAX_UPLOAD_BYTES
 
 # --- Rejected-request drain (P4-02) -----------------------------------------
 # Windows failure mode this guards: when the handler sends an early 4xx and
@@ -90,6 +99,14 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 # on a client which declared more than it actually sent. The cap mirrors the
 # upload ceiling but is its OWN constant -- tuning MAX_UPLOAD_BYTES (or a test
 # lowering it to force a 413) must never quietly unbound the drain.
+#
+# It follows the ceiling up to 100 MB rather than staying at 25, because the
+# client the drain exists for is the honest one that sent a body just past the
+# limit: a drain smaller than the limit stops reading that body partway, closes
+# on unread bytes, and the RST it was built to prevent comes back -- exactly
+# for the over-limit reply that most needs to arrive. Reading up to 100 MB into
+# a discard buffer costs time on a rejected request, never memory: it is read
+# in `_DRAIN_CHUNK_BYTES` blocks and each block is dropped.
 _DRAIN_CAP_BYTES = MAX_UPLOAD_BYTES
 _DRAIN_CHUNK_BYTES = 64 * 1024
 _DRAIN_TIMEOUT_S = 0.5
@@ -224,6 +241,12 @@ body{font-family:-apple-system,system-ui,sans-serif;background:#1e1e2e;color:#cd
 .paste.show{display:block}
 .paste img{display:block;max-width:100%;max-height:40vh;border-radius:6px;
   margin:0 auto 8px;background:#11111b}
+/* A pasted file that is not an image: its name on a tile, where an image would
+   show its preview. */
+.paste-file{display:none;margin:0 auto 8px;padding:18px 12px;border-radius:6px;
+  background:#11111b;color:#cdd6f4;font-size:.85rem;text-align:center;
+  word-break:break-all}
+.paste-file.show{display:block}
 .paste-meta{display:flex;justify-content:space-between;gap:8px;font-size:.75rem;
   color:#9399b2;margin-bottom:8px}
 #paste-dest{color:#89b4fa;font-weight:600}
@@ -268,11 +291,12 @@ body{font-family:-apple-system,system-ui,sans-serif;background:#1e1e2e;color:#cd
 
 <div class="drop" id="drop">
   <span id="drop-label">select a project first</span>
-  <input type="file" id="file" accept="image/*,video/*,.pdf,.txt,.json,.csv,.log" disabled>
+  <input type="file" id="file" disabled>
 </div>
 
 <div class="paste" id="paste-box">
   <img id="paste-img" alt="pasted image">
+  <div class="paste-file" id="paste-file"><span id="paste-name"></span></div>
   <div class="paste-meta">
     <span id="paste-dest"></span>
     <span id="paste-size"></span>
@@ -320,6 +344,14 @@ const toast = document.getElementById('toast');
 const PEND_LABEL = 'saved - paste still pending';
 const PEND_NOTE = ' saved - psmux is slow, paste still pending';
 function isPending(d) { return !!(d && !d.injected && d.inject_pending); }
+
+// Any file type goes, up to the server's own limit -- checked HERE before a
+// byte is sent, so a phone does not spend a minute uploading a file the
+// server will only refuse. Both numbers are filled in from
+// sessions.MAX_UPLOAD_BYTES when the page is served, so they cannot drift.
+const MAX_BYTES = MAX_UPLOAD_BYTES_PLACEHOLDER;
+const MAX_LABEL = 'MAX_UPLOAD_LABEL_PLACEHOLDER';
+const TOO_BIG = 'too large - ' + MAX_LABEL + ' limit';
 
 const chosen = document.getElementById('proj-chosen');
 
@@ -448,6 +480,14 @@ if (allPills.length) {
 input.addEventListener('change', async () => {
   if (!input.files.length || !proj) return;
   const file = input.files[0];
+  if (file.size > MAX_BYTES) {
+    drop.className = 'drop err';
+    label.textContent = file.name + ': ' + TOO_BIG;
+    toast.className = 'toast err';
+    input.value = '';
+    resetDropSoon();
+    return;
+  }
   drop.className = 'drop busy';
   label.textContent = file.name;
 
@@ -477,19 +517,26 @@ input.addEventListener('change', async () => {
     toast.className = 'toast err';
   }
   input.value = '';
+  resetDropSoon();
+});
+
+function resetDropSoon() {
   setTimeout(() => {
     if (drop.classList.contains('ok') || drop.classList.contains('err')) {
       drop.className = 'drop ready';
       label.textContent = 'tap to select file';
     }
   }, 2000);
-});
+}
 
-// Ctrl+V clipboard upload: stage the pasted image (preview + target project),
+// Ctrl+V clipboard upload: stage the pasted file (an image previews, anything
+// else shows its name on a tile; plus the target project),
 // send only on explicit confirm, and show live upload progress. XHR instead of
 // fetch because only XHR exposes upload-progress events.
 const pbox = document.getElementById('paste-box');
 const pimg = document.getElementById('paste-img');
+const pfile = document.getElementById('paste-file');
+const pname = document.getElementById('paste-name');
 const pdest = document.getElementById('paste-dest');
 const psize = document.getElementById('paste-size');
 const pbar = document.getElementById('paste-bar');
@@ -513,7 +560,7 @@ function refreshPaste() {
 pills.forEach(p => p.addEventListener('click', refreshPaste));
 
 function clearStage() {
-  if (staged) URL.revokeObjectURL(staged.url);
+  if (staged && staged.url) URL.revokeObjectURL(staged.url);
   staged = null;
   sending = false;
   pbox.className = 'paste';
@@ -526,24 +573,53 @@ function clearStage() {
 }
 
 window.addEventListener('paste', e => {
-  if (sending) return;  // never swap the image out from under an upload
+  if (sending) return;  // never swap the file out from under an upload
   const items = (e.clipboardData || {}).items || [];
   for (const it of items) {
-    if (it.kind === 'file' && it.type.startsWith('image/')) {
+    // Any FILE item, of any type. A plain-text paste has no file item and
+    // falls through to the browser untouched.
+    if (it.kind === 'file') {
+      const f = it.getAsFile();
+      if (!f) continue;
       e.preventDefault();
-      stageFile(it.getAsFile());
+      stageFile(f);
       return;
     }
   }
 });
 
+// A nameless pasted blob still needs a sensible extension on disk.
+function extFor(type) {
+  const sub = String(type || '').split('/')[1] || '';
+  const known = {'jpeg': 'jpg', 'plain': 'txt', 'svg+xml': 'svg'};
+  if (known[sub]) return known[sub];
+  return /^[a-z0-9]+$/.test(sub) ? sub : 'bin';
+}
+
 function stageFile(file) {
-  if (staged) URL.revokeObjectURL(staged.url);
-  const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  if (file.size > MAX_BYTES) {
+    toast.textContent = (file.name || 'pasted file') + ': ' + TOO_BIG;
+    toast.className = 'toast err';
+    return;
+  }
+  if (staged && staged.url) URL.revokeObjectURL(staged.url);
+  const isImage = String(file.type || '').startsWith('image/');
+  const ext = extFor(file.type);
   const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-  staged = {file: file, url: URL.createObjectURL(file),
-            name: 'paste-' + ts + '.' + ext};
-  pimg.src = staged.url;
+  // The ORIGINAL name when the browser has one (a copied file does); only a
+  // nameless blob gets a generated one.
+  staged = {file: file, url: isImage ? URL.createObjectURL(file) : null,
+            name: file.name || ('paste-' + ts + '.' + ext)};
+  if (isImage) {
+    pimg.src = staged.url;
+    pimg.style.display = '';
+    pfile.className = 'paste-file';
+  } else {
+    pimg.removeAttribute('src');
+    pimg.style.display = 'none';
+    pname.textContent = staged.name;
+    pfile.className = 'paste-file show';
+  }
   psize.textContent = fmtSize(file.size);
   pfill.style.width = '0%';
   pbar.className = 'bar';
@@ -690,7 +766,12 @@ def _build_html(sessions: list[dict[str, object]]) -> str:
     placeholder = (
         "\n".join(pills) if pills else '<p class="none">no active sessions</p>'
     )
-    return _HTML_TEMPLATE.replace("PROJECTS_PLACEHOLDER", placeholder)
+    # The limit first: a session name is user text and must never be
+    # rewritten by a later placeholder pass.
+    page = _HTML_TEMPLATE.replace(
+        "MAX_UPLOAD_BYTES_PLACEHOLDER", str(MAX_UPLOAD_BYTES)
+    ).replace("MAX_UPLOAD_LABEL_PLACEHOLDER", upload_limit_text(MAX_UPLOAD_BYTES))
+    return page.replace("PROJECTS_PLACEHOLDER", placeholder)
 
 
 # --- PWA assets -----------------------------------------------------------
@@ -699,7 +780,7 @@ _MANIFEST = json.dumps(
     {
         "name": "magent upload",
         "short_name": "magent",
-        "description": "Send images straight into your magent: sessions",
+        "description": "Send files straight into your magent: sessions",
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
@@ -855,8 +936,9 @@ INJECT_GRACE_S = 3.0
 INJECT_TIMEOUT_S = 60.0
 
 
-def _inject_paste(project: str, dest: Path) -> tuple[bool, bool]:
-    """Paste ``dest`` into ``project``'s pane. Returns ``(injected, pending)``.
+def _inject_paste(project: str, text: str) -> tuple[bool, bool]:
+    """Paste ``text`` -- the saved file paths as ONE line (``paths_line``) --
+    into ``project``'s pane. Returns ``(injected, pending)``.
 
     The paste runs on its own thread and the caller waits only ``INJECT_GRACE_S``
     for it, because an HTTP handler must not be hostage to a multiplexer: this
@@ -878,7 +960,7 @@ def _inject_paste(project: str, dest: Path) -> tuple[bool, bool]:
         started = time.monotonic()
         try:
             pasted = psmux.send_keys(
-                project, str(dest), target=project, timeout=INJECT_TIMEOUT_S
+                project, text, target=project, timeout=INJECT_TIMEOUT_S
             )
             outcome.append(pasted)
         finally:
@@ -901,10 +983,44 @@ def _inject_paste(project: str, dest: Path) -> tuple[bool, bool]:
     return (False, True)
 
 
+def _dest_for(
+    upload_root: Path, stamp: int, filename: str, taken: list[Path]
+) -> Path | None:
+    """Where one uploaded file lands: ``<stamp>_<sanitized name>`` under the
+    uploads dir, or ``None`` if the name would escape it.
+
+    Two files with one name in one request (or the same second) must never
+    overwrite each other -- the paste would then name one file twice -- so a
+    clash takes ``<stamp>_<n>_<name>`` instead.
+    """
+    basename = Path(filename).name.replace(" ", "_")
+    basename = re.sub(r"[^\w.\-]", "_", basename)
+    if not basename or basename.startswith("."):
+        basename = "upload"
+    dest = (upload_root / f"{stamp}_{basename}").resolve()
+    n = 1
+    while dest in taken or dest.exists():
+        n += 1
+        dest = (upload_root / f"{stamp}_{n}_{basename}").resolve()
+    if not dest.is_relative_to(upload_root):
+        return None
+    return dest
+
+
+# A quoted filename taken whole, so a name with a `;` in it (legal on every OS,
+# and now that any file uploads, a real case) is not cut at the `;` by the
+# token split below. Browsers percent-encode a `"` inside it.
+_FILENAME_RE = re.compile(r'\bfilename="([^"]*)"')
+
+
 def _parse_multipart(
     handler: BaseHTTPRequestHandler,
-) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
-    """Minimal multipart/form-data parser. Returns (fields, files)."""
+) -> tuple[dict[str, str], dict[str, list[tuple[str, bytes]]]]:
+    """Minimal multipart/form-data parser. Returns (fields, files).
+
+    ``files`` keeps EVERY part sent under a name, in order: one Alt+V press
+    carries a whole Explorer selection as several ``file`` parts of one request.
+    """
     content_type = handler.headers.get("Content-Type", "")
     if "boundary=" not in content_type:
         return {}, {}
@@ -923,7 +1039,7 @@ def _parse_multipart(
     parts = body.split(boundary_bytes)
 
     fields: dict[str, str] = {}
-    files: dict[str, tuple[str, bytes]] = {}
+    files: dict[str, list[tuple[str, bytes]]] = {}
 
     for part in parts:
         if not part or part == b"--\r\n" or part == b"--":
@@ -945,9 +1061,12 @@ def _parse_multipart(
                         name = token.split("=", 1)[1].strip('"')
                     elif token.startswith("filename="):
                         filename = token.split("=", 1)[1].strip('"')
+                quoted = _FILENAME_RE.search(line)
+                if quoted:
+                    filename = quoted.group(1)
 
         if filename:
-            files[name] = (filename, file_data)
+            files.setdefault(name, []).append((filename, file_data))
         elif name:
             fields[name] = file_data.decode("utf-8", errors="replace")
 
@@ -1168,6 +1287,7 @@ class UploadHandler(BaseHTTPRequestHandler):
         injected = False
         inject_pending = False
         byte_count = 0
+        file_count = 0
         suffix = ""
         try:
             try:
@@ -1178,7 +1298,16 @@ class UploadHandler(BaseHTTPRequestHandler):
                 return
             if declared > MAX_UPLOAD_BYTES:
                 self._drain_request_body()
-                self._json_response({"ok": False, "error": "File too large"}, 413)
+                self._json_response(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"File too large - "
+                            f"{upload_limit_text(MAX_UPLOAD_BYTES)} limit"
+                        ),
+                    },
+                    413,
+                )
                 return
 
             fields, files = _parse_multipart(self)
@@ -1194,24 +1323,30 @@ class UploadHandler(BaseHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "Unknown project"}, 400)
                 return
 
-            filename, data = files["file"]
-            byte_count = len(data)
-            suffix = Path(filename).suffix
-            basename = Path(filename).name.replace(" ", "_")
-            basename = re.sub(r"[^\w.\-]", "_", basename)
-            if not basename or basename.startswith("."):
-                basename = "upload"
-            safe_name = f"{int(time.time())}_{basename}"
+            parts = files["file"]
+            byte_count = sum(len(data) for _name, data in parts)
+            file_count = len(parts)
+            suffix = ",".join(Path(name).suffix for name, _data in parts)
 
             _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            dest = (_UPLOAD_DIR / safe_name).resolve()
-            if not dest.is_relative_to(_UPLOAD_DIR.resolve()):
-                self._json_response({"ok": False, "error": "Invalid filename"}, 400)
-                return
-            dest.write_bytes(data)
+            upload_root = _UPLOAD_DIR.resolve()
+            stamp = int(time.time())
+            dests: list[Path] = []
+            for filename, _data in parts:
+                dest = _dest_for(upload_root, stamp, filename, dests)
+                if dest is None:
+                    self._json_response({"ok": False, "error": "Invalid filename"}, 400)
+                    return
+                dests.append(dest)
+            # Every name is decided before any byte is written, so an invalid
+            # one refuses the request whole instead of leaving half of it saved.
+            for dest, (_name, data) in zip(dests, parts, strict=True):
+                dest.write_bytes(data)
 
             if inject and psmux.find_psmux():
-                injected, inject_pending = _inject_paste(project, dest)
+                injected, inject_pending = _inject_paste(
+                    project, paths_line([str(d) for d in dests])
+                )
             elif inject:
                 log.warning(
                     "upload project=%s requested inject but psmux is unavailable",
@@ -1222,7 +1357,10 @@ class UploadHandler(BaseHTTPRequestHandler):
             self._json_response(
                 {
                     "ok": True,
-                    "path": str(dest),
+                    # `path` is the first file, as it always was; `paths` is
+                    # every file, in the order they were sent.
+                    "path": str(dests[0]),
+                    "paths": [str(d) for d in dests],
                     "injected": injected,
                     # Three states, not two: pasted, definitely not pasted, and
                     # "still trying". A client that cannot tell the last two
@@ -1231,12 +1369,14 @@ class UploadHandler(BaseHTTPRequestHandler):
                 }
             )
         finally:
-            # INFO outcome line -- project + byte-count + injected + suffix only,
-            # NEVER the original filename (personal data; F-hygiene).
+            # INFO outcome line -- project + counts + injected + suffixes only,
+            # NEVER an original filename (personal data; F-hygiene).
             log.info(
-                "upload project=%s ok=%s bytes=%d injected=%s pending=%s suffix=%s",
+                "upload project=%s ok=%s files=%d bytes=%d injected=%s pending=%s "
+                "suffix=%s",
                 project,
                 ok,
+                file_count,
                 byte_count,
                 injected,
                 inject_pending,
@@ -1248,10 +1388,11 @@ class UploadHandler(BaseHTTPRequestHandler):
             done = project if project in valid_sessions else flagged
             if done and not flagged:
                 if ok:
+                    what = "file" if file_count == 1 else f"{file_count} files"
                     _flash(
                         None,
                         done,
-                        f"magent  {_FB_OK} image uploaded",
+                        f"magent  {_FB_OK} {what} uploaded",
                         _FLASH_OK_MS,
                         style=_MSG_GREEN,
                     )

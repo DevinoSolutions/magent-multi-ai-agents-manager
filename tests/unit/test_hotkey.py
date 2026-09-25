@@ -834,7 +834,7 @@ class TestF2HookDecision:
         from magent.hotkey import HC_ACTION, VK_V, WM_KEYDOWN, _hook_decide
 
         monkeypatch.setattr(hotkey, "get_active_window_title", lambda: "magent:caly")
-        monkeypatch.setattr(hotkey, "clipboard_has_image", lambda: True)
+        monkeypatch.setattr(hotkey, "clipboard_kind", lambda: "image")
         started: list[tuple[object, tuple[object, ...]]] = []
         self._fake_thread(monkeypatch, started)
 
@@ -860,7 +860,7 @@ class TestF2HookDecision:
         from magent.hotkey import HC_ACTION, VK_V, WM_KEYDOWN, _hook_decide
 
         monkeypatch.setattr(hotkey, "get_active_window_title", lambda: "magent:caly")
-        monkeypatch.setattr(hotkey, "clipboard_has_image", lambda: False)
+        monkeypatch.setattr(hotkey, "clipboard_kind", lambda: None)
         monkeypatch.setattr(hotkey.user32, "CallNextHookEx", lambda *a: 0)
         started: list[tuple[object, tuple[object, ...]]] = []
         self._fake_thread(monkeypatch, started)
@@ -877,7 +877,33 @@ class TestF2HookDecision:
         )
         assert started[0][0] is hotkey._altv_report
         assert started[0][1][:3] == ("http://x:8034", "caly", "no-image")
-        assert "clipboard has no image" in started[0][1][3]
+        assert "clipboard has no image or file" in started[0][1][3]
+
+    def test_alt_v_with_copied_files_routes_to_the_file_press(self, monkeypatch):
+        # Files copied in Explorer are an Alt+V press too: the chord is
+        # swallowed and the press carries the clipboard KIND, so _do_upload
+        # reads the files rather than a bitmap.
+        from magent import hotkey
+        from magent.hotkey import HC_ACTION, VK_V, WM_KEYDOWN, _hook_decide
+
+        monkeypatch.setattr(hotkey, "get_active_window_title", lambda: "magent:caly")
+        monkeypatch.setattr(hotkey, "clipboard_kind", lambda: "files")
+        started: list[tuple[object, tuple[object, ...]]] = []
+        self._fake_thread(monkeypatch, started)
+
+        assert (
+            _hook_decide(
+                {"alt_held": True},
+                "http://x:8034",
+                HC_ACTION,
+                WM_KEYDOWN,
+                self._lparam(VK_V),
+                "deskpc",
+            )
+            == 1
+        )
+        assert started[0][0] is hotkey._do_upload
+        assert started[0][1] == ("http://x:8034", "caly", "deskpc", "files")
 
     def test_alt_v_outside_a_magent_window_stays_a_silent_pass_through(
         self, monkeypatch
@@ -952,6 +978,111 @@ class TestAltVIsDelegated:
         # rename cannot leave the listener reporting into a void.
         assert hotkey._altv_report is altv.report
         assert hotkey.OUTCOME_REASONS is altv.OUTCOME_REASONS
+
+    def test_copied_files_take_the_file_press_local_or_remote(self, monkeypatch):
+        # A files press never goes near the image pipeline (or native Ctrl+V):
+        # it is handle_file_press with the CF_HDROP reader, and "local" is
+        # decided by the manifest's ssh_host exactly like the native gate.
+        from magent import hotkey
+
+        seen: list[tuple[str, str, object, bool]] = []
+        monkeypatch.setattr(
+            hotkey,
+            "handle_file_press",
+            lambda url, project, capture, *, local: seen.append(
+                (url, project, capture, local)
+            ),
+        )
+        monkeypatch.setattr(
+            hotkey,
+            "handle_press",
+            lambda *a, **k: pytest.fail("a files press reached the image pipeline"),
+        )
+        monkeypatch.setenv("MAGENT_ALTV_NATIVE", "1")
+        monkeypatch.setattr("magent.env._cached_env", None)
+
+        hotkey._do_upload("http://x:8034", "marka", None, "files")
+        hotkey._do_upload("http://x:8034", "marka", "deskpc", "files")
+        assert seen == [
+            ("http://x:8034", "marka", hotkey.get_clipboard_files, True),
+            ("http://x:8034", "marka", hotkey.get_clipboard_files, False),
+        ]
+
+
+class TestClipboardFiles:
+    """The CF_HDROP half of the win32 capture: which format wins, and reading
+    the paths out of a DROPFILES block.
+
+    Never the real clipboard (it would read -- and a clipboard test would
+    stomp -- the developer's own copy): `_hdrop_paths` is fed a DROPFILES
+    block this test builds in its own GlobalAlloc memory, and `clipboard_kind`
+    is driven through a faked IsClipboardFormatAvailable.
+    """
+
+    @staticmethod
+    def _dropfiles(paths: list[str]) -> tuple[object, int]:
+        import ctypes
+        import struct
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalFree.argtypes = [ctypes.c_void_p]
+        k32.GlobalFree.restype = ctypes.c_void_p
+        # DROPFILES: pFiles, POINT pt, fNC, fWide -- then a double-NUL list.
+        header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
+        body = ("\0".join(paths) + "\0\0").encode("utf-16-le")
+        blob = header + body
+        gmem_fixed = 0x0000
+        hmem = k32.GlobalAlloc(gmem_fixed, len(blob))
+        assert hmem
+        ctypes.memmove(hmem, blob, len(blob))
+        return k32, hmem
+
+    def test_every_path_in_a_drop_list_is_read_in_order(self):
+        from magent import hotkey
+
+        paths = [
+            "C:\\Users\\me\\a.zip",
+            "C:\\Users\\me\\My Docs\\notes (1).txt",
+            "D:\\\N{LATIN SMALL LETTER E WITH ACUTE}t\N{LATIN SMALL LETTER E WITH ACUTE}.py",
+        ]
+        k32, hmem = self._dropfiles(paths)
+        try:
+            assert hotkey._hdrop_paths(hmem) == paths
+        finally:
+            k32.GlobalFree(hmem)
+
+    def test_an_empty_drop_list_reads_as_no_paths(self):
+        from magent import hotkey
+
+        k32, hmem = self._dropfiles([])
+        try:
+            assert hotkey._hdrop_paths(hmem) == []
+        finally:
+            k32.GlobalFree(hmem)
+
+    @pytest.mark.parametrize(
+        ("formats", "kind"),
+        [
+            ({15, 8}, "files"),  # both on the clipboard: files win
+            ({15}, "files"),
+            ({8}, "image"),  # the CF_DIB-only path is unchanged
+            (set(), None),
+        ],
+    )
+    def test_files_win_over_an_image(self, monkeypatch, formats, kind):
+        from magent import hotkey
+
+        monkeypatch.setattr(
+            hotkey.user32, "IsClipboardFormatAvailable", lambda fmt: fmt in formats
+        )
+        assert hotkey.clipboard_kind() == kind
+
+    def test_cf_hdrop_is_the_shell_drop_format(self):
+        from magent.hotkey import CF_HDROP
+
+        assert CF_HDROP == 15
 
 
 class TestHeartbeatWiring:
@@ -1170,7 +1301,7 @@ class TestHookProc:
         lparam = ctypes.cast(ctypes.pointer(kb), ctypes.c_void_p).value
 
         monkeypatch.setattr(hotkey, "get_active_window_title", lambda: "magent:marka")
-        monkeypatch.setattr(hotkey, "clipboard_has_image", lambda: True)
+        monkeypatch.setattr(hotkey, "clipboard_kind", lambda: "image")
 
         started = []
 
@@ -1191,7 +1322,7 @@ class TestHookProc:
         # The third member is the ssh_host the decide call runs with (None =
         # local wiring), threaded through so _do_upload can pick the native
         # path without re-reading the manifest on a keypress.
-        assert started[0][1] == ("http://x:8034", "marka", None)
+        assert started[0][1] == ("http://x:8034", "marka", None, "image")
 
     def test_wrap_calls_callnext_on_exception(self, monkeypatch):
         # The hook callback runs in a ctypes WINFUNCTYPE callback: an

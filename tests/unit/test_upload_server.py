@@ -154,7 +154,7 @@ class TestTheProjectPickerFiltersAsYouType:
         assert "psend.disabled = sending || !proj" in html, (
             "Send stopped being gated on a selected project"
         )
-        assert 'id="file" accept=' in html and " disabled>" in html
+        assert '<input type="file" id="file" disabled>' in html
 
     def test_no_sessions_means_no_filter_box_to_type_into(self):
         # An input whose only possible answer is "no match" is noise; the
@@ -208,6 +208,55 @@ class TestThePageReadsAllThreePasteStates:
             assert healthy in html, f"pending lost its healthy tint: {healthy}"
         for wrong in ("drop err pend", "toast err pend"):
             assert wrong not in html, f"pending is styled as a failure: {wrong}"
+
+
+class TestThePageTakesAnyFile:
+    """The phone page uploads ANY file, not just images -- on both of its
+    paths (the file picker and Ctrl+V), under one size limit it checks BEFORE
+    sending.
+
+    Drift pins on the served page, same cheap style as the classes above; the
+    real-browser proof of a non-image paste is the `browser` e2e tier.
+    """
+
+    def _html(self) -> str:
+        return _build_html([{"name": "p", "path": "x"}])
+
+    def test_the_picker_has_no_type_restriction(self):
+        html = self._html()
+        assert '<input type="file" id="file" disabled>' in html
+        assert "accept=" not in html, "the file picker is filtering types again"
+
+    def test_a_pasted_file_of_any_type_is_staged(self):
+        html = self._html()
+        assert "it.kind === 'file'" in html
+        assert "it.kind === 'file' && it.type.startsWith('image/')" not in html, (
+            "the paste handler still takes images only"
+        )
+
+    def test_a_non_image_shows_a_file_tile_not_a_broken_preview(self):
+        html = self._html()
+        for anchor in ('id="paste-file"', 'id="paste-name"', "pfile.className"):
+            assert anchor in html, f"non-image paste tile missing: {anchor}"
+        # Images keep their preview: the <img> is toggled, not deleted.
+        assert 'id="paste-img"' in html
+
+    def test_the_staged_name_keeps_the_original_filename(self):
+        # A pasted file keeps its own name; only a nameless blob falls back
+        # to the generated paste-<ts>.<ext>.
+        html = self._html()
+        assert "file.name || ('paste-' + ts + '.' + ext)" in html
+
+    def test_the_page_refuses_an_over_limit_file_before_sending_it(self):
+        from magent.sessions import MAX_UPLOAD_BYTES, upload_limit_text
+
+        html = self._html()
+        assert f"const MAX_BYTES = {MAX_UPLOAD_BYTES};" in html
+        assert f"const MAX_LABEL = '{upload_limit_text(MAX_UPLOAD_BYTES)}';" in html
+        assert "PLACEHOLDER" not in html, "a template placeholder leaked"
+        # Both paths check: the picker's change handler and the paste stager.
+        assert html.count("file.size > MAX_BYTES") >= 2
+        assert "'too large - ' + MAX_LABEL + ' limit'" in html
 
 
 class TestConfigSessions:
@@ -303,9 +352,37 @@ class TestParseMultipart:
         fields, files = _parse_multipart(handler)
 
         assert fields["project"] == "marka"
-        assert "file" in files
-        assert files["file"][0] == "test.png"
-        assert files["file"][1] == b"PNGDATA"
+        # Every same-named file part, in order -- one Alt+V press can carry a
+        # whole Explorer selection in one request.
+        assert files["file"] == [("test.png", b"PNGDATA")]
+
+    def test_several_file_parts_under_one_name_all_survive_in_order(self):
+        body = (
+            b"------TestBoundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="a.zip"\r\n'
+            b"\r\n"
+            b"ZIP\r\n"
+            b"------TestBoundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="b.py"\r\n'
+            b"\r\n"
+            b"print(1)\r\n"
+            b"------TestBoundary--\r\n"
+        )
+        _fields, files = _parse_multipart(self._make_handler(body, "----TestBoundary"))
+        assert files["file"] == [("a.zip", b"ZIP"), ("b.py", b"print(1)")]
+
+    def test_a_semicolon_in_a_filename_does_not_cut_it_short(self):
+        # Any file uploads now, and `;` is legal in a filename on every OS; the
+        # header's own `;` token split must not truncate the name at it.
+        body = (
+            b"------TestBoundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="a;b c.txt"\r\n'
+            b"\r\n"
+            b"X\r\n"
+            b"------TestBoundary--\r\n"
+        )
+        _fields, files = _parse_multipart(self._make_handler(body, "----TestBoundary"))
+        assert files["file"] == [("a;b c.txt", b"X")]
 
     def test_parse_multipart_missing_boundary_returns_empty(self):
         # F-D3-006: Content-Type with no boundary= is treated as "no body".
@@ -564,6 +641,97 @@ class TestUploadServerIntegration:
         saved = Path(data["path"])
         assert saved.exists()
         assert saved.read_bytes() == b"FAKEPNG"
+
+    def _post_files(self, *files: tuple[str, bytes]) -> dict:
+        parts = [
+            (
+                b"------B\r\n"
+                b'Content-Disposition: form-data; name="project"\r\n\r\nmarka\r\n'
+                b"------B\r\n"
+                b'Content-Disposition: form-data; name="inject"\r\n\r\n0\r\n'
+            )
+        ]
+        for name, data in files:
+            parts.append(
+                b"------B\r\n"
+                + f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'.encode()
+                + b"Content-Type: application/octet-stream\r\n\r\n"
+                + data
+                + b"\r\n"
+            )
+        body = b"".join(parts) + b"------B--\r\n"
+        conn = self._conn()
+        conn.request(
+            "POST",
+            "/upload",
+            body=body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary=----B",
+                "Content-Length": str(len(body)),
+            },
+        )
+        return json.loads(conn.getresponse().read())
+
+    @pytest.mark.parametrize(
+        ("name", "data"),
+        [
+            ("bundle.zip", b"PK\x03\x04" + bytes(range(256)) * 4),
+            ("script.py", b"print('hi')\r\nprint(2)\n"),
+            ("Makefile", b"all:\n\techo ok\n"),
+        ],
+    )
+    def test_any_file_type_lands_byte_identical(self, name, data):
+        reply = self._post_files((name, data))
+        assert reply["ok"] is True
+        saved = Path(reply["path"])
+        assert saved.name.endswith(f"_{name}")
+        assert saved.read_bytes() == data
+
+    def test_several_files_in_one_request_all_land(self):
+        reply = self._post_files(("a.zip", b"ZIP\x00\x01"), ("b.py", b"print(1)"))
+        assert reply["ok"] is True
+        saved = [Path(p) for p in reply["paths"]]
+        assert [p.read_bytes() for p in saved] == [b"ZIP\x00\x01", b"print(1)"]
+        assert saved[0].name.endswith("_a.zip") and saved[1].name.endswith("_b.py")
+        assert reply["path"] == reply["paths"][0]  # the one-file field is kept
+
+    def test_two_files_with_one_name_never_overwrite_each_other(self):
+        reply = self._post_files(("notes.txt", b"first"), ("notes.txt", b"second"))
+        saved = [Path(p) for p in reply["paths"]]
+        assert len(set(saved)) == 2
+        assert [p.read_bytes() for p in saved] == [b"first", b"second"]
+
+    def test_an_over_limit_upload_names_the_limit(self, monkeypatch):
+        import magent.upload_server as mod
+
+        monkeypatch.setattr(mod, "MAX_UPLOAD_BYTES", 10)
+        body = b"x" * 64
+        conn = self._conn()
+        conn.request(
+            "POST",
+            "/upload",
+            body=body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary=----B",
+                "Content-Length": str(len(body)),
+            },
+        )
+        resp = conn.getresponse()
+        assert resp.status == 413
+        assert json.loads(resp.read()) == {
+            "ok": False,
+            "error": "File too large - 10 bytes limit",
+        }
+
+    def test_the_limit_and_the_drain_that_serves_it(self):
+        # 100 MB, and the reject drain must cover a body the size of the limit:
+        # the honest just-over-the-limit client is exactly who the drain exists
+        # for (a JSON 413 instead of a Windows RST), and a drain SMALLER than
+        # the limit could never finish reading that client's body.
+        import magent.upload_server as mod
+
+        assert mod.MAX_UPLOAD_BYTES == 100 * 1024 * 1024
+        assert mod._DRAIN_CAP_BYTES >= mod.MAX_UPLOAD_BYTES
 
     def test_no_paste_at_all_is_neither_injected_nor_pending(self):
         # The THIRD state of the reply envelope, on the path a client can reach
@@ -995,11 +1163,11 @@ class TestInSessionFeedback:
 
     def test_a_mobile_upload_is_confirmed_on_the_bar(self):
         assert self._post("/upload", project_field="marka")["ok"] is True
-        assert self._wait_flash("image uploaded")
+        assert self._wait_flash("file uploaded")
         # ...at the right session's own socket (a message-style tint may sit
         # between the socket flag and display-message).
         assert any(
-            "-L marka" in f and "display-message" in f and "image uploaded" in f
+            "-L marka" in f and "display-message" in f and "file uploaded" in f
             for f in self._flashes()
         )
 
@@ -1012,8 +1180,71 @@ class TestInSessionFeedback:
         # Regression pin for the "which message won?" race: ?project= means the
         # listener is already narrating this press, so the server says nothing.
         assert self._post("/upload?project=marka")["ok"] is True
-        assert not self._wait_flash("image uploaded", timeout=0.6)
+        assert not self._wait_flash("uploaded", timeout=0.6)
         assert not self._wait_flash("uploading image", timeout=0.1)
+
+    def test_several_files_paste_as_one_line_in_one_send(self):
+        # An Alt+V press with an Explorer selection sends every file in one
+        # request; the pane must get ONE paste carrying all their paths -- not
+        # one paste per file racing each other into the input line.
+        body = (
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="project"\r\n\r\nmarka\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="inject"\r\n\r\n1\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="a.zip"\r\n\r\n'
+            b"ZIP\r\n"
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="b.py"\r\n\r\n'
+            b"PY\r\n"
+            b"------B--\r\n"
+        )
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(
+            "POST",
+            "/upload?project=marka",
+            body=body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary=----B",
+                "Content-Length": str(len(body)),
+            },
+        )
+        reply = json.loads(conn.getresponse().read())
+        assert reply["ok"] is True and reply["injected"] is True
+
+        from magent.sessions import paths_line
+
+        sends = [c for c in self.calls if "send-keys" in c]
+        assert len(sends) == 1, sends
+        assert sends[0][-1] == paths_line(reply["paths"])
+
+    def test_a_mobile_upload_of_several_files_counts_them(self):
+        body = (
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="project"\r\n\r\nmarka\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="inject"\r\n\r\n0\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="a.zip"\r\n\r\n'
+            b"ZIP\r\n"
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="b.py"\r\n\r\n'
+            b"PY\r\n"
+            b"------B--\r\n"
+        )
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(
+            "POST",
+            "/upload",
+            body=body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary=----B",
+                "Content-Length": str(len(body)),
+            },
+        )
+        assert json.loads(conn.getresponse().read())["ok"] is True
+        assert self._wait_flash("2 files uploaded")
 
     def test_an_alt_v_failure_is_left_to_the_listeners_specific_reason(self):
         # The listener's flash says WHICH failure ("serve said HTTP 400:

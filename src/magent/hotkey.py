@@ -35,6 +35,7 @@ from magent.altv import (
     ALTV_LOG_PREFIX,
     OUTCOME_REASONS,
     flash_async,
+    handle_file_press,
     handle_press,
     native_enabled,
 )
@@ -61,6 +62,7 @@ if sys.platform != "win32":
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+shell32 = ctypes.windll.shell32
 
 user32.GetClipboardData.restype = ctypes.c_void_p
 kernel32.GlobalLock.restype = ctypes.c_void_p
@@ -68,6 +70,13 @@ kernel32.GlobalSize.restype = ctypes.c_size_t
 kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
 kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
 kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
+shell32.DragQueryFileW.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_uint,
+    ctypes.c_wchar_p,
+    ctypes.c_uint,
+]
+shell32.DragQueryFileW.restype = ctypes.c_uint
 
 user32.CallNextHookEx.argtypes = [
     ctypes.c_void_p,
@@ -135,6 +144,10 @@ VK_RBUTTON = 0x02
 _MOUSE_BUTTONS = (VK_LBUTTON, VK_RBUTTON)
 _KEY_DOWN_MASK = 0x8000
 CF_DIB = 8
+# Files copied in Explorer: a DROPFILES block listing their absolute paths.
+CF_HDROP = 15
+# DragQueryFileW's index that asks for the file COUNT instead of a name.
+_DRAG_QUERY_COUNT = 0xFFFFFFFF
 BI_RGB = 0
 BI_BITFIELDS = 3
 WH_KEYBOARD_LL = 13
@@ -202,11 +215,46 @@ def get_active_window_title() -> str:
     return window_title(hwnd)
 
 
-def clipboard_has_image() -> bool:
+def clipboard_kind() -> str | None:
+    """What an Alt+V press would send: ``"files"``, ``"image"``, or ``None``.
+
+    Files win when both are present: Explorer can put a thumbnail bitmap
+    beside the file list, and the user copied FILES. No OpenClipboard here --
+    IsClipboardFormatAvailable does not need it, and this runs inside the
+    keyboard hook, where holding the clipboard even briefly is contention
+    with whatever app the user just copied from.
+    """
+    if user32.IsClipboardFormatAvailable(CF_HDROP):
+        return "files"
+    if user32.IsClipboardFormatAvailable(CF_DIB):
+        return "image"
+    return None
+
+
+def _hdrop_paths(hdrop: int) -> list[str]:
+    """Every path in a DROPFILES block, in order.
+
+    The handle belongs to the clipboard: it is only READ here, never
+    DragFinish'd (that would free memory the clipboard still owns).
+    """
+    paths: list[str] = []
+    for i in range(shell32.DragQueryFileW(hdrop, _DRAG_QUERY_COUNT, None, 0)):
+        length = shell32.DragQueryFileW(hdrop, i, None, 0)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        if shell32.DragQueryFileW(hdrop, i, buf, length + 1):
+            paths.append(buf.value)
+    return paths
+
+
+def get_clipboard_files() -> list[str] | None:
+    """The absolute paths of the files copied in Explorer, or ``None``."""
     if not user32.OpenClipboard(None):
-        return False
+        return None
     try:
-        return bool(user32.IsClipboardFormatAvailable(CF_DIB))
+        handle = user32.GetClipboardData(CF_HDROP)
+        if not handle:
+            return None
+        return _hdrop_paths(handle)
     finally:
         user32.CloseClipboard()
 
@@ -501,7 +549,12 @@ def _clear_manifest() -> None:
         _MANIFEST_PATH.unlink()
 
 
-def _do_upload(server_url: str, project: str, ssh_host: str | None = None) -> None:
+def _do_upload(
+    server_url: str,
+    project: str,
+    ssh_host: str | None = None,
+    kind: str = "image",
+) -> None:
     """Run one press off the hook callback, on a thread.
 
     The whole pipeline -- press acknowledgement, capture, upload, outcome -- is
@@ -517,7 +570,18 @@ def _do_upload(server_url: str, project: str, ssh_host: str | None = None) -> No
     replace the whole capture/upload/inject pipeline. That fork is OPT-IN via
     ``MAGENT_ALTV_NATIVE=1`` -- Claude Code ignores an injected 0x16 (see
     ``altv.native_enabled``), so the default stays the upload path.
+
+    ``kind`` is what the hook saw on the clipboard (``clipboard_kind``). Copied
+    FILES take ``altv.handle_file_press`` with the CF_HDROP reader, and there
+    the same ssh-host test decides local (paste the original paths) versus
+    remote (upload them) -- with no opt-in, because a path is text every
+    agent accepts.
     """
+    if kind == "files":
+        handle_file_press(
+            server_url, project, get_clipboard_files, local=ssh_host is None
+        )
+        return
     handle_press(
         server_url,
         project,
@@ -776,7 +840,8 @@ def _hook_decide(
             )
             return int(user32.CallNextHookEx(None, nCode, wParam, lParam))
 
-        if not clipboard_has_image():
+        kind = clipboard_kind()
+        if kind is None:
             # Pass the chord through (the pane may want a plain Alt+V), but say
             # why nothing was uploaded. Pressing it in the right window and
             # getting silence is the exact complaint this exists to answer.
@@ -795,7 +860,9 @@ def _hook_decide(
             return int(user32.CallNextHookEx(None, nCode, wParam, lParam))
 
         threading.Thread(
-            target=_do_upload, args=(server_url, project, ssh_host), daemon=True
+            target=_do_upload,
+            args=(server_url, project, ssh_host, kind),
+            daemon=True,
         ).start()
         return 1
 

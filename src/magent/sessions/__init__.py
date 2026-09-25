@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -260,3 +261,53 @@ def build_flash_url(
     if tint:
         url = f"{url}&tint={quote(tint)}"
     return url
+
+
+# Largest upload `magent serve` accepts, per REQUEST (an Alt+V press carrying a
+# whole Explorer selection is one request). Lives here, not in upload_server,
+# because the Alt+V listener pre-checks the same number BEFORE reading a file
+# off disk -- and altv must stay a leaf that never imports the server.
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+_MIB = 1024 * 1024
+
+
+def upload_limit_text(limit: int) -> str:
+    """The limit as a person reads it: ``"100 MB"``.
+
+    A limit that is not a whole number of megabytes (a test-lowered cap) names
+    its exact byte count rather than rounding to a false ``"0 MB"``.
+    """
+    if limit >= _MIB and limit % _MIB == 0:
+        return f"{limit // _MIB} MB"
+    return f"{limit} bytes"
+
+
+# A path made only of these characters needs no quoting in any shell or prompt
+# it lands in. Backslash is here on purpose: it is the Windows separator, and a
+# bare `C:\x\y.py` is what a user would type.
+_BARE_PATH = re.compile(r"[\w@%+=:,./\\~-]+")
+# What a double-quoted string still interprets in a POSIX shell.
+_DQ_ACTIVE = frozenset('"$`')
+
+
+def _quote_path(path: str) -> str:
+    if _BARE_PATH.fullmatch(path):
+        return path
+    if _DQ_ACTIVE.isdisjoint(path):
+        # Double quotes first: that is what Windows Terminal writes when a file
+        # is dropped on it, and a Windows path cannot contain a `"` anyway.
+        return f'"{path}"'
+    return "'" + path.replace("'", "'\\''") + "'"
+
+
+def paths_line(paths: list[str]) -> str:
+    """Several file paths as ONE pasteable line: space-separated, each quoted
+    only when it has to be.
+
+    One line because a paste is one attempt (the double-paste law): several
+    files are one paste, not one per file racing into the input line. A single
+    plain path comes back byte-for-byte itself, which is exactly what the
+    one-image inject has always pasted.
+    """
+    return " ".join(_quote_path(p) for p in paths)
