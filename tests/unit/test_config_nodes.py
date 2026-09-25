@@ -209,6 +209,13 @@ class TestThePoolIsValidated:
         with pytest.raises(ConfigError, match="'cloud' is reserved"):
             load_config(_cfg(tmp_config, nodes={"cloud": {"host": "h"}}))
 
+    def test_local_is_reserved(self, tmp_config):
+        # ~/.magent/nodes/local/ holds THIS machine's session snapshot, which
+        # serve writes and the picker reads (DECISION-20). A pool node of that
+        # name would share its mirror directory.
+        with pytest.raises(ConfigError, match="'local' is reserved"):
+            load_config(_cfg(tmp_config, nodes={"local": {"host": "h"}}))
+
     def test_a_node_without_a_host_is_refused(self, tmp_config):
         with pytest.raises(
             ConfigError, match=r"settings\.nodes\.second must have a 'host' field"
@@ -403,3 +410,13 @@ class TestNodeProjectsAreValidated:
     def test_a_pool_nobody_uses_is_fine(self, tmp_config):
         cfg = load_config(_cfg(tmp_config, nodes=_TWO, projects=[{"path": "api"}]))
         assert cfg.projects[0].node is None
+
+    def test_local_is_not_a_placement(self, tmp_config):
+        # Reserving the nick must not make it a `node:` value: a project with
+        # no `node` already runs here, so `"node": "local"` stays unknown.
+        with pytest.raises(ConfigError, match="known nodes: second, third"):
+            load_config(
+                _cfg(
+                    tmp_config, nodes=_TWO, projects=[{"path": "api", "node": "local"}]
+                )
+            )

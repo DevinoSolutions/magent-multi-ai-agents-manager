@@ -521,12 +521,16 @@ _ALLOWED_PROJECT_KEYS = {
     "push",
 }
 _ALLOWED_WINDOW_KEYS = {"name", "tool", "command"}
-# The two reserved nicks. `"node": "auto"` is the placement request, not a
+# The three reserved nicks. `"node": "auto"` is the placement request, not a
 # machine; `"node": "cloud"` is the built-in Claude cloud backend, which needs
-# no pool entry. Neither can ever name a pool machine.
+# no pool entry; `local` names THIS machine's own session snapshot in the node
+# mirror (`~/.magent/nodes/local/`, written by `magent serve`, read by the
+# session picker -- DECISION-20). None can ever name a pool machine, and
+# `local` is not a `node:` value either: a project without `node` runs here.
 NODE_AUTO = "auto"
 NODE_CLOUD = "cloud"
-_RESERVED_NICKS = (NODE_AUTO, NODE_CLOUD)
+NODE_LOCAL = "local"
+_RESERVED_NICKS = (NODE_AUTO, NODE_CLOUD, NODE_LOCAL)
 # A nick is drawn into the status bar as ` magent @<nick> `, whose width is
 # cell-counted (spec §9): six ASCII characters is the budget.
 _NODE_NICK_RE = re.compile(r"[a-z0-9-]{1,6}")
