@@ -702,8 +702,12 @@ SNAPSHOT_MIN_GAP_S = 1.0
 # every transition happens under _sessions_lock anyway.
 _snapshot_write_failing = threading.Event()
 
-# Set while serve has no psmux binary, so "nothing to snapshot" is ONE info line
-# per streak, not one per sweep. Same Event device as the write streak above.
+# Set once serve finds no psmux binary, so "nothing to snapshot" is ONE info
+# line per serve process, not one per sweep. `psmux.find_psmux` is cached for
+# the process lifetime, so a serve started without psmux never sees one appear:
+# a psmux installed later needs a serve restart before a snapshot is written.
+# The clear() below is therefore not a live recovery path; it only keeps the
+# flag honest should the lookup ever answer differently (tests patch it).
 _snapshot_no_psmux = threading.Event()
 
 
@@ -727,8 +731,10 @@ def _refresh_sessions(now: float | None = None) -> list[dict[str, object]]:
     tell "probed and dead" from "never asked" (``nodes.NodeSessions``).
 
     With no psmux binary there is nothing to snapshot, so no file is written
-    (one info line per streak) and the picker sees a missing snapshot, not a
-    fresh one that covers none of its sessions; an old file is left to go stale.
+    (one info line per serve process -- the binary lookup is cached, so a psmux
+    installed after serve started takes a serve restart) and the picker sees a
+    missing snapshot, not a fresh one that covers none of its sessions; an old
+    file is left to go stale.
     """
     with _sessions_lock:
         probed, sessions = _discover_sessions(UploadHandler.config_path)

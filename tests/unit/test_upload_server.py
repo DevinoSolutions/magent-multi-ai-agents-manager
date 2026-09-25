@@ -1884,7 +1884,8 @@ class TestRefreshWritesTheLocalSnapshot:
         )
 
     def test_a_socket_configured_twice_is_written_once(self, snapshot_env, monkeypatch):
-        # config_sessions does not dedupe two projects sharing a title.
+        # config_sessions now dedupes too; this pins that the snapshot writer
+        # does not depend on it -- any sweep answering a name twice is one row.
         _discovers(monkeypatch, "api", "api")
         upload_server._refresh_sessions(1.0)
         assert nodes.read_sessions(NODE_LOCAL).sessions == ("api",)

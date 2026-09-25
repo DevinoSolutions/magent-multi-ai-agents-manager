@@ -1268,6 +1268,39 @@ def _field_str(d: dict[str, object], key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _local_session(
+    seen: set[str],
+    *,
+    enabled: bool,
+    tool: str,
+    host: str | None,
+    title: str | None,
+    path: str,
+) -> tuple[str, str] | None:
+    """``(leaf, session id)`` when a configured project is a NEW psmux session
+    on this machine, else None; a returned id is recorded in ``seen``.
+
+    THE rule, shared by ``eligible_projects`` (typed config) and
+    ``config_sessions`` (raw JSON): enabled, a CLI agent rather than an IDE,
+    local (no ``host`` -- a remote project's session lives on a machine this
+    psmux cannot see), and the first entry to claim its session id. Duplicate
+    config entries for a project used to produce two identical status rows,
+    hence two identically-titled attach windows -- and the second could never
+    be tiled, since both resolve to the same window handle.
+    """
+    from magent.sessions import is_ide_tool
+    from magent.titles import get_leaf_name
+
+    if not enabled or is_ide_tool(tool) or host:
+        return None
+    leaf = title or get_leaf_name(path)
+    sid = session_name(leaf)
+    if sid in seen:
+        return None
+    seen.add(sid)
+    return leaf, sid
+
+
 def eligible_projects(
     config: MagentConfig,
     group: str | None = None,
@@ -1298,8 +1331,7 @@ def eligible_projects(
     which is byte-for-byte today's probe for every project.
     """
     from magent.launch import _expand_base_dir, _resolve_path
-    from magent.sessions import build_start_command, is_ide_tool
-    from magent.titles import get_leaf_name
+    from magent.sessions import build_start_command
 
     base_dir = config.base_dir
     if base_dir:
@@ -1308,24 +1340,22 @@ def eligible_projects(
     out: list[dict[str, object]] = []
     seen: set[str] = set()
     for proj in config.projects:
-        if not proj.enabled:
-            continue
+        # The group filter runs BEFORE the shared rule, so an out-of-group
+        # duplicate never claims a session id the in-group entry needs.
         if group and (not proj.group or proj.group.lower() != group.lower()):
             continue
         tool = proj.tool or config.settings.default_tool
-        if is_ide_tool(tool):
+        named = _local_session(
+            seen,
+            enabled=proj.enabled,
+            tool=tool,
+            host=proj.host,
+            title=proj.title,
+            path=proj.path,
+        )
+        if named is None:
             continue
-        if proj.host:
-            continue
-        leaf = proj.title or get_leaf_name(proj.path)
-        sid = session_name(leaf)
-        # One session id, one entry: duplicate config entries for a project
-        # produced two identical status rows, hence two identically-titled
-        # attach windows -- and the second could never be tiled, since both
-        # resolve to the same window handle. First occurrence wins.
-        if sid in seen:
-            continue
-        seen.add(sid)
+        leaf, sid = named
         resolved = _resolve_path(proj.path, base_dir)
         out.append(
             {
@@ -1654,8 +1684,6 @@ def config_sessions(config_path: str | None) -> list[dict[str, object]]:
     # VS Code" hotkey) needs an absolute one.
     from magent.launch import _expand_base_dir, _resolve_path
     from magent.paths import find_config
-    from magent.sessions import is_ide_tool
-    from magent.titles import get_leaf_name
 
     config_file = find_config(config_path)
     if not config_file.exists():
@@ -1668,20 +1696,30 @@ def config_sessions(config_path: str | None) -> list[dict[str, object]]:
         _expand_base_dir(raw_base) if isinstance(raw_base, str) and raw_base else None
     )
     out: list[dict[str, object]] = []
+    seen: set[str] = set()
     for p in data.get("projects", []):
-        if not p.get("enabled", True):
-            continue
         tool = p.get("tool", default_tool)
-        if isinstance(tool, str) and is_ide_tool(tool):
+        host = p.get("host")
+        title = p.get("title")
+        # The same rule `eligible_projects` applies, so serve's snapshot, the
+        # picker and `sessions --json` name the same sessions: a different
+        # leaf and the picker never finds a project in serve's `swept`; a
+        # remote project here and it reads as a local session forever dead.
+        named = _local_session(
+            seen,
+            enabled=bool(p.get("enabled", True)),
+            tool=tool if isinstance(tool, str) else "",
+            host=host if isinstance(host, str) else None,
+            title=title if isinstance(title, str) else None,
+            path=p["path"],
+        )
+        if named is None:
             continue
-        # The leaf exactly as `eligible_projects` derives it: serve's snapshot
-        # and the picker must name a session identically, or the picker never
-        # finds it in serve's `swept` and sweeps live on every paint.
-        proj_name = p.get("title") or get_leaf_name(p["path"])
+        proj_name, sid = named
         out.append(
             {
                 "name": proj_name,
-                "session": session_name(proj_name),
+                "session": sid,
                 "path": p["path"],
                 # "" (never None) when the folder can't be resolved, so a JSON
                 # consumer can treat it as a plain string field.

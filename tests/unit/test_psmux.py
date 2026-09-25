@@ -350,6 +350,54 @@ class TestEligibleProjectsDedupe:
         assert out[0]["path"] == "/a/api"
 
 
+def _config_sessions_of(tmp_path, projects):
+    cfg = tmp_path / "magent.config.json"
+    cfg.write_text(json.dumps({"projects": projects}), encoding="utf-8")
+    return [psmux.socket_id(d) for d in psmux.config_sessions(str(cfg))]
+
+
+class TestConfigSessionsKeepsEligibleProjectsRule:
+    """`config_sessions` is the raw-JSON twin of `eligible_projects` (serve's
+    snapshot, `sessions --json` and fleet name resolution read it), so it must
+    answer "which projects are local psmux sessions" the same way -- or a
+    remote project shows up as a local session that is forever dead."""
+
+    def test_a_host_project_is_not_a_local_session(self, tmp_path):
+        sids = _config_sessions_of(
+            tmp_path,
+            [
+                {"path": "/w/api", "tool": "claude"},
+                {"path": "/w/web", "tool": "claude", "host": "devbox"},
+            ],
+        )
+        assert sids == ["api"]
+
+    def test_a_project_configured_twice_is_one_session(self, tmp_path):
+        sids = _config_sessions_of(
+            tmp_path,
+            [
+                {"path": "/w/api", "tool": "claude"},
+                {"path": "/w/api", "tool": "claude"},
+            ],
+        )
+        assert sids == ["api"]
+
+    def test_the_first_of_two_duplicates_wins(self, tmp_path):
+        cfg = tmp_path / "magent.config.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "projects": [
+                        {"path": "/a/api", "tool": "claude"},
+                        {"path": "/b/api", "tool": "codex"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert [d["path"] for d in psmux.config_sessions(str(cfg))] == ["/a/api"]
+
+
 def _sids_from_config_sessions(tmp_path, paths):
     cfg = tmp_path / "magent.config.json"
     cfg.write_text(
@@ -364,10 +412,26 @@ def _sids_from_eligible_projects(_tmp_path, paths):
     return {psmux.socket_id(d) for d in psmux.eligible_projects(cfg)}
 
 
+def _sids_from_the_launch_path(_tmp_path, paths):
+    # The CREATOR side: `--go` titles a project's window with
+    # `titles.generate_titles`, then names the psmux session it creates (and
+    # the window it tiles) from that title via `launch._psmux_session_name`.
+    # A single-window project is the first title.
+    from magent.launch import _psmux_session_name
+    from magent.titles import generate_titles
+
+    return {_psmux_session_name(generate_titles(None, p, None)[0]) for p in paths}
+
+
 # Every helper that turns a configured project into a psmux session id. Serve's
 # snapshot `swept` comes from the first, the picker's candidates from the
-# second; a new helper is one more entry here.
-_SID_NAMERS = [_sids_from_config_sessions, _sids_from_eligible_projects]
+# second, and the session `--go` actually creates from the third; a new helper
+# is one more entry here.
+_SID_NAMERS = [
+    _sids_from_config_sessions,
+    _sids_from_eligible_projects,
+    _sids_from_the_launch_path,
+]
 
 
 class TestOneSessionNamePerProject:

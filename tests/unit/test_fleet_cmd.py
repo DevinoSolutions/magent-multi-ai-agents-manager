@@ -355,6 +355,29 @@ class TestSessionsJson:
         assert by_name["upup"]["live"] is False
         assert by_name["upup"]["state"] == "dead"
 
+    def test_a_remote_project_has_no_row(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        # A `host` project's session lives on another machine: this box's psmux
+        # can never see it, so a row here could only ever read "dead".
+        fake = make_fake_psmux(
+            tmp_path, pane=f"PS> claude\nFable 5.1 {MID} high", live=["caramel"]
+        )
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        cfg = tmp_config(
+            {
+                "projects": [
+                    {"path": str(tmp_path / "caramel"), "title": "caramel"},
+                    {"path": "/srv/upup", "title": "upup", "host": "devbox"},
+                ]
+            }
+        )
+
+        result = runner.invoke(cli.main, ["--config", cfg, "sessions", "--json"])
+
+        assert result.exit_code == 0
+        assert [r["name"] for r in json.loads(result.stdout)] == ["caramel"]
+
     def test_empty_config_is_empty_array(
         self, runner, tmp_config, tmp_path, monkeypatch
     ):
