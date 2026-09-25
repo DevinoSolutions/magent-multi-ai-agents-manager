@@ -239,6 +239,14 @@ def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> b
 # are often narrower than 80.
 _SERVE_HINT = "no fresh snapshot, swept live (`magent serve` makes this instant)"
 
+# Its sibling, also once per run, for a snapshot that is fresh but never probed
+# one of this config's sessions. Serve re-reads its config every sweep, so that
+# persisting means serve runs on ANOTHER config file -- and every paint here
+# pays a live sweep until it does not. Same ASCII rule, under 78 with indent.
+_UNCOVERED_HINT = (
+    "snapshot misses this config, swept live (is serve on another --config?)"
+)
+
 
 @dataclass(frozen=True)
 class _Listing:
@@ -325,9 +333,9 @@ def _read_choice(
     """Paint the session list and return the answer, lowercased. None means the
     user escaped out, which is the same as choosing Back.
 
-    ``source`` says where the rows came from (`_source_label`); ``hint`` is the
-    one-time serve hint. Both live in the header because the raw-key picker
-    clears and repaints the header on every keystroke."""
+    ``source`` says where the rows came from (`_source_label`); ``hint`` is a
+    one-time serve or uncovered hint. Both live in the header because the
+    raw-key picker clears and repaints the header on every keystroke."""
 
     def _header() -> None:
         _banner()
@@ -432,7 +440,7 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
         # The one liveness enumeration (module docstring).
         return psmux_mod.live_sessions(candidates, psmux=psmux_bin)
 
-    hint_shown = False
+    hint_shown = uncovered_hint_shown = False
     while True:
         # Re-listed every redraw: sessions created or killed while the picker
         # was attached elsewhere show up within one snapshot interval, or at
@@ -459,9 +467,12 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
             continue
 
         hint = None
-        # Only for a missing/stale snapshot: an uncovered one means serve IS
-        # running (on another config), and the hint would say otherwise.
-        if listing.fell_back and not listing.uncovered and not hint_shown:
+        # The serve hint only for a missing/stale snapshot: an uncovered one
+        # means serve IS running (on another config), so it gets its own hint.
+        if listing.uncovered:
+            if not uncovered_hint_shown:
+                hint, uncovered_hint_shown = _UNCOVERED_HINT, True
+        elif listing.fell_back and not hint_shown:
             hint, hint_shown = _SERVE_HINT, True
         statuses = _session_statuses(
             _session_cwds(psmux_bin, sessions, resolved), staleness

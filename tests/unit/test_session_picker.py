@@ -655,14 +655,18 @@ class TestASnapshotMustCoverThePickersConfig:
         assert run.paints[0]["labels"][:3] == ["api", "web", "docs"]
         assert run.paints[0]["source"] == "(live)"
 
-    def test_the_serve_hint_is_not_shown_when_serve_is_running_elsewhere(
+    def test_serve_on_another_config_is_named_once_not_the_serve_hint(
         self, drive_picker
     ):
         # The snapshot IS fresh -- serve is up, on another config. "no fresh
-        # snapshot ... magent serve makes this instant" would be false here.
+        # snapshot ... magent serve makes this instant" would be false here,
+        # but silence would leave every paint paying a live sweep unexplained.
         _write_snapshot(["api"], swept=["api"])
-        run = drive_picker(["api", "docs"], ["api", "docs"], "q")
-        assert run.paints[0]["hint"] is None
+        run = drive_picker(["api", "docs"], ["api", "docs"], "1", "q")
+        assert run.events == ["sweep", "paint", "attach:api", "sweep", "paint"]
+        hints = [p["hint"] for p in run.paints]
+        assert hints == [session_picker._UNCOVERED_HINT, None]
+        assert session_picker._SERVE_HINT not in hints
 
     def test_a_snapshot_that_probed_every_candidate_is_trusted(self, drive_picker):
         # docs was probed and found dead: not listed, and no sweep.
@@ -756,6 +760,14 @@ class TestTheListingHelpers:
     def test_the_serve_hint_fits_a_narrow_tiled_pane(self):
         # Printed with a 2-space indent; tiled panes are often under 80 wide.
         assert len("  " + session_picker._SERVE_HINT) < 80
+
+    def test_the_uncovered_hint_names_another_config_in_ascii(self):
+        assert "--config" in session_picker._UNCOVERED_HINT
+        assert session_picker._UNCOVERED_HINT.isascii()
+
+    def test_the_uncovered_hint_fits_a_narrow_tiled_pane(self):
+        # Same 2-space indent, and under 78 columns with it.
+        assert len("  " + session_picker._UNCOVERED_HINT) < 78
 
 
 class TestTheHeaderSaysWhereTheListCameFrom:
