@@ -1647,7 +1647,6 @@ def config_sessions(config_path: str | None) -> list[dict[str, object]]:
     """Eligible psmux sessions from config — no psmux binary calls, fast path
     for the upload server's session list."""
     import json
-    from pathlib import Path
 
     # Same machinery `eligible_projects` uses, imported in-body in the same
     # style: a configured ``path`` may be relative to ``baseDir``, and every
@@ -1656,6 +1655,7 @@ def config_sessions(config_path: str | None) -> list[dict[str, object]]:
     from magent.launch import _expand_base_dir, _resolve_path
     from magent.paths import find_config
     from magent.sessions import is_ide_tool
+    from magent.titles import get_leaf_name
 
     config_file = find_config(config_path)
     if not config_file.exists():
@@ -1674,7 +1674,10 @@ def config_sessions(config_path: str | None) -> list[dict[str, object]]:
         tool = p.get("tool", default_tool)
         if isinstance(tool, str) and is_ide_tool(tool):
             continue
-        proj_name = p.get("title") or Path(p["path"]).name
+        # The leaf exactly as `eligible_projects` derives it: serve's snapshot
+        # and the picker must name a session identically, or the picker never
+        # finds it in serve's `swept` and sweeps live on every paint.
+        proj_name = p.get("title") or get_leaf_name(p["path"])
         out.append(
             {
                 "name": proj_name,

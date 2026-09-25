@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import logging
 import os
 import re
@@ -347,6 +348,44 @@ class TestEligibleProjectsDedupe:
         assert [p["session"] for p in out] == ["api"]
         assert out[0]["tool"] == "claude"
         assert out[0]["path"] == "/a/api"
+
+
+def _sids_from_config_sessions(tmp_path, paths):
+    cfg = tmp_path / "magent.config.json"
+    cfg.write_text(
+        json.dumps({"projects": [{"path": p, "tool": "claude"} for p in paths]}),
+        encoding="utf-8",
+    )
+    return {psmux.socket_id(d) for d in psmux.config_sessions(str(cfg))}
+
+
+def _sids_from_eligible_projects(_tmp_path, paths):
+    cfg = _cfg([ProjectConfig(path=p, tool="claude") for p in paths])
+    return {psmux.socket_id(d) for d in psmux.eligible_projects(cfg)}
+
+
+# Every helper that turns a configured project into a psmux session id. Serve's
+# snapshot `swept` comes from the first, the picker's candidates from the
+# second; a new helper is one more entry here.
+_SID_NAMERS = [_sids_from_config_sessions, _sids_from_eligible_projects]
+
+
+class TestOneSessionNamePerProject:
+    """Serve and the picker must name a project's session identically. When
+    they disagreed (pathlib ``.name`` vs ``titles.get_leaf_name``) the project
+    was never in serve's ``swept``, so every picker paint swept live and the
+    "no fresh snapshot" hint was suppressed -- a silent slowdown."""
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/work/api/.", "/work/api/", "C:\\work\\api", "C:\\work\\api\\"],
+        ids=["dot-leaf", "trailing-slash", "backslash", "backslash-trailing"],
+    )
+    def test_every_helper_yields_the_same_sid(self, tmp_path, path):
+        answers = [namer(tmp_path, [path]) for namer in _SID_NAMERS]
+        assert all(a == answers[0] for a in answers), dict(
+            zip([n.__name__ for n in _SID_NAMERS], answers, strict=True)
+        )
 
 
 class TestEligibleProjectsFreshStart:
