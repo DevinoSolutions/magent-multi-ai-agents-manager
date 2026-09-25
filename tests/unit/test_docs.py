@@ -30,7 +30,7 @@ import re
 import click
 import pytest
 
-from magent import cli
+from magent import cli, config
 from magent.cli.docs import _SETTINGS_FIELD_DOCS, _generate_docs
 from magent.config import Settings, settings_to_dict
 
@@ -213,6 +213,17 @@ class TestEverySettingsFieldHasARow:
         doc = _generate_docs()
         for name, *_ in _SETTINGS_FIELD_DOCS:
             assert f"| `{name}` |" in doc
+
+
+class TestTheNodesRowNamesEveryReservedNick:
+    """`config._RESERVED_NICKS` is what load_config refuses as a pool nick; the
+    reference must name every one, or a user picks `local` from the docs and
+    meets a ConfigError the docs never mentioned."""
+
+    def test_every_reserved_nick_is_named_in_the_nodes_row(self):
+        (desc,) = [d for name, _t, _dflt, d in _SETTINGS_FIELD_DOCS if name == "nodes"]
+        missing = [nick for nick in config._RESERVED_NICKS if f"`{nick}`" not in desc]
+        assert missing == []
 
 
 class TestTheMachineReadableFlagsKeepTheirRows:
