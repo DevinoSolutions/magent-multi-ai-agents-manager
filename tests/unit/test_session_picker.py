@@ -234,6 +234,22 @@ class TestAttachSession:
         out = capsys.readouterr().out
         assert "failed twice" in out and "overloaded" in out
 
+    def _outcome(self, monkeypatch, rcs):
+        seq = iter(rcs)
+        monkeypatch.setattr(session_picker.subprocess, "call", lambda cmd: next(seq))
+        monkeypatch.setattr(session_picker.time, "sleep", lambda s: None)
+        return session_picker._attach_session("psmux", "sess", lambda: None)
+
+    def test_a_clean_attach_reports_success(self, monkeypatch):
+        assert self._outcome(monkeypatch, [0]) is True
+
+    def test_a_retried_attach_that_lands_reports_success(self, monkeypatch):
+        assert self._outcome(monkeypatch, [1, 0]) is True
+
+    def test_an_attach_that_fails_twice_reports_failure(self, monkeypatch):
+        # The picker's cue that the row it offered may be a dead session.
+        assert self._outcome(monkeypatch, [1, 1]) is False
+
 
 @pytest.fixture
 def fake_fleet(monkeypatch, tmp_config):
@@ -260,7 +276,9 @@ def fake_fleet(monkeypatch, tmp_config):
         monkeypatch.setattr(session_picker, "_running_upload_port", lambda: None)
         monkeypatch.setattr(session_picker, "_consume_focus_target", lambda: None)
         monkeypatch.setattr(
-            session_picker, "_attach_session", lambda b, t, r: attached.append(t)
+            session_picker,
+            "_attach_session",
+            lambda b, t, r: (attached.append(t), True)[1],
         )
         monkeypatch.setattr(session_picker.click, "clear", lambda: None)
         monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)

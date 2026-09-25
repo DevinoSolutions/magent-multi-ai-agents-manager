@@ -177,8 +177,13 @@ def _reset_terminal() -> None:
         subprocess.run(["tput", "reset"], capture_output=True, check=False)
 
 
-def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> None:
+def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> bool:
     """Attach to a session; surface and retry a failed attach.
+
+    True when an attach ended cleanly (exit 0), False when both attempts
+    failed. The picker reads False as "the row it offered may be a session
+    that has died" and sweeps live on its next paint. `status`'s session menu
+    ignores the value.
 
     The old flow cleared the screen the moment the attach client returned, so
     a failure (e.g. the client losing a resource race on an overloaded host)
@@ -193,7 +198,7 @@ def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> N
             _set_picker_attached(None)
             reset()
         if rc == 0:
-            return
+            return True
         if attempt == 1:
             click.echo(
                 f"  {style('!', fg='yellow')} attach to {target} exited {rc} -- retrying..."
@@ -204,6 +209,7 @@ def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> N
         f" {style('The host may be overloaded -- try again in a moment.', dim=True)}"
     )
     time.sleep(2)
+    return False
 
 
 def _session_rows(
