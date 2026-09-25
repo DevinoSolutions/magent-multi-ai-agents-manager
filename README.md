@@ -144,7 +144,7 @@ Each magent session brands its psmux status bar — `magent` on the left, its wi
 | --- | --- |
 | `F1` | Detach the session — back to the picker. |
 | `F2` | Open the project's folder in VS Code. When you're attached to another machine it opens over Remote-SSH, so you edit the files where they actually live. |
-| `Alt+V` | Paste a clipboard image into the session (Windows — see below). |
+| `Alt+V` | Paste a clipboard image, or files copied in Explorer, into the session (Windows — see below). |
 
 `F2` needs `code` on your PATH; `magent up` refreshes the branding and hints on sessions that were already running. magent sets both halves per session, so they win over a personal `~/.tmux.conf`.
 
@@ -190,15 +190,15 @@ On Windows, magent keeps every psmux process at **above-normal** priority. Your 
 
 It needs no administrator rights, it only ever *raises* a process (anything you or another tool put at high/realtime priority is left alone), and it re-runs periodically so sessions created later are covered too. Set `MAGENT_PSMUX_BOOST=0` to leave every process's priority exactly as it is.
 
-### Mobile image upload (over Tailscale)
+### Mobile file upload (over Tailscale)
 
-Send screenshots from your phone straight into a project's agent session:
+Send screenshots, logs, archives — any file — from your phone straight into a project's agent session:
 
 ```json
 "settings": { "psmux": true, "uploadServer": true, "uploadPort": 8033 }
 ```
 
-`magent serve` (or `uploadServer: true` during launch) starts a small HTTP server on this config's `uploadPort` — the same port `magent status`, `up` and `doctor` watch, so a bare `magent serve` and the rest of the tool can't disagree about where the server is (`-p` still overrides it; with no readable config the port falls back to 8033). `magent mobile` prints the phone URL + a QR code you can install as a home-screen app (the QR code needs the optional `qr` extra: `pip install magent-multi-ai-agents-manager[qr]`). Pick a project on the phone, upload an image, and its path is pasted into that project's session. On a desktop browser you can also **Ctrl+V** an image from the clipboard: the page stages it with a preview showing which project it will go to, waits for you to confirm with **Send**, and shows live upload progress until the "pasted into …" confirmation. The Alt+V hotkey (Windows) does the same for whatever `magent:` session is focused. Setting `MAGENT_ALTV_NATIVE=1` makes a *local* press skip the pipeline and deliver one native Ctrl+V to the pane instead -- opt-in, because the pane's agent must support pasting on an injected Ctrl+V (Claude Code on Windows reacts only to the physical chord, so for it the default upload path is the one that works). Remote-wired listeners (`magent attach`) always keep the upload path.
+`magent serve` (or `uploadServer: true` during launch) starts a small HTTP server on this config's `uploadPort` — the same port `magent status`, `up` and `doctor` watch, so a bare `magent serve` and the rest of the tool can't disagree about where the server is (`-p` still overrides it; with no readable config the port falls back to 8033). `magent mobile` prints the phone URL + a QR code you can install as a home-screen app (the QR code needs the optional `qr` extra: `pip install magent-multi-ai-agents-manager[qr]`). Pick a project on the phone, upload a file of any type, and its path is pasted into that project's session. On a desktop browser you can also **Ctrl+V** a copied file or image: the page stages it (an image with its preview, anything else as a tile showing its name and size) alongside which project it will go to, waits for you to confirm with **Send**, and shows live upload progress until the "pasted into …" confirmation. A file keeps its own name on disk; only a nameless clipboard blob gets a generated `paste-<time>` one. Uploads are capped at **100 MB** per send, and a bigger one is refused with a message naming that limit — by the page before anything is sent, and by the server regardless. The Alt+V hotkey (Windows) does the same for whatever `magent:` session is focused: it takes a clipboard image, or files copied in Explorer (several at once become one pasted line, each path quoted when it needs to be). Copied folders are refused rather than guessed at. On the machine that owns the session, Alt+V pastes the copied files' **original paths** — nothing is copied, uploaded or size-limited, because the agent can already read them where they are; only a remote-wired listener (`magent attach`) uploads them. Setting `MAGENT_ALTV_NATIVE=1` makes a *local* press skip the pipeline and deliver one native Ctrl+V to the pane instead -- opt-in, because the pane's agent must support pasting on an injected Ctrl+V (Claude Code on Windows reacts only to the physical chord, so for it the default upload path is the one that works). Remote-wired listeners (`magent attach`) always keep the upload path.
 
 This works **over Tailscale**: the server binds only the loopback and your machine's Tailscale IP — never the LAN wildcard — and `attach`/`mobile`/`termius` shell out to the `tailscale` CLI to resolve hosts. Devices must be on your tailnet; there is deliberately no auth token, since the bind set is the access control. To bind something else (e.g. LAN-wide), use the escape hatch: `magent serve --host 0.0.0.0`.
 
@@ -209,7 +209,7 @@ The upload server owns the Alt+V listener: while `magent serve` runs it makes su
 If it *isn't* working you will be told, rather than left guessing:
 
 - `magent status` prints `Alt+V listener   DEAD  (upload server is up but no listener — Alt+V does nothing)` in red and **exits 3**, with the repair command underneath. `magent doctor` fails the `hotkey` check with the same hint. A listener that is simply not expected yet (no server running) still reads as a quiet `off`.
-- Every press narrates itself in that project's status line, starting the instant the chord is detected: `Alt+V: capturing...` (before the clipboard is even read) → `Alt+V: uploading...` → `Alt+V: image sent` (a local native press is shorter: `Alt+V: pasting...` → `Alt+V: pasted from clipboard`). A press that can't complete ends in a **specific** reason rather than a generic failure — `clipboard has no image - copy one first`, `cannot reach magent serve (connection refused)`, `serve said HTTP 400: Unknown project`, `saved, but psmux would not paste it`. The narration never delays the press: it is queued and delivered on its own thread, and a dead server costs a paste nothing.
+- Every press narrates itself in that project's status line, starting the instant the chord is detected: `Alt+V: capturing...` (before the clipboard is even read) → `Alt+V: uploading...` → `Alt+V: image sent` (or `2 files sent`; a local press of copied files is `Alt+V: pasting...` → `Alt+V: 2 file paths pasted`, and a local native press is `Alt+V: pasting...` → `Alt+V: pasted from clipboard`). A press that can't complete ends in a **specific** reason rather than a generic failure — `clipboard has no image or file - copy one first`, `folders not supported - copy files`, `too large - 100 MB limit`, `cannot reach magent serve (connection refused)`, `serve said HTTP 400: Unknown project`, `saved, but psmux would not paste it`. The narration never delays the press: it is queued and delivered on its own thread, and a dead server costs a paste nothing.
 - Every press is also recorded in `~/.magent/logs/hotkey.log` as one `ALTV outcome=… project=…` line — so `grep ALTV ~/.magent/logs/hotkey.log` is the whole history of the chord — and `magent serve` logs each status-line message it served (`flash project=… msg=…` in `~/.magent/logs/upload.log`), so "the status didn't show" is answerable after the fact.
 
 To own the listener's lifetime yourself, set `MAGENT_HOTKEY_SUPERVISOR=0`; `status` still reports whether one is running.
@@ -451,7 +451,7 @@ Launching, tiling, and the mobile/notification plumbing run on all three OSes. A
 | Desktop toast (`settings.attention.toast`) | Yes | No | No |
 | ntfy phone push (`settings.attention.ntfy`) | Yes | Yes | Yes |
 | Persistent psmux sessions (`up` / `sessions` / `attach`) | Yes | No | No |
-| Global Alt+V clipboard-image hotkey | Yes | No | No |
+| Global Alt+V clipboard image/file hotkey | Yes | No | No |
 | psmux-safe keybindings (`terminal install`) | Yes | No | No |
 | Mobile upload server (`serve` / `mobile`) | Yes | Yes | Yes |
 
@@ -461,7 +461,7 @@ Notes:
 - **The `magent:` title prefix** can be turned off with `settings.windowTitlePrefix: false` — window titles then become the bare project name (e.g. `api` instead of `magent:api`). Launch-path tiling still places windows (it matches the exact title it set), but the features that read the `magent:` grammar degrade to a safe no-op while the prefix is off: the attention daemon's title **badges**, the **Alt+V** clipboard hotkey (which only fires in `magent:`-titled windows), and `magent-name` title matching all stop recognizing your windows. One deliberate exception: `magent attach` windows always keep the prefix — there the title carries the psmux session id that the hotkey chain resolves, so it is load-bearing rather than cosmetic. Leave the setting on unless you specifically want prefix-free titles.
 - **Persistent psmux sessions and the Alt+V hotkey** are gated on `supports_psmux()` / `supports_hotkey()` (also Windows-only). Off Windows the psmux entry points raise `NotImplementedError` and importing `hotkey` raises `ImportError`.
 - **`magent terminal install`** is gated on `supports_wt_keybindings()` — it edits Windows Terminal's own `settings.json`, which no other OS has. Elsewhere it says so and does nothing (see [Typing through psmux](#typing-through-psmux)).
-- The **mobile upload server** itself (serving the PWA over loopback + Tailscale and receiving images) runs everywhere; auto-pasting the uploaded path into a *live* agent session uses psmux, so that last hop is Windows-only. Likewise, `watch`'s table renders on every OS but its press-a-number-to-focus action uses the same Windows-only window primitives.
+- The **mobile upload server** itself (serving the PWA over loopback + Tailscale and receiving files) runs everywhere; auto-pasting the uploaded path into a *live* agent session uses psmux, so that last hop is Windows-only. Likewise, `watch`'s table renders on every OS but its press-a-number-to-focus action uses the same Windows-only window primitives.
 
 ## Where agent states come from
 

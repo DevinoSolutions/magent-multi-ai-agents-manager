@@ -5,6 +5,34 @@ All notable changes to magent are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Upload any file, not just images.** The mobile page's picker takes any
+  file type, and Ctrl+V on the page accepts any copied file: images still show
+  their preview, everything else stages as a tile with its name and size. A
+  file keeps its own name on disk; only a nameless clipboard blob gets a
+  generated `paste-<time>` one.
+- **Alt+V pastes files copied in Explorer.** Copy one or several files and
+  press Alt+V: on the machine that owns the session, their original paths are
+  pasted as one line (each quoted only when it needs to be) — nothing is
+  copied or uploaded, and there is no size limit, because the agent can read
+  them where they are. Through `magent attach` the files are uploaded to the
+  host first and their saved paths pasted, again as one line. When the
+  clipboard holds both files and an image, the files win. Copied folders are
+  refused (`folders not supported - copy files`) and nothing is sent.
+
+### Changed
+
+- **The upload limit rises from 25 MB to 100 MB**, and a bigger upload is now
+  refused with a message naming the limit (`too large - 100 MB limit`) — by the
+  page before it sends, by Alt+V before it reads the file, and by the server
+  regardless.
+- The Alt+V empty-clipboard message now reads
+  `clipboard has no image or file - copy one first`, and a phone upload is
+  announced in the status line as `file uploaded` / `N files uploaded`.
+
 ## [3.18.1] - 2026-09-13
 
 ### Fixed

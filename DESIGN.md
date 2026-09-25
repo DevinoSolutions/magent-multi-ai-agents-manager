@@ -1622,6 +1622,65 @@ psmux from the LISTENER process (the test itself), so the recording shim must
 win the test process's PATH and `find_psmux`'s lru cache must be cleared both
 ways.
 
+### A local file is pasted, not uploaded (2026-09-25)
+
+Every upload path accepts any file type, and Alt+V also takes files copied in
+Explorer (CF_HDROP, which wins over CF_DIB when both are on the clipboard). The
+decision that shapes it is what a LOCAL press does with them: it pastes the
+files' ORIGINAL absolute paths (`altv.paste_paths`) and nothing else. No copy
+into `~/.magent/uploads`, no upload, no size cap. The upload exists to move
+bytes between machines; on the machine that owns the pane the agent can
+already open the file where it lives, and a copy would only add a stale
+duplicate, a disk cost, and an arbitrary 100 MB ceiling on a file that never
+travels. "Local" is the same fork `native_paste` reads -- the manifest's
+`ssh_host` is null -- and unlike native paste this fork is NOT opt-in, because
+what it delivers is path TEXT, the one thing every agent demonstrably accepts
+(see above).
+
+The remote half and the edges:
+
+- **One request, one paste.** A remote press sends every file as a `file` part
+  of ONE `/upload` request, and the server saves them all and makes ONE paste
+  of `sessions.paths_line(saved)`. N requests would be N pastes racing into one
+  input line, and a paste is one attempt (the double-paste law); a separate
+  "paste this text" endpoint was the other way out and was refused, because the
+  upload server has no auth and must not grow a keystroke-injection verb.
+  Consequence: the 100 MB cap is per request, i.e. per press.
+- **The line is quoted only where it has to be.** A path of plain characters
+  goes bare, so a single ordinary path is byte-for-byte what the one-image
+  inject always pasted. Otherwise double quotes, which is what Windows Terminal
+  writes when a file is dropped on it; a path containing `"`, `$` or a backtick
+  (which a double-quoted POSIX string still interprets) is single-quoted with
+  `'\''` escaping. The local send is `-l` (literal); the server's inject is
+  unchanged.
+- **A folder refuses the whole press.** Uploading a directory has no single
+  honest meaning (recurse? archive? the listing?), and a mix that uploaded only
+  the files would hand the agent a selection the user did not make. Nothing is
+  read or sent; the bar says `folders not supported - copy files`.
+- **The limit is one number with three enforcers.** `sessions.MAX_UPLOAD_BYTES`
+  (100 MB, in `sessions` so `altv` stays a leaf that never imports the server)
+  is checked by the server (413 naming the limit), by the page before it sends,
+  and by Alt+V from a `stat` BEFORE any file is read, so an oversized press
+  costs neither memory nor a round trip.
+- **`_DRAIN_CAP_BYTES` follows the cap.** The drain exists so an honest client
+  that sent just over the limit reads the 413 instead of a Windows RST (the
+  kernel resets a socket closed with unread bytes). A drain smaller than the
+  limit reintroduces the RST for exactly those clients. It reads in 64 KB
+  chunks, so the cost of the bigger cap is time on a refused request, never
+  memory.
+
+Same-named files in one request are saved under distinct names rather than
+overwriting each other, and a file keeps its own name (only a nameless
+clipboard blob gets a generated `paste-<ts>` one), because the name is often
+the most useful thing the agent is told about it.
+
+Proof: `tests/unit/test_altv.py::TestFilePress` / `TestPathsLine`,
+`tests/unit/test_upload_server.py` (any-type byte-identity, several files, the
+limit message), `tests/unit/test_hotkey.py::TestClipboardFiles` (a synthetic
+DROPFILES block through the real `DragQueryFileW`), and
+`tests/e2e/test_altv_flash.py::TestFilePress` -- the real spawn path for the
+remote upload, the local original-path paste and the folder refusal.
+
 ### The host brings itself up on its own desktop (2026-09-12)
 
 `magent attach <host>` asks the host to run `magent up` over ssh, and on
