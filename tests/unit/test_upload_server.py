@@ -785,6 +785,18 @@ class TestUploadServerIntegration:
         assert len(set(saved)) == 2
         assert [p.read_bytes() for p in saved] == [b"first", b"second"]
 
+    def test_the_outcome_line_names_every_suffix_and_the_count(self, caplog):
+        with caplog.at_level("INFO", logger="magent.upload"):
+            reply = self._post_files(("a.zip", b"ZIP"), ("b.py", b"PY"))
+            assert reply["ok"] is True
+            assert self._wait_log(caplog, "suffix=")
+        line = next(
+            r.getMessage() for r in caplog.records if "suffix=" in r.getMessage()
+        )
+        assert "files=2" in line
+        assert line.endswith("suffix=.zip,.py")
+        assert "a.zip" not in line  # never the original filename
+
     def test_an_over_limit_upload_names_the_limit(self, monkeypatch):
         import magent.upload_server as mod
 
@@ -2098,3 +2110,54 @@ class TestHotkeySupervisor:
 
         assert calls == []  # never spawned behind the other supervisor's back
         assert seen == [1]  # and still slept rather than spinning
+
+
+class TestDestFor:
+    """Where one uploaded file lands, and what it is never allowed to clobber."""
+
+    def test_a_file_from_an_earlier_request_is_never_overwritten(self, tmp_path):
+        from magent.upload_server import _dest_for
+
+        root = tmp_path.resolve()
+        earlier = root / "1790000000_shot.png"
+        earlier.write_bytes(b"earlier upload")
+        dest = _dest_for(root, 1790000000, "shot.png", [])
+        assert dest is not None
+        assert dest != earlier
+        assert dest.suffix == ".png"
+        assert earlier.read_bytes() == b"earlier upload"
+
+    def test_a_clash_keeps_the_original_extension(self, tmp_path):
+        from magent.upload_server import _dest_for
+
+        root = tmp_path.resolve()
+        first = _dest_for(root, 1790000000, "notes.txt", [])
+        assert first is not None
+        second = _dest_for(root, 1790000000, "notes.txt", [first])
+        assert second is not None
+        assert second != first
+        assert second.suffix == ".txt"
+
+    @pytest.mark.parametrize("name", ["..", "...", "."])
+    def test_a_dots_only_name_becomes_upload(self, tmp_path, name):
+        from magent.upload_server import _dest_for
+
+        dest = _dest_for(tmp_path.resolve(), 1790000000, name, [])
+        assert dest is not None
+        assert dest.name == "1790000000_upload"
+
+
+class TestUploadedWhat:
+    @pytest.mark.parametrize(
+        "suffix", [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".JPG"]
+    )
+    def test_every_image_suffix_says_image(self, suffix):
+        from magent.upload_server import _uploaded_what
+
+        assert _uploaded_what(1, suffix) == "image"
+
+    @pytest.mark.parametrize("suffix", [".svg", ".zip", ""])
+    def test_anything_else_says_file(self, suffix):
+        from magent.upload_server import _uploaded_what
+
+        assert _uploaded_what(1, suffix) == "file"

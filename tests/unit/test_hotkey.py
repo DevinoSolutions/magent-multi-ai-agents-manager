@@ -1053,6 +1053,35 @@ class TestClipboardFiles:
         finally:
             k32.GlobalFree(hmem)
 
+    def test_the_buffer_holds_every_char_the_call_may_write(self, monkeypatch):
+        # DragQueryFileW(h, i, buf, cch) may write cch WCHARs (the name plus its
+        # NUL); a buffer smaller than that is a two-byte heap overrun that
+        # ctypes will not report.
+        import ctypes
+
+        from magent import hotkey
+
+        real = hotkey.shell32.DragQueryFileW
+        overruns: list[tuple[int, int]] = []
+
+        def _spy(hdrop, i, buf, cch):
+            wchar = ctypes.sizeof(ctypes.c_wchar)
+            if buf is not None and ctypes.sizeof(buf) < cch * wchar:
+                overruns.append((ctypes.sizeof(buf), cch))
+            return real(hdrop, i, buf, cch)
+
+        class _Shell:
+            DragQueryFileW = staticmethod(_spy)
+
+        monkeypatch.setattr(hotkey, "shell32", _Shell)
+        paths = ["C:\\a\\b.txt", "D:\\longer name\\c.zip"]
+        k32, hmem = self._dropfiles(paths)
+        try:
+            assert hotkey._hdrop_paths(hmem) == paths
+        finally:
+            k32.GlobalFree(hmem)
+        assert overruns == []
+
     def test_an_empty_drop_list_reads_as_no_paths(self):
         from magent import hotkey
 

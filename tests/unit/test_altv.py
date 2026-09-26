@@ -69,6 +69,7 @@ class _Upload:
         self.status = status
         self.raw = raw
         self.requests: list[tuple[str, bytes]] = []
+        self.headers: list[dict[str, str]] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -76,6 +77,7 @@ class _Upload:
                 length = int(self.headers.get("Content-Length", 0))
                 # Drain BEFORE replying -- see the class docstring.
                 outer.requests.append((self.path, self.rfile.read(length)))
+                outer.headers.append(dict(self.headers.items()))
                 json_reply = outer.raw is None
                 body = json.dumps(outer.reply).encode() if json_reply else outer.raw
                 self.send_response(outer.status)
@@ -1125,3 +1127,85 @@ class TestFilePress:
         assert outcome == "error"
         assert "ALTV outcome=error project=proj" in caplog.text
         assert seen[-1][0] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["error"]
+
+
+def _server_view(headers: dict[str, str], body: bytes):
+    """What the REAL server parser makes of a request the listener sent."""
+    import io
+
+    from magent.upload_server import _parse_multipart
+
+    class _Handler:
+        pass
+
+    handler = _Handler()
+    handler.headers = {
+        "Content-Type": headers["Content-Type"],
+        "Content-Length": str(len(body)),
+    }
+    handler.rfile = io.BytesIO(body)
+    return _parse_multipart(handler)
+
+
+class TestUploadLimitText:
+    def test_exactly_one_megabyte_reads_in_megabytes(self):
+        from magent.sessions import upload_limit_text
+
+        assert upload_limit_text(1024 * 1024) == "1 MB"
+
+    def test_a_zero_limit_never_reads_as_zero_megabytes(self):
+        from magent.sessions import upload_limit_text
+
+        assert upload_limit_text(0) == "0 bytes"
+
+
+class TestTheListenerRequestRoundTrips:
+    """The listener's multipart, read back by the server's own parser."""
+
+    def _send(self, monkeypatch, files):
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            assert altv.upload_files(server.url, "proj", files)[0] == "ok"
+        finally:
+            server.close()
+        return _server_view(server.headers[0], server.requests[0][1])
+
+    def test_a_file_ending_in_crlf_keeps_its_last_bytes(self, monkeypatch):
+        fields, files = self._send(monkeypatch, [("a.bat", b"echo 1\r\n\r\n")])
+        assert files["file"] == [("a.bat", b"echo 1\r\n\r\n")]
+        assert fields == {"project": "proj", "inject": "1"}
+
+    def test_a_quote_in_a_name_cannot_cut_the_name_short(self, monkeypatch):
+        _fields, files = self._send(monkeypatch, [('say "hi".txt', b"x")])
+        assert files["file"] == [("say _hi_.txt", b"x")]
+
+    def test_a_line_break_in_a_name_cannot_end_the_header(self, monkeypatch):
+        _fields, files = self._send(monkeypatch, [("a\r\nb.txt", b"x")])
+        assert files["file"] == [("a__b.txt", b"x")]
+
+
+class TestReport:
+    def test_ok_paths_is_logged_as_a_success_not_a_warning(self, monkeypatch, caplog):
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        with caplog.at_level("INFO", logger="magent.hotkey"):
+            altv.report("http://x:1", "p", "ok-paths", "file path pasted")
+        records = [r for r in caplog.records if "outcome=ok-paths" in r.getMessage()]
+        assert records
+        assert all(r.levelname == "INFO" for r in records)
+
+
+class TestRemoteLimitBoundary:
+    def test_a_selection_exactly_at_the_limit_is_sent(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        monkeypatch.setattr(altv, "MAX_UPLOAD_BYTES", 16)
+        sent: list[object] = []
+        monkeypatch.setattr(
+            altv,
+            "upload_files",
+            lambda url, project, files: sent.append(files) or ("ok", "sent", ""),
+        )
+        paths = _files(tmp_path, a_dot_bin=b"x" * 8, b_dot_bin=b"y" * 8)
+        outcome = altv.handle_file_press("http://x:1", "p", lambda: paths, local=False)
+        assert outcome == "ok"
+        assert len(sent) == 1
