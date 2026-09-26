@@ -323,6 +323,16 @@ class TestThePageTakesAnyFile:
         assert html.count("total > MAX_BYTES") >= 2
         assert "'too large - ' + MAX_LABEL + ' limit'" in html
 
+    def test_the_over_limit_words_are_alt_vs_words(self):
+        # Same binding as the folder and pending wording: the page's refusal,
+        # rendered with the label it is served, is Alt+V's too-large reason.
+        from magent.altv import OUTCOME_REASONS
+
+        html = self._html()
+        assert "const TOO_BIG = 'too large - ' + MAX_LABEL + ' limit';" in html
+        label = html.split("const MAX_LABEL = '", 1)[1].split("';", 1)[0]
+        assert f"too large - {label} limit" == OUTCOME_REASONS["too-large"]
+
     def test_a_picker_refusal_writes_its_own_toast_text(self):
         # Turning the toast red without replacing its text would re-colour
         # whatever stale message it held last as this failure.
