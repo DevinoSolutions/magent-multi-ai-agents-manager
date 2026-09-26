@@ -36,8 +36,11 @@ ambiguous-width glyph has corrupted this bar before -- see psmux.py's
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import queue
+import secrets
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -58,6 +61,7 @@ from magent.sessions import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import BinaryIO
 
 # Every Alt+V press ends in exactly one line carrying this prefix, so the whole
 # history of the chord is one grep:
@@ -167,6 +171,11 @@ PHASE_FLASH_MS = 20000
 # no bound of its own, so a 74 s psmux stall hit this timeout at 20 s and the
 # bar said "upload failed - is `magent serve` running?" about an image that was
 # already on disk and that psmux went on to paste a minute later.
+#
+# It bounds each socket operation, never the whole request: the body is
+# streamed a block at a time (`_StreamedBody`), so a 100 MB selection over a
+# slow link takes as long as it takes, and only a link that stops moving for
+# this long gives up.
 UPLOAD_HTTP_TIMEOUT_S = 20.0
 
 _flash_queue: queue.Queue[tuple[str, str, str, int | None, str]] = queue.Queue(
@@ -325,13 +334,14 @@ def upload_image(
 
 
 def upload_files(
-    server_url: str, project: str, files: list[tuple[str, bytes]]
+    server_url: str, project: str, files: list[tuple[str, bytes | Path]]
 ) -> tuple[str, str, str]:
     """POST every copied file in ONE request; same return as ``upload_image``.
 
     One request, not one per file, because the server pastes what it saved as
     one line -- per-file requests would each paste, which is N paste attempts
-    for one press racing each other into the input line.
+    for one press racing each other into the input line. A ``Path`` is streamed
+    off disk as it is sent, never loaded whole.
     """
     noun = "file" if len(files) == 1 else f"{len(files)} files"
     parts = [(name, "application/octet-stream", data) for name, data in files]
@@ -344,52 +354,120 @@ def _header_safe(filename: str) -> str:
     return "".join("_" if ch in '"\r\n' else ch for ch in filename)
 
 
+# One read's worth of the body. http.client asks for its own block size; this
+# only bounds a read that names none.
+_BODY_BLOCK_BYTES = 64 * 1024
+
+
+class _StreamedBody:
+    """A multipart body produced as it is sent, with its length known up front.
+
+    Handed to urllib as a file-like object, so http.client sends it a block at
+    a time and the socket timeout bounds each block, not the whole send: as a
+    single ``bytes`` it went out in one ``sendall`` whose timeout is a TOTAL
+    budget, and a large selection over a slow link failed as "cannot reach
+    magent serve" while still moving. It also means the listener -- a
+    long-lived process -- never holds the files, let alone a joined copy.
+
+    A segment is ``bytes`` or an open file with the size it declared; exactly
+    that many bytes are sent from it.
+    """
+
+    def __init__(self, segments: list[bytes | tuple[BinaryIO, int]]) -> None:
+        self._segments = segments
+        self._index = 0
+        self._offset = 0
+        self.length = sum(
+            len(seg) if isinstance(seg, bytes) else seg[1] for seg in segments
+        )
+
+    def _advance(self) -> None:
+        self._index += 1
+        self._offset = 0
+
+    def read(self, size: int = -1) -> bytes:
+        size = size if size > 0 else _BODY_BLOCK_BYTES
+        while self._index < len(self._segments):
+            seg = self._segments[self._index]
+            if isinstance(seg, bytes):
+                chunk = seg[self._offset : self._offset + size]
+                total = len(seg)
+            else:
+                handle, total = seg
+                want = min(size, total - self._offset)
+                chunk = handle.read(want) if want > 0 else b""
+                if want > 0 and not chunk:
+                    raise OSError("a copied file shrank while it was being sent")
+            self._offset += len(chunk)
+            if self._offset >= total:
+                self._advance()
+            if chunk:
+                return chunk
+        return b""
+
+
 def _post_upload(
     server_url: str,
     project: str,
-    parts: list[tuple[str, str, bytes]],
+    parts: list[tuple[str, str, bytes | Path]],
     noun: str,
 ) -> tuple[str, str, str]:
     """The one POST behind both presses. ``parts`` is ``(filename, mime,
-    data)`` per file; ``noun`` ("image", "file", "3 files") names them on the
-    bar."""
-    boundary = "----MagentUpload"
-    delim = f"--{boundary}"
-    chunks = [
-        (
-            f"{delim}\r\n"
-            f'Content-Disposition: form-data; name="project"\r\n'
-            f"\r\n"
-            f"{project}\r\n"
-            f"{delim}\r\n"
-            f'Content-Disposition: form-data; name="inject"\r\n'
-            f"\r\n"
-            f"1\r\n"
-        ).encode()
-    ]
-    for filename, mime, data in parts:
-        chunks += [
+    data)`` per file, the data in memory or a file to stream; ``noun``
+    ("image", "file", "3 files") names them on the bar."""
+    with contextlib.ExitStack() as files:
+        # A random boundary per request, as every browser draws one: any file
+        # goes now, and a fixed one cut short every file that contained it.
+        boundary = "----MagentUpload" + secrets.token_hex(16)
+        delim = f"--{boundary}"
+        segments: list[bytes | tuple[BinaryIO, int]] = [
             (
                 f"{delim}\r\n"
-                f'Content-Disposition: form-data; name="file"; '
-                f'filename="{_header_safe(filename)}"\r\n'
-                f"Content-Type: {mime}\r\n"
+                f'Content-Disposition: form-data; name="project"\r\n'
                 f"\r\n"
-            ).encode(),
-            data,
-            b"\r\n",
+                f"{project}\r\n"
+                f"{delim}\r\n"
+                f'Content-Disposition: form-data; name="inject"\r\n'
+                f"\r\n"
+                f"1\r\n"
+            ).encode()
         ]
-    chunks.append(f"{delim}--\r\n".encode())
-    # One join, not repeated `+=`: a selection can be 100 MB, and every `+=`
-    # would copy everything sent so far.
-    body = b"".join(chunks)
+        for filename, mime, data in parts:
+            segments.append(
+                (
+                    f"{delim}\r\n"
+                    f'Content-Disposition: form-data; name="file"; '
+                    f'filename="{_header_safe(filename)}"\r\n'
+                    f"Content-Type: {mime}\r\n"
+                    f"\r\n"
+                ).encode()
+            )
+            if isinstance(data, Path):
+                handle = files.enter_context(data.open("rb"))
+                segments.append((handle, os.fstat(handle.fileno()).st_size))
+            else:
+                segments.append(data)
+            segments.append(b"\r\n")
+        segments.append(f"{delim}--\r\n".encode())
+        body = _StreamedBody(segments)
+        return _send_upload(server_url, project, body, boundary, noun)
 
+
+def _send_upload(
+    server_url: str, project: str, body: _StreamedBody, boundary: str, noun: str
+) -> tuple[str, str, str]:
+    """Send one streamed multipart body; same return as ``upload_image``."""
     # ?project= tells the server this upload has a narrator of its own, so it
     # keeps its hands off the status line (see upload_server._handle_post).
     req = Request(
         f"{server_url}/upload?project={quote(project)}",
         data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            # Explicit: the server reads exactly this many bytes and speaks no
+            # chunked encoding, which urllib would otherwise pick for a stream.
+            "Content-Length": str(body.length),
+        },
         method="POST",
     )
     log = get_logger("hotkey")
@@ -660,7 +738,7 @@ def handle_file_press(
             )
             return "too-large"
         flash_async(server_url, project, FLASH_PREFIX + PHASE_UPLOADING, PHASE_FLASH_MS)
-        files = [(Path(p).name, Path(p).read_bytes()) for p in paths]
+        files: list[tuple[str, bytes | Path]] = [(Path(p).name, Path(p)) for p in paths]
         outcome, reason, detail = upload_files(server_url, project, files)
         report(server_url, project, outcome, reason)
         if detail:

@@ -1209,3 +1209,137 @@ class TestRemoteLimitBoundary:
         outcome = altv.handle_file_press("http://x:1", "p", lambda: paths, local=False)
         assert outcome == "ok"
         assert len(sent) == 1
+
+
+class _SlowUpload:
+    """A stand-in /upload that reads the body slowly but steadily: a link that
+    is always making progress, just not fast."""
+
+    def __init__(self, chunk: int, pause_s: float):
+        self.received: list[int] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                left = int(self.headers.get("Content-Length", 0))
+                got = 0
+                while left > 0:
+                    data = self.rfile.read(min(chunk, left))
+                    if not data:
+                        break
+                    got += len(data)
+                    left -= len(data)
+                    time.sleep(pause_s)
+                outer.received.append(got)
+                reply = json.dumps({"ok": True, "injected": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=10)
+
+
+class TestTheRemoteBodyIsStreamed:
+    """A remote press sends its files straight off disk, a block at a time."""
+
+    def test_a_file_containing_the_old_fixed_boundary_arrives_byte_identical(
+        self, monkeypatch, tmp_path
+    ):
+        # Any file goes now -- a log, a .eml, a HAR, a test fixture -- and one
+        # that happened to hold the listener's FIXED boundary line used to be
+        # cut there, with the server saying ok.
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        payload = b"line one\r\n------MagentUpload\r\nline three\r\n"
+        paths = _files(tmp_path, dump_dot_txt=payload)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "ok"
+        _fields, files = _server_view(server.headers[0], server.requests[0][1])
+        assert files["file"] == [("dump.txt", payload)]
+
+    def test_every_request_draws_its_own_boundary(self, monkeypatch):
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            for _ in range(2):
+                altv.upload_files(server.url, "proj", [("a.txt", b"x")])
+        finally:
+            server.close()
+        first, second = (h["Content-Type"] for h in server.headers)
+        assert first != second
+        assert len(first.split("boundary=", 1)[1]) >= len("----MagentUpload") + 32
+
+    def test_the_body_length_is_declared_up_front(self, monkeypatch, tmp_path):
+        # The server reads exactly Content-Length and speaks no chunked
+        # encoding, so a streamed body must still say how long it is.
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        paths = _files(tmp_path, a_dot_bin=bytes(range(256)) * 40)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            altv.handle_file_press(server.url, "proj", lambda: paths, local=False)
+        finally:
+            server.close()
+        headers = server.headers[0]
+        assert "Transfer-Encoding" not in headers
+        assert int(headers["Content-Length"]) == len(server.requests[0][1])
+
+    def test_a_remote_press_never_loads_a_whole_file(self, monkeypatch, tmp_path):
+        # The listener is long-lived; holding every file (and then a joined
+        # copy of them all) is 200 MB for one 100 MB press.
+        import pathlib
+
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        paths = _files(tmp_path, a_dot_bin=b"a" * 5000, b_dot_bin=b"b" * 7000)
+        monkeypatch.setattr(
+            pathlib.Path,
+            "read_bytes",
+            lambda self: pytest.fail("a remote press must stream, not read_bytes"),
+        )
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "ok"
+        _fields, files = _server_view(server.headers[0], server.requests[0][1])
+        assert files["file"] == [("a.bin", b"a" * 5000), ("b.bin", b"b" * 7000)]
+
+    def test_a_slow_but_steady_link_is_not_a_timeout(self, monkeypatch, tmp_path):
+        # The timeout bounds each socket operation, not the whole send: a
+        # large selection over a slow tailnet takes as long as it takes, and
+        # only a link that STOPS moving is "cannot reach magent serve".
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        monkeypatch.setattr(altv, "UPLOAD_HTTP_TIMEOUT_S", 0.5)
+        size = 6 * 1024 * 1024
+        paths = _files(tmp_path, big_dot_bin=b"z" * size)
+        server = _SlowUpload(chunk=128 * 1024, pause_s=0.03)
+        started = time.monotonic()
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "ok"
+        assert time.monotonic() - started > 0.5, "the link was not slow enough"
+        assert server.received and server.received[0] > size
