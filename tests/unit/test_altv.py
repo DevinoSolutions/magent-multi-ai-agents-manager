@@ -1403,6 +1403,39 @@ class TestTheRemoteBodyIsStreamed:
         )
         assert server.received and server.received[0] > size
 
+    def test_a_file_that_grows_mid_send_sends_only_what_it_declared(
+        self, monkeypatch, tmp_path
+    ):
+        # Content-Length is fixed when the body is built. A file that grows after
+        # it was sized (a log still being written) must send exactly the size it
+        # declared: one byte more and the server's read stops short of the
+        # closing delimiter, so the press is refused as a cut-short body.
+        monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
+        original = b"line one\r\n" * 50
+        paths = _files(tmp_path, app_dot_log=original)
+        real_init = altv._StreamedBody.__init__
+
+        def sized_then_grown(self, segments):
+            real_init(self, segments)
+            with open(paths[0], "ab") as grow:
+                grow.write(b"GROWN AFTER SIZING\r\n" * 20)
+
+        monkeypatch.setattr(altv._StreamedBody, "__init__", sized_then_grown)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "ok"
+        headers, (_path, body) = server.headers[0], server.requests[0]
+        boundary = headers["Content-Type"].split("boundary=", 1)[1]
+        assert len(body) == int(headers["Content-Length"])
+        assert body.endswith(f"--{boundary}--\r\n".encode())
+        assert original + b"\r\n--" + boundary.encode() in body
+        assert b"GROWN" not in body
+
 
 class TestARemoteFileThatWillNotRead:
     """A copied file that fails between the check and the send is NAMED -- never
@@ -1482,13 +1515,26 @@ class TestARemoteFileThatWillNotRead:
         )
         monkeypatch.setattr(altv, "MAX_UPLOAD_BYTES", 1 << 30)
         server = _Upload({"ok": True, "injected": True})
+        # The shrink guard is the only thing that stops the body stream
+        # looping forever on a file with fewer bytes than it was sized at. The
+        # press runs on a thread with a deadline, and the stand-in's read of
+        # the declared length is bounded, so losing the guard FAILS in seconds
+        # instead of hanging the suite (and the CI job) with no result.
+        server.server.RequestHandlerClass.timeout = 5
+        result: list[str] = []
+        press = threading.Thread(
+            target=lambda: result.append(
+                altv.handle_file_press(server.url, "proj", lambda: paths, local=False)
+            ),
+            daemon=True,
+        )
+        press.start()
+        press.join(15)
         try:
-            outcome = altv.handle_file_press(
-                server.url, "proj", lambda: paths, local=False
-            )
+            assert not press.is_alive(), "the body stream spun on a file that shrank"
         finally:
             server.close()
-        assert outcome == "file-unreadable"
+        assert result == ["file-unreadable"]
         assert seen[-1] == altv.FLASH_PREFIX + "a copied file changed while it was sent"
 
     def test_a_read_that_fails_mid_send_is_unreadable(self, monkeypatch, tmp_path):

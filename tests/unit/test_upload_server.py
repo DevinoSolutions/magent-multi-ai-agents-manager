@@ -514,6 +514,19 @@ class TestParseMultipart:
         with pytest.raises(UploadIncomplete):
             _parse_multipart(handler)
 
+    def test_a_short_body_is_incomplete_even_when_its_closing_delimiter_arrived(
+        self,
+    ):
+        # The ONE cut the delimiter check cannot see: every part closed, only
+        # the final CRLF missing. Only the declared-length check refuses it, so
+        # this is the case that pins it (a 30-byte cut also loses the delimiter).
+        from magent.upload_server import UploadIncomplete
+
+        handler = self._make_handler(self._WHOLE, "----TestBoundary")
+        handler.rfile = io.BytesIO(self._WHOLE[:-2])
+        with pytest.raises(UploadIncomplete):
+            _parse_multipart(handler)
+
     def test_a_body_without_its_closing_delimiter_is_incomplete(self):
         # Declared length and delivered length agree, but the last part is
         # never closed -- a sender that stopped mid-part. Its data cannot be
