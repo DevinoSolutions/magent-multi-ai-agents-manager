@@ -87,6 +87,7 @@ ALTV_OUTCOMES = (
     "paths-failed",  # local files press: the paths never reached the pane
     "folder-refused",  # a folder was copied; the whole press is refused
     "file-missing",  # a copied file is gone (or is not a regular file)
+    "file-unreadable",  # a copied file is there but would not be read (locked?)
     "too-large",  # remote files press past MAX_UPLOAD_BYTES; nothing was read
     "error",  # anything unforeseen, with a traceback in the log
 )
@@ -119,6 +120,7 @@ OUTCOME_REASONS: dict[str, str] = {
     "paths-failed": "file paths not pasted - psmux did not deliver them",
     "folder-refused": "folders not supported - copy files",
     "file-missing": "a copied file no longer exists",
+    "file-unreadable": "could not read a copied file - is it open elsewhere?",
     "too-large": f"too large - {upload_limit_text(MAX_UPLOAD_BYTES)} limit",
     "error": "unexpected error - see hotkey.log",
 }
@@ -358,6 +360,33 @@ def _header_safe(filename: str) -> str:
 # only bounds a read that names none.
 _BODY_BLOCK_BYTES = 64 * 1024
 
+# A copied file that shrank under the send: the server gets a short body and
+# saves nothing, so the bar says what happened to the FILE.
+_CHANGED_MID_SEND = "a copied file changed while it was sent"
+
+
+class _SourceFileError(OSError):
+    """A copied file failed while its bytes were being sent.
+
+    Its own type because urllib wraps whatever the body raises mid-send in a
+    ``URLError``, and that must not read as "cannot reach magent serve": the
+    server was fine, the file was not. ``bar`` is the status-line reason.
+    """
+
+    def __init__(self, bar: str, detail: str) -> None:
+        super().__init__(detail)
+        self.bar = bar
+
+
+def _source_failure(exc: OSError) -> tuple[str, str, str]:
+    """``(outcome, reason, log_detail)`` for a copied file that could not be
+    opened or sized: gone since the refusal check, or there but held by
+    another app (a locked file on Windows is a ``PermissionError``)."""
+    get_logger("hotkey").warning("a copied file could not be read: %s", exc)
+    if isinstance(exc, FileNotFoundError):
+        return ("file-missing", OUTCOME_REASONS["file-missing"], str(exc))
+    return ("file-unreadable", OUTCOME_REASONS["file-unreadable"], str(exc))
+
 
 class _StreamedBody:
     """A multipart body produced as it is sent, with its length known up front.
@@ -395,9 +424,16 @@ class _StreamedBody:
             else:
                 handle, total = seg
                 want = min(size, total - self._offset)
-                chunk = handle.read(want) if want > 0 else b""
+                try:
+                    chunk = handle.read(want) if want > 0 else b""
+                except OSError as exc:
+                    raise _SourceFileError(
+                        OUTCOME_REASONS["file-unreadable"], str(exc)
+                    ) from exc
                 if want > 0 and not chunk:
-                    raise OSError("a copied file shrank while it was being sent")
+                    raise _SourceFileError(
+                        _CHANGED_MID_SEND, "a copied file shrank while it was sent"
+                    )
             self._offset += len(chunk)
             if self._offset >= total:
                 self._advance()
@@ -443,8 +479,12 @@ def _post_upload(
                 ).encode()
             )
             if isinstance(data, Path):
-                handle = files.enter_context(data.open("rb"))
-                segments.append((handle, os.fstat(handle.fileno()).st_size))
+                try:
+                    handle = files.enter_context(data.open("rb"))
+                    size = os.fstat(handle.fileno()).st_size
+                except OSError as exc:
+                    return _source_failure(exc)
+                segments.append((handle, size))
             else:
                 segments.append(data)
             segments.append(b"\r\n")
@@ -488,6 +528,10 @@ def _send_upload(
         tail = f": {detail}" if detail else ""
         return ("upload-rejected", f"serve said HTTP {exc.code}{tail}", detail)
     except (URLError, OSError) as exc:
+        cause = getattr(exc, "reason", exc)
+        if isinstance(cause, _SourceFileError):
+            log.warning("upload abandoned, a copied file failed mid-send: %s", cause)
+            return ("file-unreadable", cause.bar, str(cause))
         reason = _transport_reason(exc)
         log.warning("upload transport error (%s): %s", type(exc).__name__, exc)
         return ("serve-unreachable", f"cannot reach magent serve ({reason})", str(exc))
@@ -729,17 +773,27 @@ def handle_file_press(
             return outcome
         # Read at call time, so the refusal names the limit actually enforced.
         limit = MAX_UPLOAD_BYTES
-        if sum(Path(p).stat().st_size for p in paths) > limit:
-            report(
-                server_url,
-                project,
-                "too-large",
-                f"too large - {upload_limit_text(limit)} limit",
+        try:
+            total = sum(Path(p).stat().st_size for p in paths)
+        except OSError as exc:
+            # Gone or held since the refusal check: named, never "error".
+            outcome, reason, detail = _source_failure(exc)
+        else:
+            if total > limit:
+                report(
+                    server_url,
+                    project,
+                    "too-large",
+                    f"too large - {upload_limit_text(limit)} limit",
+                )
+                return "too-large"
+            flash_async(
+                server_url, project, FLASH_PREFIX + PHASE_UPLOADING, PHASE_FLASH_MS
             )
-            return "too-large"
-        flash_async(server_url, project, FLASH_PREFIX + PHASE_UPLOADING, PHASE_FLASH_MS)
-        files: list[tuple[str, bytes | Path]] = [(Path(p).name, Path(p)) for p in paths]
-        outcome, reason, detail = upload_files(server_url, project, files)
+            files: list[tuple[str, bytes | Path]] = [
+                (Path(p).name, Path(p)) for p in paths
+            ]
+            outcome, reason, detail = upload_files(server_url, project, files)
         report(server_url, project, outcome, reason)
         if detail:
             log.info(

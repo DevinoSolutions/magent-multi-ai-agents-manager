@@ -344,6 +344,7 @@ class TestFailuresAreSpecific:
             "clipboard-unreadable",
             "folder-refused",
             "file-missing",
+            "file-unreadable",
             "too-large",
             "serve-unreachable",
             "upload-rejected",
@@ -1343,3 +1344,122 @@ class TestTheRemoteBodyIsStreamed:
         assert outcome == "ok"
         assert time.monotonic() - started > 0.5, "the link was not slow enough"
         assert server.received and server.received[0] > size
+
+
+class TestARemoteFileThatWillNotRead:
+    """A copied file that fails between the check and the send is NAMED -- never
+    the generic "unexpected error", and never "cannot reach magent serve"."""
+
+    def _flashes(self, monkeypatch) -> list[str]:
+        seen: list[str] = []
+        monkeypatch.setattr(
+            altv,
+            "flash_async",
+            lambda url, project, message, duration_ms=None, tint=None: seen.append(
+                message
+            ),
+        )
+        return seen
+
+    def test_a_file_held_by_another_app_is_unreadable(self, monkeypatch, tmp_path):
+        import pathlib
+
+        seen = self._flashes(monkeypatch)
+        paths = _files(tmp_path, locked_dot_xlsx=b"x" * 64)
+
+        def _locked(self, *a, **k):
+            raise PermissionError(13, "The process cannot access the file", str(self))
+
+        monkeypatch.setattr(pathlib.Path, "open", _locked)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "file-unreadable"
+        assert server.requests == [], "nothing is sent for a file that would not open"
+        assert seen[-1] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["file-unreadable"]
+
+    def test_a_file_deleted_after_the_check_is_missing(self, monkeypatch, tmp_path):
+        seen = self._flashes(monkeypatch)
+        # The refusal check passed; the file went before it could be sized.
+        monkeypatch.setattr(altv, "_refusal", lambda paths: None)
+        monkeypatch.setattr(
+            altv, "upload_files", lambda *a, **k: pytest.fail("nothing to upload")
+        )
+        outcome = altv.handle_file_press(
+            "http://x:1", "proj", lambda: [str(tmp_path / "gone.bin")], local=False
+        )
+        assert outcome == "file-missing"
+        assert seen[-1] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["file-missing"]
+
+    def test_a_file_deleted_before_it_opens_is_missing(self, monkeypatch, tmp_path):
+        seen = self._flashes(monkeypatch)
+        src = tmp_path / "gone.bin"
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.upload_files(server.url, "proj", [("gone.bin", src)])
+        finally:
+            server.close()
+        assert outcome[0] == "file-missing"
+        assert server.requests == []
+        assert seen == []  # upload_files returns; the press is what reports
+
+    def test_a_file_that_shrinks_mid_send_is_named_not_a_dead_server(
+        self, monkeypatch, tmp_path
+    ):
+        import types
+
+        seen = self._flashes(monkeypatch)
+        paths = _files(tmp_path, growing_dot_log=b"x" * 100)
+        # Sized at 10000 bytes when opened; only 100 are there to send.
+        monkeypatch.setattr(
+            altv,
+            "os",
+            types.SimpleNamespace(
+                fstat=lambda fd: types.SimpleNamespace(st_size=10_000)
+            ),
+        )
+        monkeypatch.setattr(altv, "MAX_UPLOAD_BYTES", 1 << 30)
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "file-unreadable"
+        assert seen[-1] == altv.FLASH_PREFIX + "a copied file changed while it was sent"
+
+    def test_a_read_that_fails_mid_send_is_unreadable(self, monkeypatch, tmp_path):
+        import io
+        import pathlib
+        import types
+
+        seen = self._flashes(monkeypatch)
+        paths = _files(tmp_path, flaky_dot_bin=b"x" * 64)
+
+        class _Flaky(io.BytesIO):
+            def read(self, size=-1):
+                raise OSError(5, "Input/output error")
+
+            def fileno(self):
+                return 0
+
+        monkeypatch.setattr(pathlib.Path, "open", lambda self, *a, **k: _Flaky())
+        monkeypatch.setattr(
+            altv,
+            "os",
+            types.SimpleNamespace(fstat=lambda fd: types.SimpleNamespace(st_size=64)),
+        )
+        server = _Upload({"ok": True, "injected": True})
+        try:
+            outcome = altv.handle_file_press(
+                server.url, "proj", lambda: paths, local=False
+            )
+        finally:
+            server.close()
+        assert outcome == "file-unreadable"
+        assert seen[-1] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["file-unreadable"]
