@@ -1516,7 +1516,17 @@ class TestInSessionFeedback:
 
         sends = [c for c in self.calls if "send-keys" in c]
         assert len(sends) == 1, sends
-        assert sends[0][-1] == paths_line(reply["paths"])
+        # Literal (`-l`), like the local paste: the line is text, never a key
+        # name -- and it is the whole paste, with no Enter after it.
+        verb = sends[0].index("send-keys")
+        assert sends[0][verb:] == [
+            "send-keys",
+            "-t",
+            "marka",
+            "-l",
+            "--",
+            paths_line(reply["paths"]),
+        ]
 
     def test_a_mobile_upload_of_several_files_counts_them(self):
         body = (
@@ -1582,7 +1592,7 @@ class TestASlowPasteNeverBecomesAFailedUpload:
         self.worker: threading.Thread | None = None
         self.pastes: list[str] = []
 
-        def _paste(name, *keys, target=None, psmux=None, timeout=None):
+        def _paste(name, *keys, target=None, literal=False, psmux=None, timeout=None):
             # Recorded from INSIDE the worker: the product times its own paste
             # from that thread's clock, and on a loaded runner the thread can
             # start well after the handler's grace has already expired. Tests

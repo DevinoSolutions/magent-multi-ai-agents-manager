@@ -1026,8 +1026,11 @@ def _inject_paste(project: str, text: str) -> tuple[bool, bool]:
     def _run() -> None:
         started = time.monotonic()
         try:
+            # `literal`: the line is TEXT -- quoted paths, several of them --
+            # and must never be read back as a psmux key name. Same `-l` wire
+            # as the local Alt+V paste and `magent send`; no Enter is sent.
             pasted = psmux.send_keys(
-                project, text, target=project, timeout=INJECT_TIMEOUT_S
+                project, text, target=project, literal=True, timeout=INJECT_TIMEOUT_S
             )
             outcome.append(pasted)
         finally:
