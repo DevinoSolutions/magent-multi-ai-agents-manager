@@ -36,6 +36,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image is still announced in the status line as `image uploaded`; anything
   else reads `file uploaded` / `N files uploaded`.
 
+## [3.19.1] - 2026-09-23
+
+### Fixed
+
+- **`magent --go` no longer hangs when it is not run from a real terminal.**
+  3.19.0's project checklist decided whether to ask by checking
+  `isatty()` on stdin, and on Windows that answers yes for the `NUL` device
+  and for a console inherited by a process whose output is being captured. So
+  `magent --go < NUL`, a scheduled task, `magent --go > log.txt`, and a script
+  capturing `--go` would draw the checklist where nobody could see it, then
+  wait forever for a key. The checklist now appears only when stdin is a real
+  console (`GetConsoleMode` on Windows) **and** stdout is a terminal.
+  Everywhere else `--go` launches every enabled project, as it did before
+  3.19.0.
+
+- **`magent hotkey` sends to the configured upload port.** Run by hand without
+  `--server`, it posted Alt+V uploads to `http://localhost:8033` even when the
+  config's `uploadPort` said otherwise. It now defaults to this config's
+  `uploadPort` (8033 only when there is no readable config); an explicit
+  `--server` still wins. Listeners magent starts itself always passed
+  `--server` and were never affected.
+
+## [3.19.0] - 2026-09-22
+
+### Added
+
+- **`magent --go` now asks which projects to launch.** A fleet grows, and most
+  launches want four of its fourteen windows; until now `--go` meant all of
+  them. On a real terminal it shows a checklist first — projects grouped by
+  their `group` field, ungrouped ones last under `other`, and **everything
+  already checked**, so pressing Enter is byte-for-byte the old behaviour.
+  Up/Down (or `j`/`k`) move, Space toggles a row, `a`/`n` check or clear
+  everything, `g` toggles the whole section the cursor is in, digits 1-9 toggle
+  that numbered row, Enter launches the checked set, and `q`/Esc leaves with
+  `Nothing launched.` — as does Enter with nothing checked. The interactive
+  menu's launch row goes through the same prompt.
+
+  Off a terminal — a script, cron, CI, a pipe — there is no prompt and every
+  enabled project launches, unchanged. `--all` (`-a`) is the same escape hatch
+  on a terminal, `-g <group>` narrows the checklist to that group, and
+  `--retile-all` is never asked, since it launches nothing.
+
+- **`magent send`, `magent model`, `magent peek` and `magent sessions --json` —
+  drive a running fleet from any other shell.** Until now the only way to type
+  into an agent was to find its window. `magent send <session> "<text>"` names a
+  session (case-insensitively, by prefix or a unique substring), pastes the text
+  into it literally and presses Enter, then confirms the prompt actually left the
+  input line — `--wait-idle` holds until the agent is between turns, `--compact`
+  compacts first, and the exit code says which of "not found" (2), "the
+  multiplexer refused" (3) and "typed but not confirmed sent" (4) happened, so a
+  script can tell them apart. `magent model <session|--all> <model> [--effort]`
+  switches models only while a session is idle, retrying the busy ones and
+  re-reading the pane footer to verify the switch landed. `magent peek <session>`
+  tails a pane read-only, and is safe to redirect to a file. `magent sessions
+  --json` prints every configured session with its name, cwd, live flag and —
+  for the live ones — the model, effort and state read off the pane.
+
+  Every one of these is exercised in CI against real multiplexer sessions on
+  Windows, macOS and Linux, not a mock, which is how three defects in them were
+  caught and fixed before this release.
+
+### Changed
+
+- Development tooling and CI actions were refreshed (`ty` 0.0.74 → 0.0.80 and
+  three other dev-only pins, plus `astral-sh/setup-uv`). Nothing in the installed
+  package changes.
+
+### Fixed
+
+- **`magent sessions` and `magent status` now age agent states with the
+  staleness windows you configured.** `settings.attention.stalenessWorkingS` and
+  `stalenessNeedsInputS` were honoured by the attention daemon, `magent watch`
+  and `status --json`'s `agents` array — and silently ignored by the session
+  picker and by `status`'s psmux-session table. A single `magent status` run
+  could therefore age the two halves of its own report by different rules and
+  disagree with itself about the same session. There is now one translation of
+  `settings.attention` into those windows, and every surface reads it.
+
+- **`magent docs` describes the CLI that is installed.** Nine top-level commands
+  (`send`, `model`, `peek`, `doctor`, `watch`, `attention`, `mobile`, `termius`,
+  `hooks`) and `sessions --json` had no row at all in the generated reference,
+  and fifteen of the rows that did exist were wrong or stale — `down --all` never
+  mentioned that it also stops the Alt+V listener and the attention daemon, and
+  `down`'s row contradicted `down`'s own docstring. Five real
+  `settings.attention` fields (`pollIntervalS`, `stalenessWorkingS`,
+  `stalenessNeedsInputS`, `debounceS`, `stateTtlDays`) were undocumented while
+  `magent attention --help` pointed at one of them. The reference is now pinned
+  to the click registry and to the settings serializer in both directions, so a
+  command or setting can no longer appear, vanish or be renamed without the row
+  following it.
+
+- **The homepage and PyPI badges pointed at other people's projects.** The
+  `Homepage` link on the PyPI page — the highest-authority inbound link this
+  project has — sent every visitor to `magent.io`, a parked domain that is not
+  ours and advertises itself as for sale; it now points at `magent.now`. The
+  README's version and downloads badges read the PyPI project `magent`, an
+  unrelated multi-agent-RL library, so the top of the README advertised its
+  version and its download counts as ours. Both now read
+  `magent-multi-ai-agents-manager`.
+
 ## [3.18.1] - 2026-09-13
 
 ### Fixed
@@ -1211,7 +1311,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Project renamed from multideck to magent.** The PyPI distribution is now
   `magent-multi-ai-agents-manager` (`pip install magent-multi-ai-agents-manager`),
   the CLI command and import package are both `magent`, and the project homepage
-  is <https://magent.io>. The GitHub repository moved to
+  is <https://magent.now>. The GitHub repository moved to
   `DevinoSolutions/magent-multi-ai-agents-manager`.
 - **Environment variable prefix is now `MAGENT_*`** (for example, the Sentry DSN
   is read from `MAGENT_SENTRY_DSN`).
@@ -1279,6 +1379,14 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.19.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.19.0...v3.19.1
+[3.19.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.18.1...v3.19.0
+[3.18.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.18.0...v3.18.1
+[3.18.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.17.0...v3.18.0
+[3.17.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.16.0...v3.17.0
+[3.16.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.15.1...v3.16.0
+[3.15.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.15.0...v3.15.1
+[3.15.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.14.0...v3.15.0
 [3.14.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.13.1...v3.14.0
 [3.13.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.13.0...v3.13.1
 [3.13.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.12.3...v3.13.0

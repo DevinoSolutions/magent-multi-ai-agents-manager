@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://magent.io"><strong>magent.io</strong></a>
+  <a href="https://magent.now"><strong>magent.now</strong></a>
 </p>
 
 <!--
@@ -20,8 +20,8 @@
 
 
 <p align="center">
-  <a href="https://pypi.org/project/magent-multi-ai-agents-manager"><img src="https://img.shields.io/pypi/v/magent?color=3776AB&label=pypi" alt="PyPI version" /></a>
-  <a href="https://pypi.org/project/magent-multi-ai-agents-manager"><img src="https://img.shields.io/pypi/dm/magent?color=blue" alt="PyPI downloads" /></a>
+  <a href="https://pypi.org/project/magent-multi-ai-agents-manager"><img src="https://img.shields.io/pypi/v/magent-multi-ai-agents-manager?color=3776AB&label=pypi" alt="PyPI version" /></a>
+  <a href="https://pypi.org/project/magent-multi-ai-agents-manager"><img src="https://img.shields.io/pypi/dm/magent-multi-ai-agents-manager?color=blue" alt="PyPI downloads" /></a>
   <a href="https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0" /></a>
   <a href="https://www.python.org"><img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" /></a>
   <img src="https://img.shields.io/badge/dependencies-click-success" alt="Minimal Dependencies" />
@@ -257,7 +257,8 @@ Or skip the menu with flags:
 | Command | What it does |
 | --- | --- |
 | `magent` | Interactive menu. |
-| `magent --go` | Launch + tile new windows, no menu. |
+| `magent --go` | Launch + tile new windows, no menu. On a terminal it first asks **which** projects (see below). |
+| `magent --go --all` | Same, but launch every enabled project with no checklist (`-a` for short). |
 | `magent --retile-all` | Re-tile every magent window that is open right now — including `magent attach` windows, which belong to a remote host's sessions and are in no local project. Launches nothing; a closed window is skipped, not waited on. |
 | `magent -g <name>` | Launch only projects in a group. |
 | `magent --init` | Re-scan sessions and regenerate config. |
@@ -285,6 +286,30 @@ Or skip the menu with flags:
 | `magent terminal install` | Bind Ctrl+Backspace and Shift+Enter in Windows Terminal so they still work inside a psmux pane (`magent terminal status` to inspect) — see [Typing through psmux](#typing-through-psmux). |
 | `magent config <subcommand>` | Edit config from the CLI — 17 subcommands incl. `migrate`; see `magent config --help`. |
 | `magent config edit [host]` | Edit the config on **another** machine in your editor over SSH — fetch, edit, validate, push back. Omit the host to reuse your last `attach` target. The host side is `magent config cat` / `magent config put`, which you never run by hand. |
+
+### Choosing what to launch
+
+A fleet grows, and most launches want four of its fourteen windows. So `magent --go` (and the menu's **Launch & tile new windows**) asks first, on a real terminal, with **everything already checked** — pressing Enter is exactly the old "launch them all":
+
+```
+  Launch which projects?
+  ----------------------------------------
+
+  work
+  >  1  [x] api-gateway
+     2  [x] web-app
+     3  [ ] admin-console
+
+  other
+     4  [x] scratch
+
+  3 of 4 selected
+  space toggle   a all   n none   g section   up/down move   enter launch   q cancel
+```
+
+Up/Down (or `j`/`k`) move, **Space** toggles the row, **`a`**/**`n`** check or clear everything, **`g`** toggles the whole section the cursor is in, digits **1-9** toggle that numbered row, **Enter** launches the checked set, and **`q`**/Esc walks away with `Nothing launched.` (as does Enter with nothing checked). Projects are grouped by their `group` field; ungrouped ones sit last under `other`.
+
+Off a terminal — a script, cron, CI, anything piped — there is **no prompt at all** and every enabled project launches, exactly as before. `--all` (`-a`) is the same escape hatch when you *are* on a terminal. `-g <group>` narrows the checklist to that group, and `--retile-all` never asks, since it launches nothing.
 
 ### Driving a session from another shell
 
@@ -321,69 +346,6 @@ case-insensitively and refuse a name that is not live.
 > the MSYS runtime rewrites the argument before magent starts and quoting does
 > not stop it. Use the `--compact` flag, or set `MSYS_NO_PATHCONV=1` for that
 > command.
-
-### Per-project Claude accounts
-
-If you keep several Claude subscriptions in `ccswap`, magent can put each project
-on a *different* account instead of everything sharing one login and one rate
-limit. **It ships off.** Nothing routes until you turn it on:
-
-```jsonc
-// magent.config.json
-"settings": {
-  "accounts": { "enabled": true }   // softThreshold 85, hardThreshold 95
-}
-```
-
-```bash
-magent account              # the table: every account, its 5h/7d/fable usage, projects on it
-magent account plan         # which account each project WOULD get, and why. Changes nothing.
-magent account plan --json  # the same, machine-readable
-magent account pin web 13   # this project always runs on account 13
-magent account unpin web    # let the planner place it again
-magent account refresh      # ask ccswap for fresher usage numbers
-```
-
-Two ideas are worth knowing, because everything else follows from them:
-
-- **A pin is yours; an assignment is magent's.** `magent account pin` writes
-  `account` on that project in your config — user intent, git-visible,
-  hand-editable, and honoured even when the account is over its limit (magent
-  says so rather than quietly re-routing). What magent *works out* for the rest
-  is machine state and lives in `~/.magent/account-map.json`, so a pin and a
-  guess can never be confused on disk.
-- **Routing can never be the reason a launch fails.** ccswap missing, too old, a
-  required ccswap setting not in effect, the same login sitting in two ccswap
-  slots, no usable account — every one of those prints a named reason and
-  launches the fleet unrouted, exactly as it does today. `magent account`/`plan`
-  show each refusal with the exact `ccswap config set ...` that clears it; magent
-  never flips one for you.
-
-Three ccswap settings have to be right before anything routes:
-`profiles.persistent true`, `autoswitch.enabled false` and
-`autoswitch.warmupFiveHour false` — the last two because a global switch or a
-warm-up pass moves the active login and spends headroom magent just budgeted.
-`magent doctor` reports all three under `account-routing`, as a warning at worst
-(it can never fail a doctor run), and says so explicitly if your magent is too
-old to have checked one of them. `magent sessions --json` carries each session's
-`account` — `null` when it is unrouted.
-
-If a routed fleet ever misbehaves, `MAGENT_ACCOUNT_ROUTING=0` is the kill switch:
-one variable, no config edit, every pane back on the default login. `magent
-account` and `magent account plan` honour it too, and name it as the reason
-rather than pointing you at a config key that is already correct.
-
-> **Expected, not a bug:** a *mutating* ccswap command typed inside a routed
-> agent pane refuses, because the pane exports `CLAUDE_CONFIG_DIR`. That is the
-> safety property working — it is what stops a stray `ccswap switch 19` in one
-> window moving the active login out from under every other session. Reads still
-> work. Change placement with `magent account pin` instead.
->
-> And the reason that matters: switching the *active slot* (the ccswap TUI,
-> `ccswap switch`, or autoswitch) rewrites `~/.claude/.credentials.json`, which
-> **logs out every session that is not routed**. Routed panes are unaffected;
-> anything still on the default login is not. With `autoswitch.enabled true`
-> magent refuses to route at all, for the same reason.
 
 ### Typing through psmux
 
