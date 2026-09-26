@@ -27,10 +27,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The upload limit rises from 25 MB to 100 MB** per send (every file in it
-  together), and a bigger upload is now refused with a message naming the
-  limit (`too large - 100 MB limit`) — by the page before it sends, by Alt+V
-  before it reads the files, and by the server regardless.
+- **The upload limit rises from 25 MB to 100 MB** of files per send (every
+  file in it together), and a bigger upload is now refused with a message
+  naming the limit (`too large - 100 MB limit`) — by the page before it sends,
+  by Alt+V before it reads the files, and by the server regardless. The server
+  counts the files, not the request: a selection at the limit is no longer
+  refused for its multipart framing.
+- Alt+V uploads through `magent attach` are streamed from disk rather than
+  built in memory, so a large selection over a slow link no longer times out
+  as `cannot reach magent serve` while it is still moving.
+- The server's paste into the session is sent literally, like the local one.
+
+### Fixed
+
+- An upload cut short (a dropped connection, a stalled client) is refused as
+  `Upload incomplete` and nothing is saved or pasted; before, a truncated file
+  could be saved and announced as uploaded. A client that stalls mid-upload
+  is let go after 60 s of silence instead of holding the server.
+- A file containing the multipart boundary line no longer arrives truncated:
+  every Alt+V upload uses a random boundary.
+- Two uploads of the same name in the same second no longer overwrite each
+  other, a very long file name no longer fails the save, and dotfiles keep
+  their name.
+- A copied file that is locked, deleted or changed during an Alt+V press is
+  named as such (`could not read a copied file - is it open elsewhere?`)
+  rather than reported as `cannot reach magent serve`, and a copied path
+  holding a control character is refused rather than typed into the session.
 - The Alt+V empty-clipboard message now reads
   `clipboard has no image or file - copy one first`. A phone upload of one
   image is still announced in the status line as `image uploaded`; anything

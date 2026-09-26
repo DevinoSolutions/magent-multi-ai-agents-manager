@@ -1642,8 +1642,15 @@ The remote half and the edges:
   inject always pasted. Otherwise double quotes, which is what Windows Terminal
   writes when a file is dropped on it; a path containing `"`, `$` or a backtick
   (which a double-quoted POSIX string still interprets) is single-quoted with
-  `'\''` escaping. The local send is `-l` (literal); the server's inject is
-  unchanged.
+  `'\''` escaping. Both sends -- the local paste and the server's inject -- are
+  `-l` (literal): the line is text and must never be read back as a psmux key
+  name. What quoting cannot make safe is refused outright: a path carrying a
+  control or line-break character (Unicode categories Cc, Zl, Zp -- newline,
+  ESC, NEL, U+2028/U+2029) could end or submit the input line it lands in, so
+  `sessions.paths_line` raises rather than build that line, and a local press
+  of such a path is refused whole (`path-unpasteable`, nothing typed). The
+  server never meets one: the names it saves are sanitized to word
+  characters, dots and dashes.
 - **A folder refuses the whole press.** Uploading a directory has no single
   honest meaning (recurse? archive? the listing?), and a mix that uploaded only
   the files would hand the agent a selection the user did not make. Nothing is
@@ -1661,26 +1668,64 @@ The remote half and the edges:
   browser tier can only drive the fallback (a synthetic paste cannot carry a
   directory entry), so the entry path is proven by nothing but the real
   browser.
-- **The limit is one number with three enforcers.** `sessions.MAX_UPLOAD_BYTES`
-  (100 MB, in `sessions` so `altv` stays a leaf that never imports the server)
-  is checked by the server (413 naming the limit), by the page before it sends,
-  and by Alt+V from a `stat` BEFORE any file is read, so an oversized press
-  costs neither memory nor a round trip.
-- **`_DRAIN_CAP_BYTES` follows the cap.** The drain exists so an honest client
-  that sent just over the limit reads the 413 instead of a Windows RST (the
-  kernel resets a socket closed with unread bytes). A drain smaller than the
-  limit reintroduces the RST for exactly those clients. It reads in 64 KB
-  chunks, so the cost of the bigger cap is time on a refused request, never
-  memory.
+- **The limit is one number with three enforcers, and it counts FILES.**
+  `sessions.MAX_UPLOAD_BYTES` (100 MB, in `sessions` so `altv` stays a leaf
+  that never imports the server) is the sum of the file sizes: the page checks
+  that sum before it sends, Alt+V checks it from a `stat` BEFORE any file is
+  read (an oversized press costs neither memory nor a round trip), and the
+  server checks the same sum once parsed (413 naming the limit). The request
+  itself may carry `upload_server.MULTIPART_ALLOWANCE_BYTES` (1 MiB, fixed and
+  named) of multipart framing on top; a larger Content-Length is refused
+  before a byte is read. Comparing Content-Length to the files limit, as the
+  server once did, refused selections a few hundred bytes under it that both
+  pre-checks had passed.
+- **`_DRAIN_CAP_BYTES` sits past the request ceiling.** The drain exists so an
+  honest client that sent just over the limit reads the 413 instead of a
+  Windows RST (the kernel resets a socket closed with unread bytes). A drain
+  that stops at the ceiling leaves exactly that client's tail unread, so it
+  reaches 1 MiB past it; a bigger overshoot is cut off and the connection
+  closed. It reads in 64 KB chunks, so the cost is time on a refused request,
+  never memory.
+- **A body is whole or it is nothing.** The server reads exactly the declared
+  Content-Length and parses with `memoryview` slices of that one buffer (at
+  100 MB a request, split-and-slice copies held four bodies at once). Fewer
+  bytes than declared, or a last part whose closing delimiter never came, is
+  `400 Upload incomplete` with nothing saved and nothing pasted -- a cut-short
+  part still has its headers, and saving it would announce a truncated file as
+  uploaded. Each connection has a per-OPERATION socket timeout
+  (`CONNECTION_TIMEOUT_S`, 60 s), so a client that declares a body and stalls
+  is let go the same way instead of pinning a handler thread, while a slow
+  upload that keeps moving is never cut off.
+- **Alt+V streams, under a boundary of its own.** A remote press sends its
+  files straight off disk, a block at a time, with an explicit Content-Length
+  (the server speaks no chunked encoding). As one `bytes` body it went out in
+  a single `sendall`, whose socket timeout is a TOTAL budget -- a large
+  selection over a slow link failed as "cannot reach magent serve" while still
+  moving -- and the long-lived listener held every file plus a joined copy.
+  Each request draws a random boundary (`secrets.token_hex`), as browsers do:
+  with a fixed one, any file containing that line was cut there and the server
+  said ok. A copied file that is gone, held by another app, or shrinks under
+  the send is named (`file-missing` / `file-unreadable`), never "unexpected
+  error" and never "cannot reach magent serve".
 
-Same-named files in one request are saved under distinct names rather than
-overwriting each other, and a file keeps its own name (only a nameless
-clipboard blob gets a generated `paste-<ts>` one), because the name is often
-the most useful thing the agent is told about it.
+A file keeps its own name (only a nameless clipboard blob gets a generated
+`paste-<ts>` one), because the name is often the most useful thing the agent
+is told about it -- dotfiles included: `.env` lands as `<stamp>_.env`, the
+prefix already keeping it from being hidden. The kept part is capped at 150
+UTF-8 bytes by trimming the stem on a character boundary, extension intact,
+so a legal 250-character name cannot push `<stamp>_<name>` past one path
+component's 255 limit. Same-named files never overwrite each other, within a
+request or across two in the same second: each name is RESERVED with an
+exclusive create and bumps to `<stamp>_<n>_<name>` until one create wins (an
+`exists()` check cannot see a name another request chose but has not written
+yet), and a request that is refused or fails part-way removes what it
+reserved.
 
-Proof: `tests/unit/test_altv.py::TestFilePress` / `TestPathsLine`,
+Proof: `tests/unit/test_altv.py::TestFilePress` / `TestPathsLine` /
+`TestTheRemoteBodyIsStreamed` / `TestARemoteFileThatWillNotRead`,
 `tests/unit/test_upload_server.py` (any-type byte-identity, several files, the
-limit message), `tests/unit/test_hotkey.py::TestClipboardFiles` (a synthetic
+limit at and one byte past the files cap, cut-short and stalled bodies,
+`TestParseMultipart`, `TestDestFor`), `tests/unit/test_hotkey.py::TestClipboardFiles` (a synthetic
 DROPFILES block through the real `DragQueryFileW`), and
 `tests/e2e/test_altv_flash.py::TestFilePress` -- the real spawn path for the
 remote upload, the local original-path paste and the folder refusal.
