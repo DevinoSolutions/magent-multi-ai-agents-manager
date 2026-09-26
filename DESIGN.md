@@ -1645,7 +1645,9 @@ The remote half and the edges:
   input line, and a paste is one attempt (the double-paste law); a separate
   "paste this text" endpoint was the other way out and was refused, because the
   upload server has no auth and must not grow a keystroke-injection verb.
-  Consequence: the 100 MB cap is per request, i.e. per press.
+  The phone page uses the same shape: its picker takes several files and its
+  Ctrl+V stages every copied file, and one Send is one request. Consequence:
+  the 100 MB cap is per request, i.e. per press or per send.
 - **The line is quoted only where it has to be.** A path of plain characters
   goes bare, so a single ordinary path is byte-for-byte what the one-image
   inject always pasted. Otherwise double quotes, which is what Windows Terminal
@@ -1656,7 +1658,15 @@ The remote half and the edges:
 - **A folder refuses the whole press.** Uploading a directory has no single
   honest meaning (recurse? archive? the listing?), and a mix that uploaded only
   the files would hand the agent a selection the user did not make. Nothing is
-  read or sent; the bar says `folders not supported - copy files`.
+  read or sent; the bar says `folders not supported - copy files`. The page
+  refuses in the same words, but its detection is weaker than Alt+V's `stat`:
+  a browser hands a folder over as a `File`. Where Chromium exposes the item's
+  entry (`webkitGetAsEntry()` on a paste or a drop) that decides; otherwise
+  the page refuses the shape a folder arrives as -- an EMPTY, TYPELESS file --
+  which also refuses a genuinely empty extensionless file. That false positive
+  was accepted: an empty file carries nothing to send. The browser tier can
+  only drive the second signal (a synthetic paste cannot carry a directory
+  entry), so the entry path is proven by nothing but the real browser.
 - **The limit is one number with three enforcers.** `sessions.MAX_UPLOAD_BYTES`
   (100 MB, in `sessions` so `altv` stays a leaf that never imports the server)
   is checked by the server (413 naming the limit), by the page before it sends,
@@ -2214,8 +2224,10 @@ fires), and the test asserts the bytes the product writes to
 `~/.magent/uploads` are byte-identical to what was attached, plus the page's
 title/form contract so a template regression fails loudly. *Honest gap (small,
 deliberate):* hosted Linux runners have no `psmux` binary and `LinuxPlatform`
-does not implement `launch_psmux_session`, so the test symlinks real `tmux` in
-as `psmux` and stands up a real detached `tmux` session on a private socket
+does not implement `launch_psmux_session`, so the test puts a `psmux` on PATH
+that execs real `tmux` (a sh wrapper since 2026-09-25, so it can record each
+`send-keys` argv and a test can count pastes) and stands up a real detached
+`tmux` session on a private socket
 (`TMUX_TMPDIR` confined to tmp). Session discovery, upload validation, AND the
 `send-keys` injection therefore all exercise a genuinely live multiplexer — the
 only substitution is the multiplexer *binary's name*, and the deliverable under

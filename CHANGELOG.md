@@ -9,11 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Upload any file, not just images.** The mobile page's picker takes any
-  file type, and Ctrl+V on the page accepts any copied file: images still show
-  their preview, everything else stages as a tile with its name and size. A
-  file keeps its own name on disk; only a nameless clipboard blob gets a
-  generated `paste-<time>` one.
+- **Upload any files, not just an image.** The mobile page's picker takes any
+  file type and several files at once, and Ctrl+V on the page takes every
+  copied file: a single image still shows its preview, anything else stages as
+  a tile naming the files. Several files go up together and are pasted into
+  the session as one line. A file keeps its own name on disk; only a nameless
+  clipboard blob gets a generated `paste-<time>` one. Folders are refused
+  (`folders not supported - copy files`), as is a selection containing one.
 - **Alt+V pastes files copied in Explorer.** Copy one or several files and
   press Alt+V: on the machine that owns the session, their original paths are
   pasted as one line (each quoted only when it needs to be) — nothing is
@@ -25,13 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The upload limit rises from 25 MB to 100 MB**, and a bigger upload is now
-  refused with a message naming the limit (`too large - 100 MB limit`) — by the
-  page before it sends, by Alt+V before it reads the file, and by the server
-  regardless.
+- **The upload limit rises from 25 MB to 100 MB** per send (every file in it
+  together), and a bigger upload is now refused with a message naming the
+  limit (`too large - 100 MB limit`) — by the page before it sends, by Alt+V
+  before it reads the files, and by the server regardless.
 - The Alt+V empty-clipboard message now reads
-  `clipboard has no image or file - copy one first`, and a phone upload is
-  announced in the status line as `file uploaded` / `N files uploaded`.
+  `clipboard has no image or file - copy one first`. A phone upload of one
+  image is still announced in the status line as `image uploaded`; anything
+  else reads `file uploaded` / `N files uploaded`.
 
 ## [3.18.1] - 2026-09-13
 
