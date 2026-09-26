@@ -268,6 +268,35 @@ class TestThePageTakesAnyFile:
         # Both surfaces refuse: the paste stager and the picker.
         assert html.count("FOLDER)") >= 2
 
+    def test_the_entry_decides_before_the_size_and_type_guess(self):
+        # The guess (empty + no MIME type) is only a stand-in for an entry the
+        # browser did not give. Where it DID give one, the guess must never
+        # overrule it: an empty .toml dropped in Chrome reports isDirectory
+        # false and used to be refused as a folder anyway.
+        html = self._html()
+        body = html.split("function itemIsFolder(it) {", 1)[1].split("\n}", 1)[0]
+        assert "if (entry) return entry.isDirectory;" in body
+        assert body.index("entry.isDirectory") < body.index("looksLikeFolder(")
+        # Paste and drop both decide through that one function.
+        assert html.count("itemIsFolder(it)") >= 3
+
+    def test_a_plain_pick_is_never_guessed_to_be_a_folder(self):
+        # A picker cannot select a folder, so on a plain pick the guess only
+        # ever refuses real empty files. Only a DROP can bring a folder, and
+        # the drop listener decides that from the drop's own items.
+        html = self._html()
+        change = html.split("input.addEventListener('change'", 1)[1]
+        change = change.split("\n});", 1)[0]
+        assert "looksLikeFolder" not in change
+        assert "const folder = droppedFolder;" in change
+        drop = html.split("input.addEventListener('drop'", 1)[1].split("\n});", 1)[0]
+        assert "itemIsFolder(it)" in drop
+        # Opening the picker forgets a drop that never became a selection, so
+        # it cannot refuse the next plain pick.
+        assert "input.addEventListener('click', () => { droppedFolder = false; });" in (
+            html
+        )
+
     def test_a_non_image_shows_a_file_tile_not_a_broken_preview(self):
         html = self._html()
         for anchor in ('id="paste-file"', 'id="paste-name"', "pfile.className"):

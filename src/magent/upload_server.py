@@ -355,11 +355,14 @@ const TOO_BIG = 'too large - ' + MAX_LABEL + ' limit';
 
 // A folder is refused, in the same words Alt+V uses: a directory has no one
 // honest meaning as an upload, and sending only the files of a mixed selection
-// would hand the agent something the user did not pick. Where the browser
-// exposes the item's entry (a paste or a drop in Chromium) that is the
-// authority. Otherwise a folder shows up as an EMPTY, TYPELESS File, and that
-// shape is refused too -- which also catches an empty extensionless file, a
-// file with nothing in it to send.
+// would hand the agent something the user did not pick. Only a paste or a
+// drop can carry a folder (a picker cannot select one), and there the item's
+// filesystem entry is the authority whenever the browser exposes it -- its
+// answer is final, either way. Without an entry, a folder shows up as an
+// empty File the browser has no MIME type for, and that shape is refused.
+// It is only a guess: an empty .toml, .log, .gitkeep or Makefile has the
+// same shape, so it is consulted for a paste or a drop WITHOUT an entry and
+// nowhere else.
 const FOLDER = 'folders not supported - copy files';
 function looksLikeFolder(f) { return f.size === 0 && !f.type; }
 // The item's filesystem entry, or null where the browser has none to give (a
@@ -367,6 +370,12 @@ function looksLikeFolder(f) { return f.size === 0 && !f.type; }
 function entryOf(it) {
   try { return it.webkitGetAsEntry ? it.webkitGetAsEntry() : null; }
   catch (e) { return null; }
+}
+function itemIsFolder(it) {
+  const entry = entryOf(it);
+  if (entry) return entry.isDirectory;
+  const f = it.getAsFile();
+  return !!(f && looksLikeFolder(f));
 }
 
 // Several files go as ONE request, one `file` part each, and the server makes
@@ -502,15 +511,15 @@ if (allPills.length) {
 })();
 
 // A folder DROPPED on the picker reaches `change` as a plain File; the drop
-// event, which fires first, still carries its entry.
+// event, which fires first, still carries its items, so the decision is made
+// there. A plain pick is never guessed at. Opening the picker forgets a drop
+// that never became a selection.
 let droppedFolder = false;
 input.addEventListener('drop', e => {
   const items = (e.dataTransfer || {}).items || [];
-  droppedFolder = [...items].some(it => {
-    const entry = entryOf(it);
-    return !!(entry && entry.isDirectory);
-  });
+  droppedFolder = [...items].some(it => it.kind === 'file' && itemIsFolder(it));
 });
+input.addEventListener('click', () => { droppedFolder = false; });
 
 function pickFail(msg) {
   drop.className = 'drop err';
@@ -523,7 +532,7 @@ function pickFail(msg) {
 
 input.addEventListener('change', async () => {
   const files = [...input.files];
-  const folder = droppedFolder || files.some(looksLikeFolder);
+  const folder = droppedFolder;
   droppedFolder = false;
   if (!files.length || !proj) return;
   const what = files.length > 1 ? files.length + ' files' : files[0].name;
@@ -622,10 +631,9 @@ window.addEventListener('paste', e => {
     // EVERY file item, of any type. A plain-text paste has no file item and
     // falls through to the browser untouched.
     if (it.kind !== 'file') continue;
-    const entry = entryOf(it);
+    if (itemIsFolder(it)) { folder = true; continue; }
     const f = it.getAsFile();
-    if (entry ? entry.isDirectory : (f && looksLikeFolder(f))) folder = true;
-    else if (f) files.push(f);
+    if (f) files.push(f);
   }
   if (!files.length && !folder) return;
   e.preventDefault();
