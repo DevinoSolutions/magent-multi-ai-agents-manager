@@ -1095,13 +1095,58 @@ def _uploaded_what(file_count: int, suffix: str) -> str:
 _FILENAME_RE = re.compile(r'\bfilename="([^"]*)"')
 
 
+class UploadIncomplete(Exception):
+    """The body ended before its declared length, or before the delimiter that
+    closes its last part. What did arrive is not the file the user sent, so
+    nothing of it is saved or pasted."""
+
+
+def _disposition(header_str: str) -> tuple[str, str]:
+    """``(name, filename)`` from one part's headers."""
+    name = ""
+    filename = ""
+    for line in header_str.split("\r\n"):
+        if "Content-Disposition:" in line:
+            for raw_token in line.split(";"):
+                token = raw_token.strip()
+                if token.startswith("name="):
+                    name = token.split("=", 1)[1].strip('"')
+                elif token.startswith("filename="):
+                    filename = token.split("=", 1)[1].strip('"')
+            quoted = _FILENAME_RE.search(line)
+            if quoted:
+                filename = quoted.group(1)
+    return name, filename
+
+
+def _next_delimiter(body: bytes, delim: bytes, start: int) -> int:
+    """Index of the CRLF that opens the next real delimiter at or after
+    ``start``, or -1. A delimiter is ``CRLF--boundary`` followed by CRLF (another
+    part) or ``--`` (the end); the same bytes followed by anything else are the
+    file's own content."""
+    needle = b"\r\n" + delim
+    at = body.find(needle, start)
+    while at >= 0:
+        after = at + len(needle)
+        if body.startswith((b"\r\n", b"--"), after):
+            return at
+        at = body.find(needle, at + 1)
+    return -1
+
+
 def _parse_multipart(
     handler: BaseHTTPRequestHandler,
-) -> tuple[dict[str, str], dict[str, list[tuple[str, bytes]]]]:
+) -> tuple[dict[str, str], dict[str, list[tuple[str, memoryview]]]]:
     """Minimal multipart/form-data parser. Returns (fields, files).
 
     ``files`` keeps EVERY part sent under a name, in order: one Alt+V press
     carries a whole Explorer selection as several ``file`` parts of one request.
+    Each file's data is a ``memoryview`` into the one body read off the socket:
+    at 100 MB a request, splitting and slicing copies held four bodies at once.
+
+    Raises ``UploadIncomplete`` when fewer bytes arrived than were declared, or
+    the closing delimiter never came -- a cut-short last part still has its
+    headers, and saving it would announce a truncated file as uploaded.
     """
     content_type = handler.headers.get("Content-Type", "")
     if "boundary=" not in content_type:
@@ -1115,44 +1160,42 @@ def _parse_multipart(
         length = int(handler.headers.get("Content-Length", 0))
     except (TypeError, ValueError):
         length = 0
-    body = handler.rfile.read(min(length, MAX_UPLOAD_BYTES))
+    if length <= 0:
+        return {}, {}
+    try:
+        body = handler.rfile.read(min(length, MAX_UPLOAD_BYTES))
+    except OSError as exc:  # a stalled or reset client, mid-body
+        raise UploadIncomplete(str(exc)) from exc
+    if len(body) < length:
+        raise UploadIncomplete(f"{len(body)} of {length} bytes arrived")
 
-    boundary_bytes = f"--{boundary}".encode()
-    parts = body.split(boundary_bytes)
-
+    view = memoryview(body)
+    delim = f"--{boundary}".encode()
     fields: dict[str, str] = {}
-    files: dict[str, list[tuple[str, bytes]]] = {}
+    files: dict[str, list[tuple[str, memoryview]]] = {}
 
-    for part in parts:
-        if not part or part == b"--\r\n" or part == b"--":
-            continue
-        if b"\r\n\r\n" not in part:
-            continue
-        header_data, file_data = part.split(b"\r\n\r\n", 1)
-        if file_data.endswith(b"\r\n"):
-            file_data = file_data[:-2]
-
-        header_str = header_data.decode("utf-8", errors="replace")
-        name = ""
-        filename = ""
-        for line in header_str.split("\r\n"):
-            if "Content-Disposition:" in line:
-                for raw_token in line.split(";"):
-                    token = raw_token.strip()
-                    if token.startswith("name="):
-                        name = token.split("=", 1)[1].strip('"')
-                    elif token.startswith("filename="):
-                        filename = token.split("=", 1)[1].strip('"')
-                quoted = _FILENAME_RE.search(line)
-                if quoted:
-                    filename = quoted.group(1)
-
-        if filename:
-            files.setdefault(name, []).append((filename, file_data))
-        elif name:
-            fields[name] = file_data.decode("utf-8", errors="replace")
-
-    return fields, files
+    # The first delimiter has no CRLF before it (it may follow a preamble).
+    at = body.find(delim)
+    while at >= 0:
+        after = at + len(delim)
+        if body.startswith(b"--", after):
+            return fields, files  # the closing delimiter: the body is whole
+        start = after + 2  # past the CRLF that ends the delimiter line
+        end = _next_delimiter(body, delim, start)
+        if end < 0:
+            break
+        head_end = body.find(b"\r\n\r\n", start, end)
+        if head_end >= 0:
+            name, filename = _disposition(
+                str(view[start:head_end], "utf-8", errors="replace")
+            )
+            data = view[head_end + 4 : end]
+            if filename:
+                files.setdefault(name, []).append((filename, data))
+            elif name:
+                fields[name] = str(data, "utf-8", errors="replace")
+        at = end + 2
+    raise UploadIncomplete("the closing delimiter never arrived")
 
 
 _FOCUS_TARGET_FILE = Path.home() / ".magent" / "focus-target"
@@ -1392,7 +1435,19 @@ class UploadHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            fields, files = _parse_multipart(self)
+            try:
+                fields, files = _parse_multipart(self)
+            except UploadIncomplete as exc:
+                # A short body leaves the connection out of step with HTTP, and
+                # the client may already be gone: close, and answer if it can
+                # still hear.
+                log.warning("upload refused, body incomplete: %s", exc)
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._json_response(
+                        {"ok": False, "error": "Upload incomplete"}, 400
+                    )
+                return
             project = fields.get("project", "") or flagged
             inject = fields.get("inject", "1") == "1"
 

@@ -492,6 +492,76 @@ class TestParseMultipart:
 
         assert _parse_multipart(FakeHandler()) == ({}, {})
 
+    _WHOLE = (
+        b"------TestBoundary\r\n"
+        b'Content-Disposition: form-data; name="project"\r\n'
+        b"\r\n"
+        b"marka\r\n"
+        b"------TestBoundary\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="v.mp4"\r\n'
+        b"\r\n"
+        b"FRAMES\r\n"
+        b"------TestBoundary--\r\n"
+    )
+
+    def test_a_body_shorter_than_it_declared_is_incomplete(self):
+        # The client died mid-upload: what arrived is not the file, and must
+        # never be saved and pasted as if it were.
+        from magent.upload_server import UploadIncomplete
+
+        handler = self._make_handler(self._WHOLE, "----TestBoundary")
+        handler.rfile = io.BytesIO(self._WHOLE[:-30])
+        with pytest.raises(UploadIncomplete):
+            _parse_multipart(handler)
+
+    def test_a_body_without_its_closing_delimiter_is_incomplete(self):
+        # Declared length and delivered length agree, but the last part is
+        # never closed -- a sender that stopped mid-part. Its data cannot be
+        # trusted to be whole.
+        from magent.upload_server import UploadIncomplete
+
+        body = self._WHOLE[: -len(b"------TestBoundary--\r\n")]
+        with pytest.raises(UploadIncomplete):
+            _parse_multipart(self._make_handler(body, "----TestBoundary"))
+
+    def test_a_line_that_only_starts_like_the_delimiter_is_data(self):
+        # A delimiter is the boundary followed by CRLF or `--`; anything else
+        # after it is the file's own bytes.
+        body = (
+            b"------TestBoundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="a.log"\r\n'
+            b"\r\n"
+            b"one\r\n------TestBoundaryX two\r\n"
+            b"------TestBoundary--\r\n"
+        )
+        _fields, files = _parse_multipart(self._make_handler(body, "----TestBoundary"))
+        assert files["file"] == [("a.log", b"one\r\n------TestBoundaryX two")]
+
+    def test_parsing_never_copies_the_body(self):
+        # One upload can be 100 MB and serve runs on a memory-starved box: the
+        # parts are views into the one body read off the socket, never copies
+        # of it (the split-based parser held about four bodies at its peak).
+        import tracemalloc
+
+        data = bytes(range(256)) * (32 * 1024)  # 8 MiB
+        body = (
+            b"------TestBoundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="big.bin"\r\n'
+            b"\r\n" + data + b"\r\n------TestBoundary--\r\n"
+        )
+        handler = self._make_handler(body, "----TestBoundary")
+        tracemalloc.start()
+        try:
+            _fields, files = _parse_multipart(handler)
+            _now, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # The one read of the body itself, and nothing on top of it.
+        assert peak < len(body) * 1.25, f"peak {peak} for a {len(body)}-byte body"
+        ((_name, part),) = files["file"]
+        assert isinstance(part, memoryview)
+        assert part == data
+
 
 class _DrainConn:
     """Socket stand-in exposing only the timeout knobs the drain touches."""
@@ -784,6 +854,74 @@ class TestUploadServerIntegration:
         saved = [Path(p) for p in reply["paths"]]
         assert len(set(saved)) == 2
         assert [p.read_bytes() for p in saved] == [b"first", b"second"]
+
+    def _pastes(self, monkeypatch) -> list[tuple]:
+        import magent.psmux as psmux_mod
+
+        sent: list[tuple] = []
+        monkeypatch.setattr(psmux_mod, "find_psmux", lambda: "psmux")
+        monkeypatch.setattr(
+            psmux_mod, "send_keys", lambda *a, **k: sent.append((a, k)) or True
+        )
+        return sent
+
+    def _saved(self) -> list[Path]:
+        return list(self.upload_dir.glob("*")) if self.upload_dir.exists() else []
+
+    _CUT = (
+        b"------B\r\n"
+        b'Content-Disposition: form-data; name="project"\r\n\r\nmarka\r\n'
+        b"------B\r\n"
+        b'Content-Disposition: form-data; name="inject"\r\n\r\n1\r\n'
+        b"------B\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="v.mp4"\r\n\r\n'
+        + b"A" * 4096
+        + b"\r\n------B--\r\n"
+    )
+
+    def test_a_body_cut_short_is_refused_and_nothing_is_saved(self, monkeypatch):
+        # The client dies mid-upload (a phone off wifi, a listener giving up on
+        # a slow link). What arrived must not become a file that is announced
+        # "uploaded" and whose path is pasted into the agent.
+        import socket
+
+        sent = self._pastes(monkeypatch)
+        body = self._CUT
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(
+                b"POST /upload HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Type: multipart/form-data; boundary=----B\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body[: len(body) - 2000]
+            )
+            s.shutdown(socket.SHUT_WR)
+            reply = b""
+            while chunk := s.recv(65536):
+                reply += chunk
+        head, _, payload = reply.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.0 400"), head
+        assert json.loads(payload) == {"ok": False, "error": "Upload incomplete"}
+        assert self._saved() == []
+        assert sent == []
+
+    def test_a_body_without_its_closing_delimiter_is_refused(self, monkeypatch):
+        sent = self._pastes(monkeypatch)
+        body = self._CUT[: -len(b"------B--\r\n")]
+        conn = self._conn()
+        conn.request(
+            "POST",
+            "/upload",
+            body=body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary=----B",
+                "Content-Length": str(len(body)),
+            },
+        )
+        resp = conn.getresponse()
+        assert resp.status == 400
+        assert json.loads(resp.read()) == {"ok": False, "error": "Upload incomplete"}
+        assert self._saved() == []
+        assert sent == []
 
     def test_the_outcome_line_names_every_suffix_and_the_count(self, caplog):
         with caplog.at_level("INFO", logger="magent.upload"):
