@@ -56,6 +56,7 @@ from magent.sessions import (
     MAX_UPLOAD_BYTES,
     build_flash_url,
     paths_line,
+    unpasteable_path,
     upload_limit_text,
 )
 
@@ -85,6 +86,7 @@ ALTV_OUTCOMES = (
     "inject-pending",  # the server stored it, psmux is still being asked
     "native-failed",  # local press: the paste key never reached the pane
     "paths-failed",  # local files press: the paths never reached the pane
+    "path-unpasteable",  # local files press: a path holds a control character
     "folder-refused",  # a folder was copied; the whole press is refused
     "file-missing",  # a copied file is gone (or is not a regular file)
     "file-unreadable",  # a copied file is there but would not be read (locked?)
@@ -118,6 +120,7 @@ OUTCOME_REASONS: dict[str, str] = {
     "inject-failed": "saved, but psmux would not paste it",
     "inject-pending": "image saved - psmux is slow, paste still pending",
     "paths-failed": "file paths not pasted - psmux did not deliver them",
+    "path-unpasteable": "a copied path has a control character - not pasted",
     "folder-refused": "folders not supported - copy files",
     "file-missing": "a copied file no longer exists",
     "file-unreadable": "could not read a copied file - is it open elsewhere?",
@@ -765,6 +768,12 @@ def handle_file_press(
             report(server_url, project, refusal)
             return refusal
         if local:
+            if any(unpasteable_path(p) for p in paths):
+                # The original path IS what would be typed, and a line break in
+                # it submits whatever came before. A remote press is safe: the
+                # server pastes names it sanitized itself.
+                report(server_url, project, "path-unpasteable")
+                return "path-unpasteable"
             flash_async(
                 server_url, project, FLASH_PREFIX + PHASE_PASTING, PHASE_FLASH_MS
             )

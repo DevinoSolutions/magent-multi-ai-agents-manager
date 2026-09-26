@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -301,6 +302,23 @@ def _quote_path(path: str) -> str:
     return "'" + path.replace("'", "'\\''") + "'"
 
 
+# Unicode categories no paste may carry: control characters (C0 with ESC and
+# TAB, DEL, and C1 with NEL U+0085) and the line and paragraph separators
+# (U+2028, U+2029).
+_UNPASTEABLE_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
+
+
+def unpasteable_path(path: str) -> bool:
+    """Whether ``path`` holds a character no paste may carry.
+
+    Any of them can end or rewrite the input line it lands in -- and in an
+    agent pane a line break SUBMITS -- so no amount of quoting makes one safe.
+    CF_HDROP cannot carry a C0 control on Windows, but NEL and the Unicode
+    separators are legal NTFS name characters.
+    """
+    return any(unicodedata.category(ch) in _UNPASTEABLE_CATEGORIES for ch in path)
+
+
 def paths_line(paths: list[str]) -> str:
     """Several file paths as ONE pasteable line: space-separated, each quoted
     only when it has to be.
@@ -309,5 +327,11 @@ def paths_line(paths: list[str]) -> str:
     files are one paste, not one per file racing into the input line. A single
     plain path comes back byte-for-byte itself, which is exactly what the
     one-image inject has always pasted.
+
+    Raises ``ValueError`` for a path ``unpasteable_path`` refuses: a caller
+    that could meet one checks first and says so; reaching here with one is a
+    bug, and the line is never built.
     """
+    if any(unpasteable_path(p) for p in paths):
+        raise ValueError("a path holds a control or line-break character")
     return " ".join(_quote_path(p) for p in paths)

@@ -352,6 +352,7 @@ class TestFailuresAreSpecific:
             "inject-pending",
             "native-failed",
             "paths-failed",
+            "path-unpasteable",
             "error",
         }
         # Every outcome the user can SEE needs words for the bar. The
@@ -854,6 +855,29 @@ class TestPathsLine:
         assert paths_line(["/tmp/a$b"]) == "'/tmp/a$b'"
         assert paths_line(["/tmp/a`b"]) == "'/tmp/a`b'"
 
+    # Every character here can end or rewrite the line it is pasted into, and a
+    # line break SUBMITS in an agent pane -- quoting cannot make one safe.
+    _UNPASTEABLE = ("\n", "\r", "\t", "\x1b", "\x7f", "\x85", "\u2028", "\u2029")
+
+    @pytest.mark.parametrize("ch", _UNPASTEABLE)
+    def test_a_control_or_line_break_character_is_never_pasted(self, ch):
+        from magent.sessions import paths_line, unpasteable_path
+
+        path = f"C:\\x\\a{ch}b.txt"
+        assert unpasteable_path(path)
+        with pytest.raises(ValueError, match="control or line-break"):
+            paths_line(["C:\\x\\fine.txt", path])
+
+    def test_ordinary_non_ascii_names_still_paste(self):
+        from magent.sessions import paths_line, unpasteable_path
+
+        name = (
+            "/tmp/caf\N{LATIN SMALL LETTER E WITH ACUTE} "
+            "\N{CJK UNIFIED IDEOGRAPH-6587}.txt"
+        )
+        assert not unpasteable_path(name)
+        assert paths_line([name]) == f'"{name}"'
+
 
 def _files(tmp_path, **named: bytes) -> list[str]:
     """Real files on disk. ``__`` in a key becomes a space, ``_dot_`` a dot."""
@@ -1024,6 +1048,34 @@ class TestFilePress:
         assert outcome == "file-missing"
         assert calls == []
         assert seen[-1][0] == altv.FLASH_PREFIX + altv.OUTCOME_REASONS["file-missing"]
+
+    @pytest.mark.parametrize("ch", ["\n", "\x1b", "\x85", "\u2028"])
+    def test_a_local_path_with_a_control_character_is_refused_not_typed(
+        self, monkeypatch, tmp_path, ch
+    ):
+        # The original path IS what a local press types; one carrying a line
+        # break would submit whatever the user had in the input line.
+        import pathlib
+
+        seen = self._flashes(monkeypatch)
+        calls = self._sends(monkeypatch)
+        self._no_upload(monkeypatch)
+        weird = str(tmp_path / f"a{ch}b.txt")
+        monkeypatch.setattr(pathlib.Path, "is_file", lambda self: True)
+        monkeypatch.setattr(pathlib.Path, "is_dir", lambda self: False)
+
+        outcome = altv.handle_file_press(
+            "http://x:1",
+            "proj",
+            lambda: [*_files(tmp_path, ok_dot_txt=b"x"), weird],
+            local=True,
+        )
+
+        assert outcome == "path-unpasteable"
+        assert calls == [], "nothing is typed -- not even the clean paths"
+        assert seen[-1][0] == (
+            altv.FLASH_PREFIX + altv.OUTCOME_REASONS["path-unpasteable"]
+        )
 
     def test_an_empty_read_is_unreadable_not_no_image(self, monkeypatch):
         seen = self._flashes(monkeypatch)

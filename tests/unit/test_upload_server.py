@@ -849,6 +849,40 @@ class TestUploadServerIntegration:
         assert saved[0].name.endswith("_a.zip") and saved[1].name.endswith("_b.py")
         assert reply["path"] == reply["paths"][0]  # the one-file field is kept
 
+    def test_a_name_with_control_characters_is_saved_and_pasted_clean(
+        self, monkeypatch
+    ):
+        # The saved name is what the server pastes, so it must never carry a
+        # control or line-break character -- whatever the sender called it.
+        sent = self._pastes(monkeypatch)
+        body = (
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="project"\r\n\r\nmarka\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="'
+            + "a\u2028b\u0085c\x1bd\u2029e.txt".encode()
+            + b'"\r\nContent-Type: text/plain\r\n\r\nhi\r\n------B--\r\n'
+        )
+        conn = self._conn()
+        conn.request(
+            "POST",
+            "/upload",
+            body=body,
+            headers={
+                "Content-Type": "multipart/form-data; boundary=----B",
+                "Content-Length": str(len(body)),
+            },
+        )
+        reply = json.loads(conn.getresponse().read())
+        assert reply["ok"] is True
+        saved = Path(reply["path"])
+        assert saved.name.endswith("_a_b_c_d_e.txt")
+        assert saved.read_bytes() == b"hi"
+        assert len(sent) == 1
+        pasted = sent[0][0][1]
+        assert pasted == str(saved)
+        assert not any(ch in pasted for ch in "\u2028\u0085\x1b\u2029\r\n")
+
     def test_a_failed_write_takes_the_whole_request_back(self, monkeypatch):
         # Reserved names are real (empty) files; a request that fails part-way
         # must not leave them -- or the files it did write -- behind.
