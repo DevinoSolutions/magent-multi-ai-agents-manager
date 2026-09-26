@@ -688,7 +688,8 @@ def test_a_pasted_folder_is_refused_and_nothing_is_sent(serve, page, with_a_file
     words; nothing is staged, uploaded or pasted.
 
     A synthetic paste cannot carry a directory ENTRY, so this drives the other
-    half of the page's detection: the empty, typeless File a folder arrives as.
+    half of the page's detection: the empty File with no MIME type a folder
+    arrives as, consulted only for an item the browser gave no entry for.
     """
     page.goto(serve.url)
     page.locator(".pill", has_text=serve.TITLE).click()

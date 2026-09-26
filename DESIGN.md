@@ -1649,13 +1649,18 @@ The remote half and the edges:
   the files would hand the agent a selection the user did not make. Nothing is
   read or sent; the bar says `folders not supported - copy files`. The page
   refuses in the same words, but its detection is weaker than Alt+V's `stat`:
-  a browser hands a folder over as a `File`. Where Chromium exposes the item's
-  entry (`webkitGetAsEntry()` on a paste or a drop) that decides; otherwise
-  the page refuses the shape a folder arrives as -- an EMPTY, TYPELESS file --
-  which also refuses a genuinely empty extensionless file. That false positive
-  was accepted: an empty file carries nothing to send. The browser tier can
-  only drive the second signal (a synthetic paste cannot carry a directory
-  entry), so the entry path is proven by nothing but the real browser.
+  a browser hands a folder over as a `File`. Only a paste or a drop can carry
+  a folder -- the picker cannot select one, so a plain pick is never checked.
+  On a paste or a drop, the item's entry (`webkitGetAsEntry()`, Chromium)
+  decides whenever the browser exposes it, in both directions. Only an item
+  with NO entry falls back to the shape a folder arrives as: an empty file the
+  browser has no MIME type for. That guess also matches a genuinely empty
+  `.toml`, `.log`, `.gitkeep` or `Makefile`, which is why it is confined to
+  items the browser gave no entry for (it once overruled the entry on the
+  picker, refusing an empty `.toml` Chrome had reported as a file). The
+  browser tier can only drive the fallback (a synthetic paste cannot carry a
+  directory entry), so the entry path is proven by nothing but the real
+  browser.
 - **The limit is one number with three enforcers.** `sessions.MAX_UPLOAD_BYTES`
   (100 MB, in `sessions` so `altv` stays a leaf that never imports the server)
   is checked by the server (413 naming the limit), by the page before it sends,
