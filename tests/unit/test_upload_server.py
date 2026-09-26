@@ -955,6 +955,73 @@ class TestUploadServerIntegration:
         assert self._saved() == []
         assert sent == []
 
+    def test_a_client_that_stalls_mid_body_is_let_go(self, monkeypatch):
+        # A client that declares a body and then goes silent used to pin its
+        # handler thread (and the partial buffer) forever. The per-operation
+        # socket timeout ends it: "Upload incomplete", nothing saved, and the
+        # server is free for the next request.
+        import socket
+
+        monkeypatch.setattr(UploadHandler, "timeout", 0.5)
+        sent = self._pastes(monkeypatch)
+        body = self._CUT
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(
+                b"POST /upload HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Type: multipart/form-data; boundary=----B\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body[: len(body) // 2]
+            )
+            # No shutdown: the client is still there, just saying nothing.
+            reply = b""
+            while chunk := s.recv(65536):
+                reply += chunk
+        assert time.monotonic() - started < 8, "the stalled client was never let go"
+        head, _, payload = reply.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.0 400"), head
+        assert json.loads(payload) == {"ok": False, "error": "Upload incomplete"}
+        assert self._saved() == []
+        assert sent == []
+        # And the (single-threaded) test server is serving again.
+        assert self._post_files(("after.txt", b"ok"))["ok"] is True
+
+    def test_a_slow_but_steady_upload_is_never_cut_off(self, monkeypatch):
+        # The timeout bounds each socket operation, not the request: a large
+        # upload over a slow link takes as long as it takes.
+        import socket
+
+        monkeypatch.setattr(UploadHandler, "timeout", 0.5)
+        data = bytes(range(256)) * 64
+        body = (
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="project"\r\n\r\nmarka\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="inject"\r\n\r\n0\r\n'
+            b"------B\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="s.bin"\r\n\r\n'
+            + data
+            + b"\r\n------B--\r\n"
+        )
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(
+                b"POST /upload HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Type: multipart/form-data; boundary=----B\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            )
+            for i in range(0, len(body), 4096):
+                s.sendall(body[i : i + 4096])
+                time.sleep(0.2)
+            reply = b""
+            while chunk := s.recv(65536):
+                reply += chunk
+        assert time.monotonic() - started > 0.5, "the upload was not slow enough"
+        head, _, payload = reply.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.0 200"), head
+        saved = Path(json.loads(payload)["path"])
+        assert saved.read_bytes() == data
+
     def test_a_body_without_its_closing_delimiter_is_refused(self, monkeypatch):
         sent = self._pastes(monkeypatch)
         body = self._CUT[: -len(b"------B--\r\n")]
@@ -1009,6 +1076,13 @@ class TestUploadServerIntegration:
             "ok": False,
             "error": "File too large - 10 bytes limit",
         }
+
+    def test_every_connection_has_a_per_operation_timeout(self):
+        import magent.upload_server as mod
+
+        # Long enough that only a link which has STOPPED is cut off.
+        assert UploadHandler.timeout == mod.CONNECTION_TIMEOUT_S
+        assert mod.CONNECTION_TIMEOUT_S >= 30
 
     def test_the_limit_and_the_drain_that_serves_it(self):
         # 100 MB of files, a request ceiling that allows for the envelope, and

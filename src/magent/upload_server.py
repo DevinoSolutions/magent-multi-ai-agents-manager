@@ -139,6 +139,11 @@ _DRAIN_CAP_BYTES = MAX_UPLOAD_BYTES + MULTIPART_ALLOWANCE_BYTES + _DRAIN_SLACK_B
 _DRAIN_CHUNK_BYTES = 64 * 1024
 _DRAIN_TIMEOUT_S = 0.5
 
+# How long one read or write on a client connection may wait for progress
+# (see UploadHandler.timeout). A minute of total silence mid-upload is a dead
+# link on any network magent is reached over, loopback or tailnet.
+CONNECTION_TIMEOUT_S = 60.0
+
 # In-session upload feedback for the MOBILE page: a paste's progress shows in
 # the SAME magent:<project> window it landed in, via the psmux (tmux) status
 # line -- never drawn into the agent pane. tmux 3.3 renders these UTF-8 glyphs
@@ -1298,6 +1303,12 @@ def _request_focus(project: str) -> None:
 
 
 class UploadHandler(BaseHTTPRequestHandler):
+    # Per socket OPERATION, not per request (StreamRequestHandler applies it
+    # with settimeout): a slow 100 MB upload that keeps moving is never cut
+    # off, but a client that declares a body and then stalls no longer pins a
+    # handler thread -- and its partial buffer -- forever. A stall mid-body is
+    # answered "Upload incomplete" and nothing is saved.
+    timeout = CONNECTION_TIMEOUT_S
     config_path: str | None = None
     cached_sessions: ClassVar[list[dict[str, object]]] = []
     sessions_ts: float = 0
