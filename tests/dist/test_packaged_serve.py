@@ -233,9 +233,11 @@ def test_installed_serve_answers_health(serve):
 
 def test_installed_serve_rejects_oversized_with_413_envelope(serve):
     from magent.sessions import upload_limit_text
-    from magent.upload_server import MAX_UPLOAD_BYTES
+    from magent.upload_server import MAX_UPLOAD_BYTES, MULTIPART_ALLOWANCE_BYTES
 
-    body = b"x" * (MAX_UPLOAD_BYTES + 1)  # honest Content-Length, really sent
+    # One byte past the REQUEST ceiling (the files limit plus the multipart
+    # allowance), honest Content-Length, really sent.
+    body = b"x" * (MAX_UPLOAD_BYTES + MULTIPART_ALLOWANCE_BYTES + 1)
     conn = serve.connect()
     try:
         conn.request(

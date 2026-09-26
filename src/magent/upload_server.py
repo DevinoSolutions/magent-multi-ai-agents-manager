@@ -85,6 +85,31 @@ _UPLOAD_DIR = Path.home() / ".magent" / "uploads"
 # because the Alt+V listener pre-checks it before reading a file off disk.
 MAX_UPLOAD_BYTES = _SHARED_MAX_UPLOAD_BYTES
 
+# The multipart framing a request carries on top of its files: boundaries,
+# each part's headers, the project/inject fields -- a few hundred bytes a file.
+# The limit a user is told is "100 MB of files", and that is what the page and
+# the Alt+V listener pre-check (summed file sizes); the REQUEST may be this much
+# larger, so a selection the pre-check passes is never refused for its
+# envelope. The files are held to MAX_UPLOAD_BYTES once parsed. Fixed and
+# named, so the ceiling on what is read into memory stays a known number.
+MULTIPART_ALLOWANCE_BYTES = 1024 * 1024
+
+
+def _too_large() -> dict[str, object]:
+    """The 413 envelope. It names the FILES limit a user can act on, whichever
+    check refused the request."""
+    return {
+        "ok": False,
+        "error": f"File too large - {upload_limit_text(MAX_UPLOAD_BYTES)} limit",
+    }
+
+
+def _request_limit() -> int:
+    """Largest Content-Length read into memory. At call time, so a test that
+    lowers MAX_UPLOAD_BYTES lowers this with it."""
+    return MAX_UPLOAD_BYTES + MULTIPART_ALLOWANCE_BYTES
+
+
 # --- Rejected-request drain (P4-02) -----------------------------------------
 # Windows failure mode this guards: when the handler sends an early 4xx and
 # closes while unread request-body bytes still sit in the socket's receive
@@ -100,14 +125,17 @@ MAX_UPLOAD_BYTES = _SHARED_MAX_UPLOAD_BYTES
 # upload ceiling but is its OWN constant -- tuning MAX_UPLOAD_BYTES (or a test
 # lowering it to force a 413) must never quietly unbound the drain.
 #
-# It follows the ceiling up to 100 MB rather than staying at 25, because the
-# client the drain exists for is the honest one that sent a body just past the
-# limit: a drain smaller than the limit stops reading that body partway, closes
-# on unread bytes, and the RST it was built to prevent comes back -- exactly
-# for the over-limit reply that most needs to arrive. Reading up to 100 MB into
-# a discard buffer costs time on a rejected request, never memory: it is read
-# in `_DRAIN_CHUNK_BYTES` blocks and each block is dropped.
-_DRAIN_CAP_BYTES = MAX_UPLOAD_BYTES
+# It sits PAST the request ceiling, by `_DRAIN_SLACK_BYTES`, because the client
+# the drain exists for is the honest one that sent a body just over the limit:
+# a drain that stops reading that body partway closes on unread bytes, and the
+# RST it was built to prevent comes back -- exactly for the over-limit reply
+# that most needs to arrive. A body more than the slack over the ceiling is cut
+# off and the connection closed; that client may see a reset, which is what a
+# megabyte-plus overshoot of a published limit earns. Reading ~102 MB into a
+# discard buffer costs time on a rejected request, never memory: it is read in
+# `_DRAIN_CHUNK_BYTES` blocks and each block is dropped.
+_DRAIN_SLACK_BYTES = 1024 * 1024
+_DRAIN_CAP_BYTES = MAX_UPLOAD_BYTES + MULTIPART_ALLOWANCE_BYTES + _DRAIN_SLACK_BYTES
 _DRAIN_CHUNK_BYTES = 64 * 1024
 _DRAIN_TIMEOUT_S = 0.5
 
@@ -1214,7 +1242,7 @@ def _parse_multipart(
     if length <= 0:
         return {}, {}
     try:
-        body = handler.rfile.read(min(length, MAX_UPLOAD_BYTES))
+        body = handler.rfile.read(min(length, _request_limit()))
     except OSError as exc:  # a stalled or reset client, mid-body
         raise UploadIncomplete(str(exc)) from exc
     if len(body) < length:
@@ -1472,18 +1500,9 @@ class UploadHandler(BaseHTTPRequestHandler):
                 self._drain_request_body()
                 self._json_response({"ok": False, "error": "Bad Content-Length"}, 400)
                 return
-            if declared > MAX_UPLOAD_BYTES:
+            if declared > _request_limit():
                 self._drain_request_body()
-                self._json_response(
-                    {
-                        "ok": False,
-                        "error": (
-                            f"File too large - "
-                            f"{upload_limit_text(MAX_UPLOAD_BYTES)} limit"
-                        ),
-                    },
-                    413,
-                )
+                self._json_response(_too_large(), 413)
                 return
 
             try:
@@ -1515,6 +1534,12 @@ class UploadHandler(BaseHTTPRequestHandler):
             byte_count = sum(len(data) for _name, data in parts)
             file_count = len(parts)
             suffix = ",".join(Path(name).suffix for name, _data in parts)
+            if byte_count > MAX_UPLOAD_BYTES:
+                # The files, not the envelope: the same sum the page and the
+                # Alt+V listener checked, so the three can never disagree. The
+                # body is already read, so there is nothing left to drain.
+                self._json_response(_too_large(), 413)
+                return
 
             _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
             upload_root = _UPLOAD_DIR.resolve()

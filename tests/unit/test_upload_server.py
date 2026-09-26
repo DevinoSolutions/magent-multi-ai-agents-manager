@@ -989,7 +989,9 @@ class TestUploadServerIntegration:
     def test_an_over_limit_upload_names_the_limit(self, monkeypatch):
         import magent.upload_server as mod
 
+        # No envelope allowance: this is the early, declared-length refusal.
         monkeypatch.setattr(mod, "MAX_UPLOAD_BYTES", 10)
+        monkeypatch.setattr(mod, "MULTIPART_ALLOWANCE_BYTES", 0)
         body = b"x" * 64
         conn = self._conn()
         conn.request(
@@ -1009,14 +1011,44 @@ class TestUploadServerIntegration:
         }
 
     def test_the_limit_and_the_drain_that_serves_it(self):
-        # 100 MB, and the reject drain must cover a body the size of the limit:
-        # the honest just-over-the-limit client is exactly who the drain exists
-        # for (a JSON 413 instead of a Windows RST), and a drain SMALLER than
-        # the limit could never finish reading that client's body.
+        # 100 MB of files, a request ceiling that allows for the envelope, and
+        # a reject drain PAST that ceiling: the honest just-over-the-limit
+        # client is exactly who the drain exists for (a JSON 413 instead of a
+        # Windows RST), and a drain that stopped AT the ceiling would leave the
+        # tail of that client's body unread.
         import magent.upload_server as mod
 
         assert mod.MAX_UPLOAD_BYTES == 100 * 1024 * 1024
-        assert mod._DRAIN_CAP_BYTES >= mod.MAX_UPLOAD_BYTES
+        assert mod._request_limit() == (
+            mod.MAX_UPLOAD_BYTES + mod.MULTIPART_ALLOWANCE_BYTES
+        )
+        # Room for a thousand-file selection's part headers.
+        assert mod.MULTIPART_ALLOWANCE_BYTES >= 1000 * 300
+        assert mod._request_limit() + 1024 * 1024 <= mod._DRAIN_CAP_BYTES
+
+    def test_files_exactly_at_the_limit_land_though_the_request_is_larger(
+        self, monkeypatch
+    ):
+        # The limit is "100 MB of files" -- what the page and the Alt+V
+        # listener pre-check. The multipart envelope on top of it used to push
+        # a selection they passed into a 413.
+        import magent.upload_server as mod
+
+        monkeypatch.setattr(mod, "MAX_UPLOAD_BYTES", 1000)
+        reply = self._post_files(("a.bin", b"a" * 400), ("b.bin", b"b" * 600))
+        assert reply["ok"] is True
+        assert [Path(p).read_bytes() for p in reply["paths"]] == [
+            b"a" * 400,
+            b"b" * 600,
+        ]
+
+    def test_files_one_byte_over_the_limit_are_refused_whole(self, monkeypatch):
+        import magent.upload_server as mod
+
+        monkeypatch.setattr(mod, "MAX_UPLOAD_BYTES", 1000)
+        reply = self._post_files(("a.bin", b"a" * 400), ("b.bin", b"b" * 601))
+        assert reply == {"ok": False, "error": "File too large - 1000 bytes limit"}
+        assert self._saved() == []
 
     def test_no_paste_at_all_is_neither_injected_nor_pending(self):
         # The THIRD state of the reply envelope, on the path a client can reach
@@ -1203,7 +1235,9 @@ class TestUploadServerIntegration:
         # TCP RST ("connection reset") -- no retries, no flake.
         import magent.upload_server as mod
 
+        # No envelope allowance, so this stays the refusal BEFORE the read.
         monkeypatch.setattr(mod, "MAX_UPLOAD_BYTES", 10)
+        monkeypatch.setattr(mod, "MULTIPART_ALLOWANCE_BYTES", 0)
 
         body = (
             b"------Boundary\r\n"
