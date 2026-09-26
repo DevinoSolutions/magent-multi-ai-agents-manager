@@ -154,7 +154,7 @@ class TestTheProjectPickerFiltersAsYouType:
         assert "psend.disabled = sending || !proj" in html, (
             "Send stopped being gated on a selected project"
         )
-        assert '<input type="file" id="file" disabled>' in html
+        assert '<input type="file" id="file" multiple disabled>' in html
 
     def test_no_sessions_means_no_filter_box_to_type_into(self):
         # An input whose only possible answer is "no match" is noise; the
@@ -222,17 +222,51 @@ class TestThePageTakesAnyFile:
     def _html(self) -> str:
         return _build_html([{"name": "p", "path": "x"}])
 
-    def test_the_picker_has_no_type_restriction(self):
+    def test_the_picker_has_no_type_restriction_and_takes_several(self):
         html = self._html()
-        assert '<input type="file" id="file" disabled>' in html
+        assert '<input type="file" id="file" multiple disabled>' in html
         assert "accept=" not in html, "the file picker is filtering types again"
 
     def test_a_pasted_file_of_any_type_is_staged(self):
         html = self._html()
-        assert "it.kind === 'file'" in html
-        assert "it.kind === 'file' && it.type.startsWith('image/')" not in html, (
+        assert "it.kind !== 'file'" in html
+        assert "it.type.startsWith('image/')" not in html, (
             "the paste handler still takes images only"
         )
+
+    def test_every_pasted_file_is_staged_not_just_the_first(self):
+        # Copying three files and pressing Ctrl+V used to stage ONE and drop
+        # the rest in silence. Every file item is collected, then staged as
+        # one selection.
+        html = self._html()
+        assert "files.push(f)" in html
+        assert "stageFiles(files)" in html
+        assert "stageFile(f);\n      return;" not in html, (
+            "the paste handler stops at the first file again"
+        )
+
+    def test_several_files_go_as_one_request_with_one_part_each(self):
+        # One request, one paste: the same shape an Alt+V press sends.
+        html = self._html()
+        assert "for (const f of files) form.append('file', f);" in html
+        assert "for (const s of staged.files) form.append('file', s.file, s.name);" in (
+            html
+        )
+        # ...and the reply's own count of saved files is what the page reports.
+        assert html.count("sentLabel(d, ") >= 2
+        assert "(d.paths || []).length" in html
+
+    def test_a_folder_is_refused_in_the_same_words_as_alt_v(self):
+        from magent.altv import OUTCOME_REASONS
+
+        html = self._html()
+        assert f"const FOLDER = '{OUTCOME_REASONS['folder-refused']}';" in html
+        # The entry is the authority where the browser exposes one; the empty
+        # typeless File is the fallback shape of a folder.
+        assert "isDirectory" in html
+        assert "f.size === 0 && !f.type" in html
+        # Both surfaces refuse: the paste stager and the picker.
+        assert html.count("FOLDER)") >= 2
 
     def test_a_non_image_shows_a_file_tile_not_a_broken_preview(self):
         html = self._html()
@@ -245,18 +279,29 @@ class TestThePageTakesAnyFile:
         # A pasted file keeps its own name; only a nameless blob falls back
         # to the generated paste-<ts>.<ext>.
         html = self._html()
-        assert "file.name || ('paste-' + ts + '.' + ext)" in html
+        assert "f.name || ('paste-' + ts + '.' + extFor(f.type))" in html
 
-    def test_the_page_refuses_an_over_limit_file_before_sending_it(self):
+    def test_the_page_refuses_an_over_limit_send_before_sending_it(self):
         from magent.sessions import MAX_UPLOAD_BYTES, upload_limit_text
 
         html = self._html()
         assert f"const MAX_BYTES = {MAX_UPLOAD_BYTES};" in html
         assert f"const MAX_LABEL = '{upload_limit_text(MAX_UPLOAD_BYTES)}';" in html
         assert "PLACEHOLDER" not in html, "a template placeholder leaked"
-        # Both paths check: the picker's change handler and the paste stager.
-        assert html.count("file.size > MAX_BYTES") >= 2
+        # The limit is per send, so both paths check the SUM of the selection:
+        # the picker's change handler and the paste stager.
+        assert html.count("files.reduce((n, f) => n + f.size, 0)") >= 2
+        assert html.count("total > MAX_BYTES") >= 2
         assert "'too large - ' + MAX_LABEL + ' limit'" in html
+
+    def test_a_picker_refusal_writes_its_own_toast_text(self):
+        # Turning the toast red without replacing its text would re-colour
+        # whatever stale message it held last as this failure.
+        html = self._html()
+        assert "function pickFail(msg)" in html
+        body = html.split("function pickFail(msg)", 1)[1].split("}", 1)[0]
+        assert "toast.textContent = msg;" in body
+        assert "toast.className = 'toast err';" in body
 
 
 class TestConfigSessions:
@@ -1124,7 +1169,9 @@ class TestInSessionFeedback:
         yield
         self.server.shutdown()
 
-    def _post(self, path: str, project_field: str = "marka") -> dict:
+    def _post(
+        self, path: str, project_field: str = "marka", filename: str = "c.png"
+    ) -> dict:
         body = (
             f"------B\r\n"
             f'Content-Disposition: form-data; name="project"\r\n\r\n'
@@ -1132,7 +1179,7 @@ class TestInSessionFeedback:
             f"------B\r\n"
             f'Content-Disposition: form-data; name="inject"\r\n\r\n0\r\n'
             f"------B\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="c.png"\r\n\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n\r\n'
             f"DATA\r\n"
             f"------B--\r\n"
         ).encode()
@@ -1163,13 +1210,25 @@ class TestInSessionFeedback:
 
     def test_a_mobile_upload_is_confirmed_on_the_bar(self):
         assert self._post("/upload", project_field="marka")["ok"] is True
-        assert self._wait_flash("file uploaded")
+        assert self._wait_flash("image uploaded")
         # ...at the right session's own socket (a message-style tint may sit
         # between the socket flag and display-message).
         assert any(
-            "-L marka" in f and "display-message" in f and "file uploaded" in f
+            "-L marka" in f and "display-message" in f and "image uploaded" in f
             for f in self._flashes()
         )
+
+    @pytest.mark.parametrize("name", ["shot.PNG", "a.jpeg", "b.webp", "c.bmp"])
+    def test_a_single_image_still_says_image(self, name):
+        # The phone-screenshot case reads exactly as it always did.
+        assert self._post("/upload", filename=name)["ok"] is True
+        assert self._wait_flash("image uploaded")
+
+    @pytest.mark.parametrize("name", ["notes.zip", "tool.py", "Makefile"])
+    def test_a_single_non_image_says_file(self, name):
+        assert self._post("/upload", filename=name)["ok"] is True
+        assert self._wait_flash("file uploaded")
+        assert not any("image uploaded" in f for f in self._flashes())
 
     def test_a_mobile_failure_is_shown_too(self):
         assert self._post("/upload", project_field="evil")["ok"] is False

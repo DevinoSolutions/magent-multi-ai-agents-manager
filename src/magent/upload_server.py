@@ -291,7 +291,7 @@ body{font-family:-apple-system,system-ui,sans-serif;background:#1e1e2e;color:#cd
 
 <div class="drop" id="drop">
   <span id="drop-label">select a project first</span>
-  <input type="file" id="file" disabled>
+  <input type="file" id="file" multiple disabled>
 </div>
 
 <div class="paste" id="paste-box">
@@ -352,6 +352,30 @@ function isPending(d) { return !!(d && !d.injected && d.inject_pending); }
 const MAX_BYTES = MAX_UPLOAD_BYTES_PLACEHOLDER;
 const MAX_LABEL = 'MAX_UPLOAD_LABEL_PLACEHOLDER';
 const TOO_BIG = 'too large - ' + MAX_LABEL + ' limit';
+
+// A folder is refused, in the same words Alt+V uses: a directory has no one
+// honest meaning as an upload, and sending only the files of a mixed selection
+// would hand the agent something the user did not pick. Where the browser
+// exposes the item's entry (a paste or a drop in Chromium) that is the
+// authority. Otherwise a folder shows up as an EMPTY, TYPELESS File, and that
+// shape is refused too -- which also catches an empty extensionless file, a
+// file with nothing in it to send.
+const FOLDER = 'folders not supported - copy files';
+function looksLikeFolder(f) { return f.size === 0 && !f.type; }
+// The item's filesystem entry, or null where the browser has none to give (a
+// synthetic item, a non-Chromium browser) -- never an exception mid-paste.
+function entryOf(it) {
+  try { return it.webkitGetAsEntry ? it.webkitGetAsEntry() : null; }
+  catch (e) { return null; }
+}
+
+// Several files go as ONE request, one `file` part each, and the server makes
+// ONE paste of all their paths -- the same shape as an Alt+V press. The reply
+// lists what it saved; that count is what the page reports.
+function sentLabel(d, fallback) {
+  const n = (d.paths || []).length;
+  return n > 1 ? n + ' files' : fallback;
+}
 
 const chosen = document.getElementById('proj-chosen');
 
@@ -477,22 +501,40 @@ if (allPills.length) {
   if (pill) { pill.click(); pill.scrollIntoView({block: 'center'}); }
 })();
 
+// A folder DROPPED on the picker reaches `change` as a plain File; the drop
+// event, which fires first, still carries its entry.
+let droppedFolder = false;
+input.addEventListener('drop', e => {
+  const items = (e.dataTransfer || {}).items || [];
+  droppedFolder = [...items].some(it => {
+    const entry = entryOf(it);
+    return !!(entry && entry.isDirectory);
+  });
+});
+
+function pickFail(msg) {
+  drop.className = 'drop err';
+  label.textContent = msg;
+  toast.textContent = msg;
+  toast.className = 'toast err';
+  input.value = '';
+  resetDropSoon();
+}
+
 input.addEventListener('change', async () => {
-  if (!input.files.length || !proj) return;
-  const file = input.files[0];
-  if (file.size > MAX_BYTES) {
-    drop.className = 'drop err';
-    label.textContent = file.name + ': ' + TOO_BIG;
-    toast.className = 'toast err';
-    input.value = '';
-    resetDropSoon();
-    return;
-  }
+  const files = [...input.files];
+  const folder = droppedFolder || files.some(looksLikeFolder);
+  droppedFolder = false;
+  if (!files.length || !proj) return;
+  const what = files.length > 1 ? files.length + ' files' : files[0].name;
+  if (folder) { pickFail(FOLDER); return; }
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (total > MAX_BYTES) { pickFail(what + ': ' + TOO_BIG); return; }
   drop.className = 'drop busy';
-  label.textContent = file.name;
+  label.textContent = what;
 
   const form = new FormData();
-  form.append('file', file);
+  for (const f of files) form.append('file', f);
   form.append('project', proj);
   form.append('inject', '1');
 
@@ -501,20 +543,19 @@ input.addEventListener('change', async () => {
     const d = await r.json();
     if (d.ok) {
       const pending = isPending(d);
+      const sent = sentLabel(d, what);
       drop.className = pending ? 'drop ok pend' : 'drop ok';
       label.textContent = d.injected ? 'pasted into ' + proj
-        : pending ? PEND_LABEL : file.name;
-      toast.textContent = file.name + (pending ? PEND_NOTE : ' sent');
+        : pending ? PEND_LABEL : sent;
+      toast.textContent = sent + (pending ? PEND_NOTE : ' sent');
       toast.className = pending ? 'toast ok pend' : 'toast ok';
     } else {
-      drop.className = 'drop err';
-      label.textContent = d.error || 'failed';
-      toast.className = 'toast err';
+      pickFail(d.error || 'failed');
+      return;
     }
   } catch(e) {
-    drop.className = 'drop err';
-    label.textContent = 'network error';
-    toast.className = 'toast err';
+    pickFail('network error');
+    return;
   }
   input.value = '';
   resetDropSoon();
@@ -529,9 +570,9 @@ function resetDropSoon() {
   }, 2000);
 }
 
-// Ctrl+V clipboard upload: stage the pasted file (an image previews, anything
-// else shows its name on a tile; plus the target project),
-// send only on explicit confirm, and show live upload progress. XHR instead of
+// Ctrl+V clipboard upload: stage every pasted file (one image previews; one
+// non-image, or several files, show as a tile naming them; plus the target
+// project), send only on explicit confirm, and show live upload progress. XHR instead of
 // fetch because only XHR exposes upload-progress events.
 const pbox = document.getElementById('paste-box');
 const pimg = document.getElementById('paste-img');
@@ -573,20 +614,30 @@ function clearStage() {
 }
 
 window.addEventListener('paste', e => {
-  if (sending) return;  // never swap the file out from under an upload
+  if (sending) return;  // never swap the files out from under an upload
   const items = (e.clipboardData || {}).items || [];
+  const files = [];
+  let folder = false;
   for (const it of items) {
-    // Any FILE item, of any type. A plain-text paste has no file item and
+    // EVERY file item, of any type. A plain-text paste has no file item and
     // falls through to the browser untouched.
-    if (it.kind === 'file') {
-      const f = it.getAsFile();
-      if (!f) continue;
-      e.preventDefault();
-      stageFile(f);
-      return;
-    }
+    if (it.kind !== 'file') continue;
+    const entry = entryOf(it);
+    const f = it.getAsFile();
+    if (entry ? entry.isDirectory : (f && looksLikeFolder(f))) folder = true;
+    else if (f) files.push(f);
   }
+  if (!files.length && !folder) return;
+  e.preventDefault();
+  // One folder refuses the whole paste, exactly as it does an Alt+V press.
+  if (folder) { refuse(FOLDER); return; }
+  stageFiles(files);
 });
+
+function refuse(msg) {
+  toast.textContent = msg;
+  toast.className = 'toast err';
+}
 
 // A nameless pasted blob still needs a sensible extension on disk.
 function extFor(type) {
@@ -596,20 +647,27 @@ function extFor(type) {
   return /^[a-z0-9]+$/.test(sub) ? sub : 'bin';
 }
 
-function stageFile(file) {
-  if (file.size > MAX_BYTES) {
-    toast.textContent = (file.name || 'pasted file') + ': ' + TOO_BIG;
-    toast.className = 'toast err';
+function stageFiles(files) {
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (total > MAX_BYTES) {
+    const what = files.length > 1 ? files.length + ' files'
+      : (files[0].name || 'pasted file');
+    refuse(what + ': ' + TOO_BIG);
     return;
   }
   if (staged && staged.url) URL.revokeObjectURL(staged.url);
-  const isImage = String(file.type || '').startsWith('image/');
-  const ext = extFor(file.type);
   const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
   // The ORIGINAL name when the browser has one (a copied file does); only a
-  // nameless blob gets a generated one.
-  staged = {file: file, url: isImage ? URL.createObjectURL(file) : null,
-            name: file.name || ('paste-' + ts + '.' + ext)};
+  // nameless blob gets a generated one (the server keeps same-named parts
+  // apart, so two nameless blobs cannot collide).
+  const list = files.map(f => ({
+    file: f, name: f.name || ('paste-' + ts + '.' + extFor(f.type))}));
+  const one = list.length === 1 ? list[0] : null;
+  const isImage = !!one && String(one.file.type || '').startsWith('image/');
+  staged = {files: list, url: isImage ? URL.createObjectURL(one.file) : null,
+            label: one ? one.name : list.length + ' files'};
+  // One image previews; anything else -- one non-image, or several files of
+  // any kind -- is a tile naming what will be sent.
   if (isImage) {
     pimg.src = staged.url;
     pimg.style.display = '';
@@ -617,10 +675,11 @@ function stageFile(file) {
   } else {
     pimg.removeAttribute('src');
     pimg.style.display = 'none';
-    pname.textContent = staged.name;
+    pname.textContent = one ? one.name
+      : list.length + ' files: ' + list.map(s => s.name).join(', ');
     pfile.className = 'paste-file show';
   }
-  psize.textContent = fmtSize(file.size);
+  psize.textContent = fmtSize(total);
   pfill.style.width = '0%';
   pbar.className = 'bar';
   psend.className = '';
@@ -651,7 +710,7 @@ psend.addEventListener('click', () => {
   pbar.className = 'bar show';
 
   const form = new FormData();
-  form.append('file', staged.file, staged.name);
+  for (const s of staged.files) form.append('file', s.file, s.name);
   form.append('project', proj);
   form.append('inject', '1');
 
@@ -672,7 +731,7 @@ psend.addEventListener('click', () => {
       psend.className = pending ? 'ok pend' : 'ok';
       psend.textContent = pending ? 'Saved, pasting...'
         : (d.injected ? 'Pasted into ' + proj : 'Sent') + ' ✓';
-      toast.textContent = staged.name + (pending ? PEND_NOTE
+      toast.textContent = sentLabel(d, staged.label) + (pending ? PEND_NOTE
         : (d.injected ? ' pasted into ' + proj : ' sent'));
       toast.className = pending ? 'toast ok pend' : 'toast ok';
       setTimeout(clearStage, 2500);
@@ -1005,6 +1064,21 @@ def _dest_for(
     if not dest.is_relative_to(upload_root):
         return None
     return dest
+
+
+# Suffixes a single upload is announced as an "image" for. The phone's everyday
+# upload is a screenshot, and its status-line confirmation predates any-file
+# uploads -- it keeps reading exactly as it always did.
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+
+
+def _uploaded_what(file_count: int, suffix: str) -> str:
+    """What a mobile upload's confirmation calls what arrived: ``image`` for
+    one image, ``file`` for one anything-else, ``N files`` for several.
+    ``suffix`` is the comma-joined suffix list the upload log line carries."""
+    if file_count != 1:
+        return f"{file_count} files"
+    return "image" if suffix.lower() in _IMAGE_SUFFIXES else "file"
 
 
 # A quoted filename taken whole, so a name with a `;` in it (legal on every OS,
@@ -1388,11 +1462,11 @@ class UploadHandler(BaseHTTPRequestHandler):
             done = project if project in valid_sessions else flagged
             if done and not flagged:
                 if ok:
-                    what = "file" if file_count == 1 else f"{file_count} files"
                     _flash(
                         None,
                         done,
-                        f"magent  {_FB_OK} {what} uploaded",
+                        f"magent  {_FB_OK} {_uploaded_what(file_count, suffix)} "
+                        "uploaded",
                         _FLASH_OK_MS,
                         style=_MSG_GREEN,
                     )
