@@ -1050,28 +1050,76 @@ def _inject_paste(project: str, text: str) -> tuple[bool, bool]:
     return (False, True)
 
 
-def _dest_for(
-    upload_root: Path, stamp: int, filename: str, taken: list[Path]
-) -> Path | None:
-    """Where one uploaded file lands: ``<stamp>_<sanitized name>`` under the
-    uploads dir, or ``None`` if the name would escape it.
+# How much of the original name a saved file keeps, in UTF-8 bytes. One path
+# component is capped at 255 (bytes on Linux, UTF-16 units on Windows), and
+# `<stamp>_<n>_` rides in front; 150 also keeps the whole path under Windows'
+# 260-character MAX_PATH from a typical home directory.
+_NAME_MAX_BYTES = 150
+# A "suffix" longer than this is not an extension worth keeping whole (a name
+# like `notes.from-the-meeting-with-everyone`), so it is truncated as the stem.
+_SUFFIX_MAX_BYTES = 20
 
-    Two files with one name in one request (or the same second) must never
-    overwrite each other -- the paste would then name one file twice -- so a
-    clash takes ``<stamp>_<n>_<name>`` instead.
+
+def _saved_name(filename: str) -> str:
+    """The part of a saved file's name that comes from the original: path
+    stripped, anything but a word character, dot or dash made ``_`` (so no
+    control character, quote, separator or line break survives into a pasted
+    path), and capped at ``_NAME_MAX_BYTES`` by trimming the stem -- the
+    suffix is what tells the agent what the file is, so it is kept.
+
+    A dotfile keeps its name (``.env`` arrives as ``<stamp>_.env``; the prefix
+    already stops it being hidden). Only a name that is nothing but dots
+    becomes ``upload``, and trailing dots go: Windows drops them on create,
+    and the returned path must name the file that exists.
     """
-    basename = Path(filename).name.replace(" ", "_")
-    basename = re.sub(r"[^\w.\-]", "_", basename)
-    if not basename or basename.startswith("."):
-        basename = "upload"
-    dest = (upload_root / f"{stamp}_{basename}").resolve()
+    basename = re.sub(r"[^\w.\-]", "_", Path(filename).name).rstrip(".")
+    if not basename:
+        return "upload"
+    suffix = Path(basename).suffix
+    if len(suffix.encode()) > _SUFFIX_MAX_BYTES:
+        suffix = ""
+    stem = basename[: len(basename) - len(suffix)]
+    budget = _NAME_MAX_BYTES - len(suffix.encode())
+    stem = stem.encode()[:budget].decode("utf-8", errors="ignore")
+    if not suffix:
+        stem = stem.rstrip(".")  # a cut can land on a dot, too
+    return (stem + suffix) or "upload"
+
+
+def _dest_for(upload_root: Path, stamp: int, filename: str) -> Path | None:
+    """Reserve where one uploaded file lands and return it:
+    ``<stamp>_<saved name>`` under the uploads dir, created empty, or ``None``
+    if the name would escape it.
+
+    Two files with one name must never overwrite each other -- the paste would
+    then name one file twice -- whether they came in one request or in two in
+    the same second. Only an exclusive create settles that across requests
+    (an ``exists()`` check cannot see a name another request chose but has not
+    written yet), so a clash bumps to ``<stamp>_<n>_<name>`` until one create
+    wins. That also covers a case-insensitive filesystem, where ``A.txt`` and
+    ``a.txt`` are one file. The caller writes into the reservation, and
+    removes it if the request is refused.
+    """
+    basename = _saved_name(filename)
+    name = f"{stamp}_{basename}"
     n = 1
-    while dest in taken or dest.exists():
-        n += 1
-        dest = (upload_root / f"{stamp}_{n}_{basename}").resolve()
-    if not dest.is_relative_to(upload_root):
-        return None
-    return dest
+    while True:
+        dest = (upload_root / name).resolve()
+        if not dest.is_relative_to(upload_root):
+            return None
+        try:
+            with dest.open("xb"):
+                return dest
+        except FileExistsError:
+            n += 1
+            name = f"{stamp}_{n}_{basename}"
+
+
+def _discard(dests: list[Path]) -> None:
+    """Remove a refused request's reservations: best-effort, never raises."""
+    for dest in dests:
+        with contextlib.suppress(OSError):
+            dest.unlink()
 
 
 # Suffixes a single upload is announced as an "image" for. The phone's everyday
@@ -1469,16 +1517,24 @@ class UploadHandler(BaseHTTPRequestHandler):
             upload_root = _UPLOAD_DIR.resolve()
             stamp = int(time.time())
             dests: list[Path] = []
-            for filename, _data in parts:
-                dest = _dest_for(upload_root, stamp, filename, dests)
-                if dest is None:
-                    self._json_response({"ok": False, "error": "Invalid filename"}, 400)
-                    return
-                dests.append(dest)
-            # Every name is decided before any byte is written, so an invalid
-            # one refuses the request whole instead of leaving half of it saved.
-            for dest, (_name, data) in zip(dests, parts, strict=True):
-                dest.write_bytes(data)
+            # Every name is reserved before any byte is written, so an invalid
+            # one refuses the request whole instead of leaving half of it
+            # saved -- and a request that fails part-way takes its files back.
+            try:
+                for filename, _data in parts:
+                    dest = _dest_for(upload_root, stamp, filename)
+                    if dest is None:
+                        _discard(dests)
+                        self._json_response(
+                            {"ok": False, "error": "Invalid filename"}, 400
+                        )
+                        return
+                    dests.append(dest)
+                for dest, (_name, data) in zip(dests, parts, strict=True):
+                    dest.write_bytes(data)
+            except BaseException:
+                _discard(dests)
+                raise
 
             if inject and psmux.find_psmux():
                 injected, inject_pending = _inject_paste(

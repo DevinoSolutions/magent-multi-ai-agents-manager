@@ -849,6 +849,23 @@ class TestUploadServerIntegration:
         assert saved[0].name.endswith("_a.zip") and saved[1].name.endswith("_b.py")
         assert reply["path"] == reply["paths"][0]  # the one-file field is kept
 
+    def test_a_failed_write_takes_the_whole_request_back(self, monkeypatch):
+        # Reserved names are real (empty) files; a request that fails part-way
+        # must not leave them -- or the files it did write -- behind.
+        real = Path.write_bytes
+        calls = {"n": 0}
+
+        def _second_fails(self, data):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError(28, "No space left on device")
+            return real(self, data)
+
+        monkeypatch.setattr(Path, "write_bytes", _second_fails)
+        reply = self._post_files(("a.txt", b"first"), ("b.txt", b"second"))
+        assert reply == {"ok": False, "error": "internal"}
+        assert self._saved() == []
+
     def test_two_files_with_one_name_never_overwrite_each_other(self):
         reply = self._post_files(("notes.txt", b"first"), ("notes.txt", b"second"))
         saved = [Path(p) for p in reply["paths"]]
@@ -2259,7 +2276,7 @@ class TestDestFor:
         root = tmp_path.resolve()
         earlier = root / "1790000000_shot.png"
         earlier.write_bytes(b"earlier upload")
-        dest = _dest_for(root, 1790000000, "shot.png", [])
+        dest = _dest_for(root, 1790000000, "shot.png")
         assert dest is not None
         assert dest != earlier
         assert dest.suffix == ".png"
@@ -2269,9 +2286,9 @@ class TestDestFor:
         from magent.upload_server import _dest_for
 
         root = tmp_path.resolve()
-        first = _dest_for(root, 1790000000, "notes.txt", [])
+        first = _dest_for(root, 1790000000, "notes.txt")
         assert first is not None
-        second = _dest_for(root, 1790000000, "notes.txt", [first])
+        second = _dest_for(root, 1790000000, "notes.txt")
         assert second is not None
         assert second != first
         assert second.suffix == ".txt"
@@ -2280,9 +2297,100 @@ class TestDestFor:
     def test_a_dots_only_name_becomes_upload(self, tmp_path, name):
         from magent.upload_server import _dest_for
 
-        dest = _dest_for(tmp_path.resolve(), 1790000000, name, [])
+        dest = _dest_for(tmp_path.resolve(), 1790000000, name)
         assert dest is not None
         assert dest.name == "1790000000_upload"
+
+    def test_a_long_original_name_still_lands(self, tmp_path):
+        # 250 chars is a legal name on every OS; the `<stamp>_` prefix used to
+        # push it past one path component's 255 limit and the upload was a 500.
+        from magent.upload_server import _dest_for
+
+        dest = _dest_for(tmp_path.resolve(), 1790000000, "a" * 250 + ".txt")
+        assert dest is not None
+        dest.write_bytes(b"x")
+        assert dest.suffix == ".txt"
+        assert len(dest.name.encode()) <= 255
+        assert dest.name.startswith("1790000000_aaaa")
+
+    def test_a_long_non_ascii_name_is_cut_on_a_character(self, tmp_path):
+        # Linux counts BYTES, so a non-ASCII name hits the limit sooner -- and
+        # a cut through the middle of a character would be a mangled name.
+        from magent.upload_server import _dest_for
+
+        dest = _dest_for(
+            tmp_path.resolve(),
+            1790000000,
+            "\N{LATIN SMALL LETTER E WITH ACUTE}" * 200 + ".png",
+        )
+        assert dest is not None
+        assert dest.suffix == ".png"
+        assert len(dest.name.encode()) <= 255
+        assert set(dest.stem.removeprefix("1790000000_")) == {
+            "\N{LATIN SMALL LETTER E WITH ACUTE}"
+        }
+
+    def test_a_long_suffix_is_trimmed_like_a_stem(self, tmp_path):
+        from magent.upload_server import _dest_for
+
+        dest = _dest_for(tmp_path.resolve(), 1790000000, "notes." + "x" * 300)
+        assert dest is not None
+        assert len(dest.name.encode()) <= 255
+
+    def test_a_same_second_upload_in_another_request_never_shares_a_name(
+        self, tmp_path
+    ):
+        # Two requests in one second, each choosing its dest before the other
+        # has written: `exists()` could not see a name chosen but unwritten.
+        from magent.upload_server import _dest_for
+
+        root = tmp_path.resolve()
+        first = _dest_for(root, 1790000000, "shot.png")
+        second = _dest_for(root, 1790000000, "shot.png")
+        assert first is not None and second is not None
+        assert first != second
+        assert first.exists() and second.exists()  # both are reserved on disk
+
+    def test_concurrent_reservations_never_collide(self, tmp_path):
+        from magent.upload_server import _dest_for
+
+        root = tmp_path.resolve()
+        got: list[Path | None] = []
+        lock = threading.Lock()
+        gate = threading.Barrier(8)
+
+        def _reserve():
+            gate.wait()
+            dest = _dest_for(root, 1790000000, "shot.png")
+            with lock:
+                got.append(dest)
+
+        threads = [threading.Thread(target=_reserve) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert len(got) == 8
+        assert len(set(got)) == 8
+
+    @pytest.mark.parametrize("name", [".env", ".gitignore", ".bashrc"])
+    def test_a_dotfile_keeps_its_name(self, tmp_path, name):
+        # With any-file uploads a dotfile is a real case; the `<stamp>_`
+        # prefix already stops it being hidden, so it keeps what it is called.
+        from magent.upload_server import _dest_for
+
+        dest = _dest_for(tmp_path.resolve(), 1790000000, name)
+        assert dest is not None
+        assert dest.name == f"1790000000_{name}"
+
+    def test_a_trailing_dot_is_dropped_so_the_path_names_the_file(self, tmp_path):
+        # Windows silently drops a trailing dot on create; the returned (and
+        # pasted) path has to be the file that actually exists.
+        from magent.upload_server import _dest_for
+
+        dest = _dest_for(tmp_path.resolve(), 1790000000, "notes.")
+        assert dest is not None
+        assert dest.name == "1790000000_notes"
 
 
 class TestUploadedWhat:
