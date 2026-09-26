@@ -1382,10 +1382,14 @@ class TestTheRemoteBodyIsStreamed:
         # large selection over a slow tailnet takes as long as it takes, and
         # only a link that STOPS moving is "cannot reach magent serve".
         monkeypatch.setattr(altv, "flash_async", lambda *a, **k: None)
-        monkeypatch.setattr(altv, "UPLOAD_HTTP_TIMEOUT_S", 0.5)
+        # ~60 ms between reads against a 2 s per-operation budget: wide enough
+        # that a loaded CI box never starves one operation past it, while the
+        # whole send (~2.9 s) still outlasts it -- a single-sendall body, whose
+        # timeout is a TOTAL budget, fails here.
+        monkeypatch.setattr(altv, "UPLOAD_HTTP_TIMEOUT_S", 2.0)
         size = 6 * 1024 * 1024
         paths = _files(tmp_path, big_dot_bin=b"z" * size)
-        server = _SlowUpload(chunk=128 * 1024, pause_s=0.03)
+        server = _SlowUpload(chunk=128 * 1024, pause_s=0.06)
         started = time.monotonic()
         try:
             outcome = altv.handle_file_press(
@@ -1394,7 +1398,9 @@ class TestTheRemoteBodyIsStreamed:
         finally:
             server.close()
         assert outcome == "ok"
-        assert time.monotonic() - started > 0.5, "the link was not slow enough"
+        assert time.monotonic() - started > altv.UPLOAD_HTTP_TIMEOUT_S, (
+            "the link was not slow enough"
+        )
         assert server.received and server.received[0] > size
 
 
