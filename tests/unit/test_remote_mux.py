@@ -491,7 +491,10 @@ time.sleep(90)
 """
 
 # A child that leaves that grandchild behind, waits for its pid file (so the
-# teardown never finds it missing), says argv[2] on stderr, then floods stdout.
+# teardown never finds it missing), says argv[2] on stderr, then floods stdout
+# until the cap closes it. That failed write is expected and says nothing:
+# its traceback would reach the held stderr before the kill -- it did, on
+# py3.10-3.12 -- and end the half-written line the test is about.
 _HELD_STDERR_CHILD = (
     f"GRANDCHILD = {_HELD_STDERR_GRANDCHILD!r}\n"
     """\
@@ -508,9 +511,12 @@ while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
 sys.stderr.write(sys.argv[2])
 sys.stderr.flush()
 block = b"x" * 65536
-while True:
-    sys.stdout.buffer.write(block)
-    sys.stdout.flush()
+try:
+    while True:
+        sys.stdout.buffer.write(block)
+        sys.stdout.flush()
+except OSError:
+    time.sleep(60)
 """
 )
 
