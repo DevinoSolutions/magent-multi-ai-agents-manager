@@ -94,6 +94,79 @@ def pid_alive(pid: int | None) -> bool:
         return True
 
 
+def _btime_from_proc_stat(text: str) -> float | None:
+    """The ``btime`` line of Linux's ``/proc/stat`` (epoch seconds), or None."""
+    for line in text.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "btime":
+            try:
+                return float(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _probe_boot_time() -> float | None:
+    """The per-OS read behind ``boot_time``; may raise."""
+    if sys.platform == "win32":
+        import ctypes  # win-only: ctypes.windll doesn't exist off Windows
+
+        k = ctypes.windll.kernel32
+        k.GetTickCount64.restype = ctypes.c_ulonglong
+        return time.time() - k.GetTickCount64() / 1000.0
+    if sys.platform == "darwin":
+        import ctypes
+        import ctypes.util
+
+        class _Timeval(ctypes.Structure):
+            _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int32)]
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        tv = _Timeval()
+        size = ctypes.c_size_t(ctypes.sizeof(tv))
+        if libc.sysctlbyname(
+            b"kern.boottime", ctypes.byref(tv), ctypes.byref(size), None, 0
+        ):
+            return None
+        return float(tv.tv_sec) + tv.tv_usec / 1e6
+    with open("/proc/stat", encoding="ascii", errors="replace") as fh:
+        return _btime_from_proc_stat(fh.read())
+
+
+def boot_time() -> float | None:
+    """When this machine last booted, in epoch seconds, or None when unknown.
+
+    The fact that separates two things every daemon surface used to call one:
+    a daemon that died while the machine was up (a crash -- something to look
+    into) and a daemon whose last sign of life predates the boot (nothing
+    crashed; the machine went down under it). Windows reads the uptime counter
+    (``GetTickCount64``, which keeps counting through sleep), Linux the
+    ``btime`` line of ``/proc/stat``, macOS ``kern.boottime``.
+
+    Never raises: None is "we could not tell", and every caller treats it as
+    exactly today's behaviour -- a status line must not die of a probe.
+
+    One honest gap, on Windows: Fast Startup makes "Shut down" a hibernation
+    of the kernel, so the uptime counter does not reset and a daemon that was
+    running before a shut-down-then-power-on still reads as newer than the
+    boot. A Restart (which is what the incident was) always resets it.
+    """
+    try:
+        return _probe_boot_time()
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def predates_boot(timestamp: float) -> bool:
+    """True when ``timestamp`` (epoch seconds) is older than the last boot.
+
+    False when it is not -- and False when the boot time is unknown, so an
+    unknown boot never re-labels anything.
+    """
+    boot = boot_time()
+    return boot is not None and timestamp < boot
+
+
 def current_session_id() -> int | None:
     """The Windows logon session this process runs in, or None when unknown.
 

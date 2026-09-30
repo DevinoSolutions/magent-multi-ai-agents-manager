@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -617,3 +618,77 @@ class TestTheDefaultWindowIsBounded:
 
         assert pid is None
         assert REGISTRATION_TIMEOUT_S <= clock.now < REGISTRATION_TIMEOUT_S + 0.5
+
+
+class TestBootTime:
+    """When this machine last booted -- the fact that tells "a daemon died
+    while the machine was up" (a crash) from "a daemon that has not run since
+    the last restart" (nothing crashed; the machine went down under it). The
+    user-facing surfaces used to call both CRASHED."""
+
+    def test_it_is_known_on_every_os_the_suite_runs_on(self):
+        # Windows (GetTickCount64), Linux (/proc/stat btime) and macOS
+        # (kern.boottime) all answer, so None here is a broken probe, not an
+        # unknown platform.
+        from magent.procs import boot_time
+
+        boot = boot_time()
+        assert boot is not None
+        assert 0 < time.time() - boot < 20 * 365 * 24 * 3600
+
+    def test_the_running_test_process_started_after_it(self):
+        # The one ordering every OS guarantees: nothing alive now was written
+        # before the boot. A file this process creates must not predate it.
+        from magent.procs import predates_boot
+
+        assert predates_boot(time.time()) is False
+
+    def test_linux_btime_is_read_from_proc_stat(self):
+        from magent.procs import _btime_from_proc_stat
+
+        text = (
+            "cpu  10 0 5 100 0 0 0 0 0 0\n"
+            "intr 1 2 3\n"
+            "ctxt 12345\n"
+            "btime 1727654400\n"
+            "processes 99\n"
+        )
+        assert _btime_from_proc_stat(text) == 1727654400.0
+
+    def test_a_proc_stat_without_btime_is_unknown(self):
+        from magent.procs import _btime_from_proc_stat
+
+        assert _btime_from_proc_stat("cpu 1 2 3\n") is None
+        assert _btime_from_proc_stat("btime not-a-number\n") is None
+        assert _btime_from_proc_stat("") is None
+
+    def test_a_timestamp_before_the_boot_predates_it(self, monkeypatch):
+        from magent import procs
+
+        monkeypatch.setattr(procs, "boot_time", lambda: 1000.0)
+
+        assert procs.predates_boot(999.0) is True
+        assert procs.predates_boot(1000.0) is False
+        assert procs.predates_boot(5000.0) is False
+
+    def test_an_unknown_boot_time_never_claims_a_timestamp_predates_it(
+        self, monkeypatch
+    ):
+        # The fallback is today's behaviour: with no boot time, nothing is
+        # re-labelled, so every caller keeps reading exactly what it read before.
+        from magent import procs
+
+        monkeypatch.setattr(procs, "boot_time", lambda: None)
+
+        assert procs.predates_boot(0.0) is False
+
+    def test_a_failing_probe_is_unknown_not_an_exception(self, monkeypatch):
+        # A status line must never die of a boot-time probe.
+        from magent import procs
+
+        def _boom() -> float | None:
+            raise OSError("probe failed")
+
+        monkeypatch.setattr(procs, "_probe_boot_time", _boom)
+
+        assert procs.boot_time() is None
