@@ -15,7 +15,9 @@ The module is deliberately platform-neutral (hotkey.py is win32-import-only),
 so all of this runs on every OS.
 """
 
+import http.client
 import json
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1264,13 +1266,56 @@ class TestRemoteLimitBoundary:
         assert len(sent) == 1
 
 
+# What either end's socket may hold of the body in flight. A slow link keeps
+# what is in flight IN the link: the sender's kernel holds about what the link
+# carries in a round trip, and the server reads what arrives. A reader that is
+# slow on purpose over loopback has no such link, and Linux autotunes both
+# buffers instead -- the stand-in's receive side up to tcp_rmem's 6 MB, the
+# client's send side up to tcp_wmem's 4 MB. The body then left the client in a
+# moment, and the client's wait for the reply -- ONE socket operation -- spanned
+# the stand-in draining those buffers at the link's pace: measured 2.0-2.4 s
+# against the pin's 2 s per-operation budget, 24 of 60 runs "cannot reach
+# magent serve" on an idle 32-core box, 47 of 60 under load. With only the
+# stand-in's side pinned the client's buffer still held ~1.4 s of it. Pinning
+# both turns that autotuning off, so each block leaves the client about when
+# the stand-in reads one, as it would over a real slow link.
+_SLOW_LINK_BUF = 64 * 1024
+
+
 class _SlowUpload:
     """A stand-in /upload that reads the body slowly but steadily: a link that
     is always making progress, just not fast."""
 
-    def __init__(self, chunk: int, pause_s: float):
+    class _Server(HTTPServer):
+        def server_bind(self):
+            # Before listen(): an accepted socket inherits it, and the window
+            # scale it is sized with is negotiated at the handshake.
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _SLOW_LINK_BUF)
+            super().server_bind()
+
+    def __init__(self, chunk: int, pause_s: float, monkeypatch):
         self.received: list[int] = []
+        self.rcvbuf: list[int] = []
+        self.sndbuf: list[int] = []
         outer = self
+
+        # The client's end of the link: the product's own connection, pinned
+        # the moment it exists and read back once the body is out.
+        real_connect = http.client.HTTPConnection.connect
+        real_getresponse = http.client.HTTPConnection.getresponse
+
+        def connect(conn):
+            real_connect(conn)
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SLOW_LINK_BUF)
+
+        def getresponse(conn):
+            outer.sndbuf.append(
+                conn.sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+            )
+            return real_getresponse(conn)
+
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", connect)
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", getresponse)
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -1284,6 +1329,10 @@ class _SlowUpload:
                     left -= len(data)
                     time.sleep(pause_s)
                 outer.received.append(got)
+                # Read AFTER the body: an autotuned buffer has grown by now.
+                outer.rcvbuf.append(
+                    self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                )
                 reply = json.dumps({"ok": True, "injected": True}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1294,7 +1343,7 @@ class _SlowUpload:
             def log_message(self, *args):
                 pass
 
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = self._Server(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._thread.start()
@@ -1389,7 +1438,7 @@ class TestTheRemoteBodyIsStreamed:
         monkeypatch.setattr(altv, "UPLOAD_HTTP_TIMEOUT_S", 2.0)
         size = 6 * 1024 * 1024
         paths = _files(tmp_path, big_dot_bin=b"z" * size)
-        server = _SlowUpload(chunk=128 * 1024, pause_s=0.06)
+        server = _SlowUpload(chunk=128 * 1024, pause_s=0.06, monkeypatch=monkeypatch)
         started = time.monotonic()
         try:
             outcome = altv.handle_file_press(
@@ -1402,6 +1451,10 @@ class TestTheRemoteBodyIsStreamed:
             "the link was not slow enough"
         )
         assert server.received and server.received[0] > size
+        # Both ends held the link's pace, not the body: Linux reports twice
+        # what was set, and autotuning, when it is not off, reports megabytes.
+        assert server.rcvbuf[0] <= 4 * _SLOW_LINK_BUF, server.rcvbuf
+        assert server.sndbuf[0] <= 4 * _SLOW_LINK_BUF, server.sndbuf
 
     def test_a_file_that_grows_mid_send_sends_only_what_it_declared(
         self, monkeypatch, tmp_path
