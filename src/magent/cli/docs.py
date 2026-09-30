@@ -288,7 +288,9 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
         "magent attention -d",
         (
             "The same, detached, one per machine. Its heartbeat shows in `magent "
-            "status`; `--stop` ends it, and so does `down --all`."
+            "status`; `--stop` ends it, and so does `down --all`. A running "
+            "`magent serve` restarts one that crashed or that a reboot took down "
+            "(never one you stopped); `MAGENT_ATTENTION_SUPERVISOR=0` opts out."
         ),
     ),
     (

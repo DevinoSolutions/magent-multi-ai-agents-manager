@@ -436,6 +436,50 @@ def _check_upload_port(cfg: MagentConfig | None) -> CheckResult:
     return (OK, f"port {port} is free")
 
 
+def _check_attention() -> CheckResult:
+    """Is the attention daemon running, and if not, is that a fault.
+
+    Reads the same state machine `status` renders (``cli.status.
+    _attention_state``) so the two surfaces can never disagree. WARN at worst:
+    without the daemon the fleet is quieter (no badges, flashes or pushes), not
+    broken, and a serve that is up revives one that died. A daemon a restart
+    took down is not a fault at all -- reporting it as a crash is exactly the
+    wording this check exists to get right.
+    """
+    from magent.cli.status import _attention_state, _attention_supervised
+
+    state = _attention_state()
+    # Promised only when serve is allowed to keep that promise.
+    revive = "; a running upload server restarts it" if _attention_supervised() else ""
+    if state == "on":
+        return (OK, "attention daemon running (heartbeat fresh)")
+    if state == "stale":
+        return (
+            WARN,
+            (
+                "attention daemon process is alive but its heartbeat expired -- "
+                "stop it with `magent attention --stop` and start it again"
+            ),
+        )
+    if state == "crashed":
+        return (
+            WARN,
+            (
+                "attention daemon died without stopping cleanly (see "
+                f"~/.magent/logs/attention.log{revive})"
+            ),
+        )
+    if state == "off-since-restart":
+        return (
+            OK,
+            (
+                "attention daemon not running since the last restart "
+                f"(start with `magent attention -d`{revive})"
+            ),
+        )
+    return (OK, "attention daemon not running (start with `magent attention -d`)")
+
+
 def _run_checks(config_file: Path) -> list[dict[str, str]]:
     (config_res, cfg) = _check_config(config_file)
     checks: list[tuple[str, CheckResult]] = [("config", config_res)]
@@ -447,6 +491,7 @@ def _run_checks(config_file: Path) -> list[dict[str, str]]:
         ("psmux-session0", _check_psmux_session0),
         ("monitors", _check_monitors),
         ("hotkey", lambda: _check_hotkey(cfg)),
+        ("attention", _check_attention),
         ("wt-keys", _check_wt_keys),
         ("logs dir", _check_logs_dir),
         ("state dir", _check_state_dir),

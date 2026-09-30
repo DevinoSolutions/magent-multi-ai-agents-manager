@@ -374,6 +374,45 @@ class TestCheckHotkey:
         assert "starts with the upload server" in detail
 
 
+class TestCheckAttention:
+    """The attention daemon, through the same state machine `status` renders
+    (``cli.status._attention_state``) so the two surfaces cannot disagree.
+    WARN at worst: a machine without attention signals is quieter, not broken,
+    and serve revives a daemon that died."""
+
+    def _state(self, monkeypatch, state):
+        monkeypatch.setattr("magent.cli.status._attention_state", lambda: state)
+
+    def test_running_is_ok(self, monkeypatch):
+        self._state(monkeypatch, "on")
+        status, _detail = doctor._check_attention()
+        assert status == OK
+
+    def test_a_restart_is_not_a_problem_and_is_named(self, monkeypatch):
+        self._state(monkeypatch, "off-since-restart")
+        status, detail = doctor._check_attention()
+        assert status == OK
+        assert "not running since the last restart" in detail
+
+    def test_a_crash_warns_and_points_at_the_log(self, monkeypatch):
+        self._state(monkeypatch, "crashed")
+        status, detail = doctor._check_attention()
+        assert status == WARN
+        assert "attention.log" in detail
+
+    def test_a_wedged_daemon_warns(self, monkeypatch):
+        self._state(monkeypatch, "stale")
+        status, detail = doctor._check_attention()
+        assert status == WARN
+        assert "heartbeat expired" in detail
+
+    def test_never_started_is_ok(self, monkeypatch):
+        self._state(monkeypatch, "off")
+        status, detail = doctor._check_attention()
+        assert status == OK
+        assert "magent attention -d" in detail
+
+
 class TestCheckWtKeys:
     """The Ctrl+Backspace / Shift+Enter bindings that survive psmux. Never a
     FAIL by design: a missing binding costs ergonomics, not a working fleet,
@@ -818,6 +857,7 @@ class TestDoctorCli:
             "psmux-session0",
             "monitors",
             "hotkey",
+            "attention",
             "wt-keys",
             "logs dir",
             "state dir",

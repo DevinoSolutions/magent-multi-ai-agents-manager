@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -38,7 +39,7 @@ from magent.cli.ui import (
 )
 from magent.log import heartbeat_age, heartbeat_fresh
 from magent.paths import find_config
-from magent.procs import pid_alive
+from magent.procs import pid_alive, predates_boot
 from magent.psmux import session0_message, session0_server_pids
 from magent.style import style
 
@@ -147,14 +148,30 @@ def _upload_supervised() -> bool:
 def _attention_state() -> str:
     """ "on" (pid + fresh heartbeat) / "stale" (pid alive, heartbeat expired) /
     "crashed" (no pid but a heartbeat file lingers -- the daemon died without a
-    clean stop) / "off" (neither). A clean stop removes the heartbeat file
-    (attention_cmd), so a leftover heartbeat with no live pid can only mean an
-    uncaught crash -- surfaced loudly rather than swept under "off" (P6-01)."""
+    clean stop while the machine stayed up) / "off-since-restart" (the same
+    leftover heartbeat, but its last pulse predates the boot) / "off" (neither).
+
+    A clean stop removes the heartbeat file (attention_cmd), so a leftover one
+    with no live pid means the daemon was killed rather than stopped -- surfaced
+    loudly rather than swept under "off" (P6-01). A restart kills it that way
+    too, and calling THAT a crash sent the user to the logs for a failure that
+    never happened. When the boot time is unknown the old verdict stands."""
     from magent.cli.attention_cmd import daemon_pid
 
     if daemon_pid():
         return "on" if heartbeat_fresh("attention") else "stale"
-    return "crashed" if heartbeat_age("attention") is not None else "off"
+    age = heartbeat_age("attention")
+    if age is None:
+        return "off"
+    return "off-since-restart" if predates_boot(time.time() - age) else "crashed"
+
+
+def _attention_supervised() -> bool:
+    """Is `serve` allowed to keep the attention daemon alive? (the one owner of
+    that question is ``attention_cmd``; this is only the import)."""
+    from magent.cli.attention_cmd import attention_supervision_enabled
+
+    return attention_supervision_enabled()
 
 
 def _agents_snapshot(cfg: MagentConfig) -> list[dict[str, object]]:
@@ -354,7 +371,7 @@ def _render_status(config_file: Path) -> StatusReport:
     )
     if (
         status["upload_server"] == "dead"
-        and status["attention"] == "off"
+        and status["attention"] in ("off", "off-since-restart")
         and cfg.settings.upload_server
         and _upload_supervised()
     ):
@@ -401,6 +418,19 @@ def _render_status(config_file: Path) -> StatusReport:
         "on": style("ON", fg="green", bold=True),
         "stale": style("STALE  (heartbeat expired)", fg="red", bold=True),
         "crashed": style("CRASHED  (daemon died — see logs)", fg="red", bold=True),
+        # Not red and not degraded: a restart is not a failure. The hint says
+        # what will actually happen -- a serving upload server that is allowed
+        # to supervise brings the daemon back on its own within its interval,
+        # and telling the user to do that by hand would be busywork.
+        "off-since-restart": style(
+            "not running since the last restart  "
+            + (
+                "(the upload server restarts it)"
+                if status["upload_server"] == "on" and _attention_supervised()
+                else "(start with `magent attention -d`)"
+            ),
+            fg="yellow",
+        ),
         "off": style("off  (start with `magent attention -d`)", dim=True),
     }
     click.echo(

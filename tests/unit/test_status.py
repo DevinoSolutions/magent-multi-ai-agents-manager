@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -595,6 +596,89 @@ class TestAttentionLiveness:
 
         assert result.exit_code == 3
         assert json.loads(result.stdout)["attention"] == "crashed"
+
+
+class TestAttentionAfterARestart:
+    """A restart kills the daemon without letting it remove its heartbeat, so
+    the file that marks a crash is left behind by a reboot too. Measured after a
+    Windows restart: `status` printed "CRASHED (daemon died -- see logs)" about
+    a daemon that never crashed; its last pulse simply predated the boot."""
+
+    def _attention(self, monkeypatch, *, age, boot):
+        _no_psmux(monkeypatch)
+        _both_off(monkeypatch)
+        monkeypatch.setattr("magent.cli.attention_cmd.daemon_pid", lambda: None)
+        monkeypatch.setattr("magent.cli.status.heartbeat_fresh", lambda name: False)
+        monkeypatch.setattr("magent.cli.status.heartbeat_age", lambda name: age)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: boot)
+
+    def test_a_heartbeat_from_before_the_boot_is_not_a_crash(
+        self, runner, tmp_config, monkeypatch
+    ):
+        # Last pulse an hour ago; the machine started ten minutes ago.
+        self._attention(monkeypatch, age=3600.0, boot=time.time() - 600)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        # Not degraded: nothing failed. It is the same fact as "off", plus why.
+        assert result.exit_code == 0, result.output
+        assert "CRASHED" not in result.output
+        assert "not running since the last restart" in result.output
+
+    def test_json_names_it_and_does_not_degrade(self, runner, tmp_config, monkeypatch):
+        self._attention(monkeypatch, age=3600.0, boot=time.time() - 600)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status", "--json"])
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["attention"] == "off-since-restart"
+
+    def test_a_heartbeat_since_the_boot_is_still_a_crash(
+        self, runner, tmp_config, monkeypatch
+    ):
+        self._attention(monkeypatch, age=60.0, boot=time.time() - 600)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert result.exit_code == 3
+        assert "CRASHED" in result.output
+
+    def test_an_unknown_boot_time_keeps_todays_verdict(
+        self, runner, tmp_config, monkeypatch
+    ):
+        self._attention(monkeypatch, age=3600.0, boot=None)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert result.exit_code == 3
+        assert "CRASHED" in result.output
+
+    def test_it_says_serve_will_bring_it_back_when_serve_will(
+        self, runner, tmp_config, monkeypatch
+    ):
+        self._attention(monkeypatch, age=3600.0, boot=time.time() - 600)
+        monkeypatch.setattr("magent.cli.status._health_check", lambda port: True)
+        monkeypatch.setenv("MAGENT_ATTENTION_SUPERVISOR", "1")
+        monkeypatch.setattr("magent.env._cached_env", None)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert "the upload server restarts it" in result.output
+        assert "magent attention -d" not in result.output
+
+    def test_otherwise_it_says_how_to_start_it(self, runner, tmp_config, monkeypatch):
+        # Upload server off: nothing is going to revive the daemon.
+        self._attention(monkeypatch, age=3600.0, boot=time.time() - 600)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert "magent attention -d" in result.output
 
 
 class TestMenuDownServerReport:
