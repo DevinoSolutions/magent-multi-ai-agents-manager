@@ -414,6 +414,42 @@ class TestTheClaudeSubscriptionToken:
         )
 
 
+class TestNoFirstRunScreenStandsBeforeTheToken:
+    """Nobody logs in on a node any more, so nobody clicks through Claude
+    Code's first-run onboarding there either: with the token installed, the
+    node's ~/.claude.json says onboarding is done, and nothing else of it
+    changes."""
+
+    def _claude_json(self, box: Box) -> Path:
+        return box.home / ".claude.json"
+
+    def test_a_node_without_the_file_gets_the_flag(self, box, tmp_path, capsys):
+        assert box.apply(_work(tmp_path, claude=CLAUDE)) == 0
+        assert _json(self._claude_json(box)) == {"hasCompletedOnboarding": True}
+        if POSIX:
+            assert self._claude_json(box).stat().st_mode & 0o777 == 0o600
+        assert _status(_lines(capsys), "claude_onboarding") == "did"
+
+    def test_every_other_key_stays(self, box, tmp_path):
+        _put(self._claude_json(box), {"theme": "dark", "numStartups": 3})
+        box.apply(_work(tmp_path, claude=CLAUDE))
+        assert _json(self._claude_json(box)) == {
+            "theme": "dark",
+            "numStartups": 3,
+            "hasCompletedOnboarding": True,
+        }
+
+    def test_done_already_is_a_skip(self, box, tmp_path, capsys):
+        _put(self._claude_json(box), {"hasCompletedOnboarding": True})
+        box.apply(_work(tmp_path, claude=CLAUDE))
+        assert _status(_lines(capsys), "claude_onboarding") == "skip"
+
+    def test_without_a_token_nothing_is_marked(self, box, tmp_path, capsys):
+        box.apply(_work(tmp_path))
+        assert not self._claude_json(box).exists()
+        assert "claude_onboarding" not in [line.item for line in _lines(capsys)]
+
+
 class TestThePayloadCarriesTheClaudeToken:
     def _members(self, payload: bytes) -> dict[str, tarfile.TarInfo]:
         with tarfile.open(
@@ -2409,6 +2445,7 @@ STEP_ITEMS = {
     "gh",
     "git",
     "claude_auth",
+    "claude_onboarding",
     "state_hook",
     "settings",
     "mcp",
@@ -2437,10 +2474,10 @@ class TestAppliedTwice:
         capsys.readouterr()
         assert box.apply(work, token=TOKEN, force=True) == 0
         lines = _lines(capsys)
-        # git keeps no digest: it reads git's own config, which says the
-        # rewrites are there.
+        # git and the onboarding flag keep no digest: each reads the node's
+        # own config, which says it is already there.
         skipped = {line.item for line in lines if line.status == "skip"}
-        assert skipped == {"mcp_oauth", "git"}
+        assert skipped == {"mcp_oauth", "git", "claude_onboarding"}
         assert _status(lines, "claude_auth") == "did"
         assert {"plugin:p@mkt", "skills", "mcp_oauth"} <= {line.item for line in lines}
 

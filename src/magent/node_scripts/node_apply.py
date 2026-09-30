@@ -903,6 +903,32 @@ def _step_claude_auth(ctx: Ctx) -> None:
     _remember(ctx, "claude_auth", want, mark)
 
 
+def _step_claude_onboarding(ctx: Ctx) -> None:
+    """With a subscription token to sign in with, mark Claude Code's
+    first-run onboarding done in the node's ~/.claude.json: nobody logs in on
+    a node, so no one would click through that screen, and a session would
+    open on it instead of the agent. Only that one key changes; without a
+    token this step does nothing."""
+    if not _CLAUDE_TOKEN.fullmatch(ctx.claude_token):
+        return
+
+    def change(node: dict[str, object]) -> dict[str, object] | None:
+        if node.get("hasCompletedOnboarding") is True:
+            return None
+        return {**node, "hasCompletedOnboarding": True}
+
+    shown = "~/.claude.json"
+    done = _merge_into(
+        ctx, "claude_onboarding", ctx.home / ".claude.json", shown, change
+    )
+    if done == "did":
+        _row(
+            ctx, "did", "claude_onboarding", f"first-run screen marked done in {shown}"
+        )
+    elif done == "skip":
+        _row(ctx, "skip", "claude_onboarding", "first-run screen already done")
+
+
 def _step_state_hook(ctx: Ctx) -> None:
     """Install the node's agent-state writer where the hook entries run it."""
     target = ctx.home / STATE_HOOK_MARKER
@@ -1543,6 +1569,7 @@ STEPS: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
     ("gh", _step_gh),
     ("git", _step_git),
     ("claude_auth", _step_claude_auth),
+    ("claude_onboarding", _step_claude_onboarding),
     ("state_hook", _step_state_hook),
     ("settings", _step_settings),
     ("mcp", _step_mcp),
