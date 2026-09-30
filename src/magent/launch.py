@@ -1169,12 +1169,10 @@ def _start_psmux_and_upload(
 
         if config.settings.upload_server:
             port = config.settings.upload_port
-            python = sys.executable
-            serve_args = [python, "-m", "magent"]
-            if opts.config_path:
-                serve_args.extend(["--config", opts.config_path])
-            serve_args.extend(["serve", "-p", str(port)])
-            spawn_detached(serve_args)
+            # Probe first, like every other spawner: this used to spawn a
+            # serve on EVERY bring-up, and on a machine whose server was
+            # already up that second one could only die of "port in use".
+            ensure_upload_server(port, opts.config_path)
             ip = tailnet.ip4()
             url = f"http://{ip}:{port}" if ip else f"http://localhost:{port}"
             click.echo(

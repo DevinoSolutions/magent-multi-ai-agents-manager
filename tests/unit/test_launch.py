@@ -472,6 +472,52 @@ class TestStartPsmuxAndUpload:
         assert fp.attached_psmux == []
 
 
+class TestTheGoPathEnsuresTheServerRatherThanSpawningOne:
+    """`--go` and the menu's "u" used to spawn `magent serve` on EVERY bring-up,
+    with no look at the port first. Since the exclusive bind that second serve
+    only dies with "port ... is already in use" (the upload.log warnings seen
+    from strange pids on 2026-09-29); before it, it was a real second server.
+    The phase now goes through the one probe-then-spawn seam every other
+    spawner already uses."""
+
+    def _run(self, monkeypatch, *, answering: bool) -> list[list[str]]:
+        spawned: list[list[str]] = []
+        monkeypatch.setattr(launch, "_probe_upload_port", lambda _p: answering)
+        monkeypatch.setattr(launch, "spawn_detached", spawned.append)
+        monkeypatch.setattr("magent.launch.tailnet.ip4", lambda: None)
+        monkeypatch.setattr(
+            "magent.launch.start_hotkey_listener", lambda *_a, **_k: None
+        )
+        cfg = MagentConfig(
+            projects=[],
+            settings=Settings(psmux=True, upload_server=True, upload_port=9911),
+        )
+        result = _LaunchResult(
+            targets=[],
+            psmux_windows=[
+                PsmuxWindowOpts(window_name="a", cwd="/tmp/a", command="claude")
+            ],
+            psmux_colors={"a": None},
+        )
+        _start_psmux_and_upload(
+            FakePlatform(supports_psmux=True),
+            cfg,
+            RunOpts(config_path="cfg.json"),
+            result,
+        )
+        return spawned
+
+    def test_a_server_already_answering_is_left_alone(self, monkeypatch, capsys):
+        assert self._run(monkeypatch, answering=True) == []
+        # The URL is still advertised: it names the server that IS running.
+        assert "localhost:9911" in capsys.readouterr().out
+
+    def test_a_dead_port_gets_the_argv_every_other_spawner_uses(self, monkeypatch):
+        assert self._run(monkeypatch, answering=False) == [
+            launch.upload_server_argv(9911, "cfg.json")
+        ]
+
+
 class TestGoPathCreationVerify:
     """The --go path reaches psmux through the same `launch_psmux_session` the
     attach path's `bring_up` does, so it shares the creation verify: a session
