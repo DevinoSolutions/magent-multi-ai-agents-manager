@@ -341,6 +341,33 @@ class TestStopDaemonClearsHeartbeat:
         assert attention_cmd.stop_daemon() is True
         assert log.heartbeat_age(attention_cmd.HEARTBEAT_NAME) is None
 
+    def test_the_heartbeat_is_withdrawn_before_the_kill(self, monkeypatch, tmp_path):
+        # serve revives a daemon that is gone while its heartbeat lingers. If
+        # the heartbeat outlived the kill by even one serve tick, a deliberate
+        # stop would be read as a crash and undone -- so the revival marker is
+        # withdrawn first, and the process only killed after.
+        pid_file = tmp_path / "attention.pid"
+        pid_file.write_text("4321")
+        monkeypatch.setattr(attention_cmd, "_PID_PATH", pid_file)
+        alive = {4321}
+        monkeypatch.setattr(attention_cmd, "pid_alive", lambda pid: pid in alive)
+        monkeypatch.setattr(attention_cmd.sys, "platform", "win32")
+        at_kill: list[float | None] = []
+
+        class _Result:
+            returncode = 0
+
+        def _kill(*_a, **_k):
+            at_kill.append(log.heartbeat_age(attention_cmd.HEARTBEAT_NAME))
+            alive.discard(4321)
+            return _Result()
+
+        monkeypatch.setattr(attention_cmd.subprocess, "run", _kill)
+        log.write_heartbeat(attention_cmd.HEARTBEAT_NAME)
+
+        assert attention_cmd.stop_daemon() is True
+        assert at_kill == [None]
+
 
 class TestEngineFromConfig:
     """engine_from_config threads settings.attention staleness into the engine so

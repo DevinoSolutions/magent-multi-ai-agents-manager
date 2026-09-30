@@ -1527,6 +1527,51 @@ class TestDownStopsWhatItPromisesAndReportsWhatItProved:
         assert "Stopped" not in out.output.split("Upload server")[0]
 
 
+class TestDownStopsEachSupervisorBeforeWhatItSupervises:
+    """`attention -d` revives serve, serve revives the listener, and serve
+    revives `attention -d` when its heartbeat lingers. A teardown that stops a
+    process while its supervisor still runs can be undone behind its back --
+    `down --all` stopped serve first and the daemon, still alive, started a new
+    one. The order is supervisor first, all the way down; the reverse edge
+    (serve -> attention) is closed by stop_daemon withdrawing the heartbeat."""
+
+    def test_all_stops_attention_then_the_server_then_the_listener(
+        self, runner, tmp_config, monkeypatch
+    ):
+        order: list[str] = []
+        cfgpath = tmp_config({"projects": [{"path": "myapp"}]})
+        monkeypatch.setattr(
+            "magent.launch.psmux_status",
+            lambda cfg, group=None: ([], [], [{"name": "a", "session": "a"}]),
+        )
+        monkeypatch.setattr(
+            "magent.launch.stop_psmux",
+            lambda targets: (order.append("sessions"), ([], []))[1],
+        )
+        monkeypatch.setattr("magent.cli.attach._read_last_host", lambda: None)
+        monkeypatch.setattr(
+            "magent.cli.attention_cmd.stop_daemon",
+            lambda: order.append("attention") or True,
+        )
+        monkeypatch.setattr(
+            "magent.upload_server.stop_server",
+            lambda port: order.append("upload") or True,
+        )
+        if sys.platform == "win32":
+            monkeypatch.setattr(
+                "magent.hotkey.stop_listener",
+                lambda: order.append("listener") or True,
+            )
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "down", "--all"])
+
+        assert result.exit_code == 0, result.output
+        expected = ["sessions", "attention", "upload"]
+        if sys.platform == "win32":
+            expected.append("listener")
+        assert order == expected
+
+
 class TestDownActsOnTheAttachHost:
     """`magent down` on an attach CLIENT used to be a near no-op: there are no
     local psmux sessions on a laptop, so it stopped the local Alt+V listener and

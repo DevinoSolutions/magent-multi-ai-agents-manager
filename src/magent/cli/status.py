@@ -625,6 +625,18 @@ def down_cmd(
     else:
         click.echo(f"  {style('-', dim=True)} No matching sessions in config.")
 
+    # Each supervisor is stopped before what it supervises, or it undoes the
+    # stop behind our back: `attention -d` revives serve, and serve revives the
+    # listener. (serve also revives the daemon, but only while its heartbeat
+    # lingers, and stop_daemon withdraws that before the kill.)
+    if do_all:
+        from magent.cli.attention_cmd import stop_daemon
+
+        if stop_daemon():
+            click.echo(f"  {style('+', fg='green')} Stopped the attention daemon.")
+        else:
+            click.echo(f"  {style('-', dim=True)} Attention daemon was not running.")
+
     if do_all or stop_srv:
         from magent.upload_server import (
             stop_server,  # heavy subsystem: in-body per policy
@@ -650,14 +662,6 @@ def down_cmd(
             click.echo(f"  {style('+', fg='green')} Stopped the Alt+V listener.")
         else:
             click.echo(f"  {style('-', dim=True)} Alt+V listener was not running.")
-
-    if do_all:
-        from magent.cli.attention_cmd import stop_daemon
-
-        if stop_daemon():
-            click.echo(f"  {style('+', fg='green')} Stopped the attention daemon.")
-        else:
-            click.echo(f"  {style('-', dim=True)} Attention daemon was not running.")
 
     # Last, so the local daemons still stop when the host is unreachable -- but
     # never zero: a failed remote shutdown that exits 0 is the silent no-op this

@@ -85,6 +85,11 @@ def stop_daemon() -> bool:
     pid = daemon_pid()
     if not pid:
         return False
+    # Withdraw the heartbeat BEFORE the kill: serve revives a daemon that is
+    # gone while its heartbeat lingers, and a heartbeat that outlived the kill
+    # by one serve tick would turn this deliberate stop into a "crash" serve
+    # undoes. Cleared again after the kill, in case the daemon pulsed between.
+    clear_heartbeat(HEARTBEAT_NAME)
     if sys.platform == "win32":
         result = subprocess.run(
             ["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False
