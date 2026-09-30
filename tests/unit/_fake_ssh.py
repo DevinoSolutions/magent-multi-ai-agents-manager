@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
 _RECORDER = """\
@@ -39,7 +39,13 @@ from pathlib import Path
 BASE = Path(r"<<BASE>>")
 WATCHED_ENV = <<WATCHED_ENV>>
 args = sys.argv[1:]
-data = b"" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
+line = " ".join(args)
+replies = json.loads((BASE / "replies.json").read_text(encoding="utf-8")) if (BASE / "replies.json").exists() else []
+reply = next((r for m, r in replies if m in line), None)
+# A scripted reply reads stdin only where a step says so -- the way an
+# interactive child waits on the person at its prompt.
+steps = reply.get("steps") if reply is not None else None
+data = b"" if steps is not None or sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
 
 calldir = BASE / "calls"
 calldir.mkdir(parents=True, exist_ok=True)
@@ -100,8 +106,19 @@ if mode == "flood":
     except (OSError, ValueError):
         sys.exit(0)
 
-line = " ".join(args)
-replies = json.loads((BASE / "replies.json").read_text(encoding="utf-8")) if (BASE / "replies.json").exists() else []
+if steps is not None:
+    # In order: write (flushed at once, no newline added), sleep, or read ONE
+    # line of stdin -- recorded as this call's stdin as it arrives.
+    for step in steps:
+        if "out" in step:
+            sys.stdout.buffer.write(step["out"].encode("utf-8"))
+            sys.stdout.flush()
+        elif "sleep" in step:
+            time.sleep(step["sleep"])
+        elif step.get("read_line"):
+            data += sys.stdin.buffer.readline()
+            (calldir / (stem + ".stdin")).write_bytes(data)
+    sys.exit(reply["rc"])
 for match, reply in replies:
     if match in line:
         # A reply may first hang (a probe the caller must bound itself), and
@@ -164,11 +181,18 @@ class FakeSsh:
         rc: int = 0,
         hang_s: float = 0.0,
         ignore_term: bool = False,
+        steps: Sequence[Mapping[str, str | float | bool]] | None = None,
     ) -> None:
         """Answer every call whose space-joined argv contains ``match``, after
         sleeping ``hang_s`` (one hung call, where ``set_mode("timeout")`` hangs
         them all) -- deaf to SIGTERM while it does if ``ignore_term``. The first
-        registered match wins; an unmatched call exits 0, silent."""
+        registered match wins; an unmatched call exits 0, silent.
+
+        ``steps`` scripts an interactive child instead of ``stdout``/``stderr``:
+        each is ``{"out": text}`` (written and flushed, no newline added),
+        ``{"sleep": s}`` or ``{"read_line": True}`` (blocks on ONE line of
+        stdin, which becomes the call's recorded stdin); then it exits ``rc``.
+        Stdin is read nowhere else."""
         replies_path = self.base / "replies.json"
         replies = (
             json.loads(replies_path.read_text(encoding="utf-8"))
@@ -184,6 +208,9 @@ class FakeSsh:
                     "rc": rc,
                     "hang_s": hang_s,
                     "ignore_term": ignore_term,
+                    **(
+                        {"steps": [dict(s) for s in steps]} if steps is not None else {}
+                    ),
                 },
             ]
         )

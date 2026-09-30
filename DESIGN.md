@@ -2345,6 +2345,19 @@ codes, never output. Tests pin that no token substring reaches captured
 output, a log, a fake's argv or a doctor row. The fakes record credential
 environment variables by sha256 only.
 
+**The paste prompt reaches the person while setup-token waits.** Its
+`Paste code here if prompted >` has no newline after it. The forwarder passes
+it on as it arrives, but a reader that shows whole lines only (a PowerShell
+`ForEach-Object`/`Tee-Object` pipeline, a pager) holds it until the next
+newline. The first live `node setup` ran through such a pipeline, and the
+prompt appeared only after the 900s mint had timed out. So when magent's own
+stdout is not a terminal, `mint_token(line_buffered=True)` ends an unfinished
+line once setup-token has been quiet for `QUIET_S`. It adds only a newline,
+never a held byte, so a quiet stretch in the middle of `sk-ant-` still shows
+nothing. setup-token's stdin stays this terminal's either way, and that is
+where the pasted code goes. A timeout names the next step: run
+`magent node auth refresh` in a terminal, not through a pipe.
+
 **GitHub needs no key and no new scope.** A node already gets this PC's gh
 login. `node_apply`'s `git` step makes it git's `github.com` credential helper
 (`gh auth setup-git`, put back if it went missing). It also adds

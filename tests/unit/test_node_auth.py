@@ -15,6 +15,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -306,17 +307,217 @@ class TestMint:
     def test_a_setup_token_that_never_finishes_is_stopped(self, fake_claude):
         fake_claude.set_reply("setup-token", stdout=_ink(), hang_s=5)
         start = time.monotonic()
-        with pytest.raises(node_auth.MintError, match="did not finish"):
+        with pytest.raises(node_auth.MintError, match="did not finish") as exc:
             node_auth.mint_token(
                 out=lambda _s: None, stdin=subprocess.DEVNULL, timeout_s=0.5
             )
         assert time.monotonic() - start < 4
+        # It says what to do next, in the words the person will see.
+        assert "run: magent node auth refresh" in str(exc.value)
+        assert "Paste code here if prompted >" in str(exc.value)
 
     def test_nothing_it_logs_holds_the_token(self, fake_claude, caplog):
         caplog.set_level(logging.DEBUG)
         fake_claude.set_reply("setup-token", stdout=_ink())
         node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
         assert "DECOY" not in caplog.text
+
+
+PROMPT = "Paste code here if prompted > "
+URL = "https://claude.com/cai/oauth/authorize?code=true&state=DEMO"
+# setup-token's waiting screen (2.1.284's strings): the URL, then the paste
+# prompt with NO newline after it -- it waits there on the person.
+WAITING = (
+    "Browser didn't open? Use the url below to sign in (c to copy)\n\n"
+    f"{URL}\n\n{PROMPT}"
+)
+
+
+class _Minting:
+    """``mint_token`` on a thread, its terminal output collected as it
+    arrives, so a test can look at the screen while setup-token waits."""
+
+    def __init__(self, **kwargs: object) -> None:
+        self.shown: list[str] = []
+        self.result: list[object] = []
+        self.thread = threading.Thread(target=self._run, kwargs=kwargs, daemon=True)
+        self.thread.start()
+
+    def _run(self, **kwargs: object) -> None:
+        try:
+            self.result.append(node_auth.mint_token(out=self.shown.append, **kwargs))
+        except Exception as exc:  # noqa: BLE001  # reason: handed to the test to assert on
+            self.result.append(exc)
+
+    def text(self) -> str:
+        return "".join(self.shown)
+
+    def wait_for(self, needle: str, timeout_s: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while needle not in self.text():
+            assert time.monotonic() < deadline, f"never shown: {self.text()!r}"
+            time.sleep(0.02)
+
+    def join(self, timeout_s: float = 30.0) -> object:
+        self.thread.join(timeout_s)
+        assert not self.thread.is_alive(), "mint_token never returned"
+        return self.result[0]
+
+
+class TestMintTalksToAPerson:
+    """setup-token's waiting screen reaches the person WHILE it waits -- the
+    prompt has no newline after it -- and what they paste reaches it."""
+
+    def test_the_prompt_is_shown_before_setup_token_exits(self, fake_claude):
+        fake_claude.set_reply(
+            "setup-token", steps=[{"out": WAITING}, {"sleep": 5}, {"out": _ink()}]
+        )
+        mint = _Minting(stdin=subprocess.DEVNULL)
+        mint.wait_for(PROMPT)
+        assert mint.thread.is_alive()
+        # The URL came first, and nothing was held back after the prompt.
+        assert mint.text() == WAITING
+        assert mint.join() == TOKEN
+        assert "sk-ant" not in mint.text()
+        assert "DECOY" not in mint.text()
+
+    def test_a_pasted_code_reaches_setup_token(self, fake_claude):
+        fake_claude.set_reply(
+            "setup-token",
+            steps=[{"out": WAITING}, {"read_line": True}, {"out": _ink()}],
+        )
+        read, write = os.pipe()
+        try:
+            mint = _Minting(stdin=read)
+            mint.wait_for(PROMPT)
+            assert mint.thread.is_alive()
+            assert mint.text().index(URL) < mint.text().index(PROMPT)
+            os.write(write, b"CODE-123\n")
+            os.close(write)
+            write = -1
+            assert mint.join() == TOKEN
+        finally:
+            if write != -1:
+                os.close(write)
+            os.close(read)
+        (call,) = fake_claude.calls()
+        assert call.stdin == b"CODE-123\n"
+        assert "sk-ant" not in mint.text()
+
+    def test_a_line_reader_is_handed_the_waiting_prompt(self, fake_claude):
+        # magent's stdout a pipe (PowerShell's ForEach-Object/Tee-Object reads
+        # whole lines): the prompt is ended with a newline once setup-token
+        # goes quiet, or the reader holds it until setup-token gives up.
+        fake_claude.set_reply(
+            "setup-token", steps=[{"out": WAITING}, {"sleep": 5}, {"out": _ink()}]
+        )
+        mint = _Minting(stdin=subprocess.DEVNULL, line_buffered=True)
+        mint.wait_for(PROMPT + "\n")
+        assert mint.thread.is_alive()
+        assert mint.join() == TOKEN
+        # Once: a quiet stretch after a whole line adds nothing.
+        assert mint.text().startswith(WAITING + "\n\x1b[?25l")
+
+    def test_a_terminal_is_not_handed_an_extra_newline(self, fake_claude):
+        fake_claude.set_reply(
+            "setup-token", steps=[{"out": WAITING}, {"sleep": 2}, {"out": _ink()}]
+        )
+        mint = _Minting(stdin=subprocess.DEVNULL)
+        assert mint.join() == TOKEN
+        assert mint.text().startswith(WAITING + "\x1b[?25l")
+
+    def test_a_quiet_stretch_mid_marker_never_shows_a_token_byte(self, fake_claude):
+        ink = _ink()
+        cut = ink.index("sk-ant-") + 4
+        fake_claude.set_reply(
+            "setup-token",
+            steps=[
+                {"out": WAITING},
+                {"sleep": 1},
+                {"out": ink[:cut]},
+                {"sleep": 1.5},
+                {"out": ink[cut:]},
+            ],
+        )
+        mint = _Minting(stdin=subprocess.DEVNULL, line_buffered=True)
+        assert mint.join() == TOKEN
+        assert "sk-" not in mint.text()
+        assert "DECOY" not in mint.text()
+        assert ink[: ink.index("sk-ant-")] in mint.text()
+
+    def test_a_timed_out_ensure_names_the_repair_once(
+        self, tmp_path, fake_claude, monkeypatch
+    ):
+        monkeypatch.setattr(node_auth, "MINT_TIMEOUT_S", 0.5)
+        fake_claude.set_reply("setup-token", steps=[{"out": WAITING}, {"sleep": 5}])
+        got = node_auth.ensure_token(
+            interactive=True,
+            out=lambda _s: None,
+            home=tmp_path,
+            stdin=subprocess.DEVNULL,
+        )
+        assert got.token is None
+        assert "did not finish" in got.reason
+        assert got.reason.count("magent node auth refresh") == 1
+
+    def test_the_cli_mint_through_a_pipe_shows_the_prompt_and_takes_the_code(
+        self, fake_claude
+    ):
+        # The whole path from `node auth refresh` down: a REAL child process
+        # whose stdout is a pipe and whose stdin is the "console" the person
+        # pastes into. Its env is this test's -- already a tmp home (conftest).
+        fake_claude.set_reply(
+            "setup-token",
+            steps=[
+                {"out": WAITING},
+                {"read_line": True},
+                {"out": f"Your OAuth token (valid for 1 year):\n\n{TOKEN}\n"},
+            ],
+        )
+        child = (
+            "import sys\n"
+            "from magent import node_auth\n"
+            "from magent.cli import node_cmd\n"
+            "node_auth.find_claude = lambda: sys.argv[1]\n"
+            "node_cmd._can_approve = lambda: True\n"
+            "row = node_cmd._claude_token_row(force=True)\n"
+            "print(f'ROW {row.status} {row.item}')\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child, str(fake_claude.path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        got: list[bytes] = []
+        reader = threading.Thread(
+            target=lambda: got.extend(iter(lambda: proc.stdout.read1(4096), b"")),
+            daemon=True,
+        )
+        reader.start()
+        try:
+            deadline = time.monotonic() + 60
+            # A Windows text-mode stdout writes the newline as CRLF.
+            while (PROMPT + "\n").encode() not in b"".join(got).replace(b"\r", b""):
+                assert proc.poll() is None, b"".join(got)
+                assert time.monotonic() < deadline, b"".join(got)
+                time.sleep(0.05)
+            assert proc.poll() is None
+            assert proc.stdin is not None
+            proc.stdin.write(b"CODE-9\n")
+            proc.stdin.close()
+            assert proc.wait(timeout=60) == 0, b"".join(got)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        reader.join(10)
+        text = b"".join(got).decode("utf-8", "replace")
+        assert "ROW did claude-auth" in text
+        assert "sk-ant" not in text
+        assert "DECOY" not in text
+        (call,) = fake_claude.calls()
+        assert call.stdin == b"CODE-9\n"
 
 
 class TestEnsure:

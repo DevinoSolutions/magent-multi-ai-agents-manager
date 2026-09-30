@@ -934,6 +934,8 @@ def _claude_token_row(*, force: bool = False) -> ScriptLine:
         stdin=_MINT_STDIN,
         force=force,
         before_mint=_say_approve,
+        # A pipe reader may show whole lines only: the paste prompt has none.
+        line_buffered=not sys.stdout.isatty(),
     )
     if got.token is None:
         return ScriptLine("warn", "claude-auth", got.reason)

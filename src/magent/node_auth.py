@@ -72,6 +72,11 @@ RENEW_BEFORE_S = 14 * 86400.0
 # setup-token waits on a human in a browser: generous, but never forever.
 MINT_TIMEOUT_S = 900.0
 REFRESH_COMMAND = "magent node auth refresh"
+# setup-token's own words where it waits for the code the browser shows.
+PASTE_PROMPT = "Paste code here if prompted >"
+# How long setup-token stays silent after an unfinished line before a line
+# reader is handed a newline: it is waiting on the person, not mid-write.
+QUIET_S = 0.25
 _READ_CHUNK = 4096
 
 # ANSI: CSI sequences (colours, cursor moves, erase), OSC (titles, links), and
@@ -508,20 +513,34 @@ def _pump(stream: object, chunks: queue.Queue[bytes | None]) -> None:
         chunks.put(None)
 
 
+def _timed_out(timeout_s: float) -> str:
+    return (
+        f"claude setup-token did not finish in {timeout_s:g}s -- in a terminal "
+        f"(not through a pipe) run: {REFRESH_COMMAND} -- approve in the browser; "
+        f'if it shows a code, paste it at "{PASTE_PROMPT}" and press Enter'
+    )
+
+
 def mint_token(
     *,
     out: Callable[[str], None],
     stdin: int | None = None,
-    timeout_s: float = MINT_TIMEOUT_S,
+    timeout_s: float | None = None,
+    line_buffered: bool = False,
 ) -> str:
     """Run ``claude setup-token`` once and return the token it printed.
 
     Its stdin is this terminal's (``stdin`` None: the paste-code fallback it
     offers must reach it), its stdout a pipe: ``out`` receives the UI up to
-    the token and nothing after it. The environment is ``claude_mint_env`` --
-    no API key, no auth token, no older OAuth token. MintError when claude is
-    missing, exits non-zero, runs past ``timeout_s`` (killed) or printed no
-    token."""
+    the token and nothing after it, as it arrives -- a prompt with no newline
+    after it included. ``line_buffered`` (``out`` ends in something that
+    shows whole lines only, e.g. a PowerShell pipeline) ends such a line once
+    setup-token has been quiet ``QUIET_S``: that prompt is waiting on the
+    person. The environment is ``claude_mint_env`` -- no API key, no auth
+    token, no older OAuth token. MintError when claude is missing, exits
+    non-zero, runs past ``timeout_s`` (default ``MINT_TIMEOUT_S``; killed) or
+    printed no token."""
+    timeout_s = MINT_TIMEOUT_S if timeout_s is None else timeout_s
     claude = find_claude()
     if claude is None:
         raise MintError("claude is not installed on this PC -- install Claude Code")
@@ -543,6 +562,7 @@ def mint_token(
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     forward = _Forwarder()
     seen: list[str] = []
+    open_line = False
     deadline = time.monotonic() + timeout_s
     try:
         while True:
@@ -552,10 +572,14 @@ def mint_token(
                 log.warning(
                     "claude setup-token ran past %gs and was stopped", timeout_s
                 )
-                raise MintError(f"claude setup-token did not finish in {timeout_s:g}s")
+                raise MintError(_timed_out(timeout_s))
             try:
-                data = chunks.get(timeout=min(left, 0.5))
+                data = chunks.get(timeout=min(left, QUIET_S))
             except queue.Empty:
+                if line_buffered and open_line:
+                    # Only a newline: what the forwarder holds stays held.
+                    out("\n")
+                    open_line = False
                 continue
             if data is None:
                 break
@@ -564,6 +588,7 @@ def mint_token(
             shown = forward.feed(text)
             if shown:
                 out(shown)
+                open_line = not shown.endswith("\n")
         tail = decoder.decode(b"", final=True)
         seen.append(tail)
         shown = forward.feed(tail) + forward.flush()
@@ -572,7 +597,7 @@ def mint_token(
         rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired as exc:
         proc.kill()
-        raise MintError(f"claude setup-token did not finish in {timeout_s:g}s") from exc
+        raise MintError(_timed_out(timeout_s)) from exc
     finally:
         # Only once the reader is done: closing a pipe another thread is
         # blocked reading waits for that read (on Windows a killed cmd.exe's
@@ -615,6 +640,7 @@ def ensure_token(
     stdin: int | None = None,
     force: bool = False,
     before_mint: Callable[[], None] | None = None,
+    line_buffered: bool = False,
 ) -> Ensured:
     """The stored token, minted first when there is none -- or it is due for
     renewal, or its file cannot be trusted, or ``force`` (``magent node auth
@@ -622,7 +648,8 @@ def ensure_token(
     (``interactive``). Never mints twice for one call; never raises. A mint
     that fails keeps the stored token, and says so in ``reason``.
     ``before_mint`` runs just before setup-token starts, and only then: the
-    caller's one prompt ("approve in the browser that just opened")."""
+    caller's one prompt ("approve in the browser that just opened");
+    ``line_buffered`` is ``mint_token``'s."""
     now = time.time() if now is None else now
     why = ""
     try:
@@ -647,9 +674,11 @@ def ensure_token(
     if before_mint is not None:
         before_mint()
     try:
-        token = mint_token(out=out, stdin=stdin)
+        token = mint_token(out=out, stdin=stdin, line_buffered=line_buffered)
         return Ensured(write_token(token, home=home, now=now), minted=True)
     except (MintError, ValueError, OSError, TokenFileError) as exc:
         if stored is not None:
             return Ensured(stored, reason=f"renewal failed: {exc}")
+        if REFRESH_COMMAND in str(exc):
+            return Ensured(None, reason=str(exc))
         return Ensured(None, reason=f"{exc} -- then run: {REFRESH_COMMAND}")
