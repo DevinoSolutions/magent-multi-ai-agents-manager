@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.20.0] - UNRELEASED
 
+### Fixed
+
+- **A psmux client that crashes while `magent up` checks for a session can no
+  longer get that session killed.** The bring-up read every non-zero
+  `has-session` exit code as "no such session", so a client that died
+  abnormally (Windows `0xC0000142`, an access violation, a signal) looked like
+  a missing session, and the bring-up cleared its socket and created it afresh.
+  Only exit code 1 now means absent. Any other code is reported as "could not
+  tell whether <name> is running" and the session is left alone, with the exit
+  code written to `launch.log`.
+
 ## [3.20.0rc2] - 2026-09-29
 
 ### Added

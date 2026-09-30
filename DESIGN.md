@@ -2137,8 +2137,11 @@ The total is bounded, not fast: about 30 + 30 s, plus per wave 60 + 10
 `absent` or `unknown`. `has_session` and `live_sessions` fold "never answered"
 into "not live". That is the right fold for a status table. It is the wrong
 fold for a bring-up, because there "not live" leads to kill-server and a fresh
-new-session. Only `absent` (has-session answered, non-zero) may lead to either.
-A probe that timed out, or could not even be spawned, is `unknown`. That window
+new-session. Only `absent` (has-session answered rc 1, tmux's "no such session"
+-- `psmux.HAS_SESSION_ABSENT_RC`) may lead to either. A probe that timed out,
+could not even be spawned, or died with any other code (0xC0000142
+STATUS_DLL_INIT_FAILED, an access violation, a signal, a usage error) is
+`unknown`: a crashed client has said nothing about its session. That window
 is refused with the reason "could not tell whether <name> is running". It gets
 no kill-server, no new-session and no send-keys.
 

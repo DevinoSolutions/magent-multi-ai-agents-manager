@@ -357,6 +357,36 @@ def live_sessions(
 # answering were FROZEN live agents, not dead ones.
 SessionState = Literal["live", "absent", "unknown"]
 
+# The ONE exit code ``has-session`` answers "no such session" with: tmux's own
+# (1), measured on psmux 3.3.x (``has-session -t <name>`` -> rc 1 after the
+# session or its server is gone; every fake in the suite exits 1 the same way).
+# Its other answer is 0. Anything else is not an answer about the session at
+# all: a client that died abnormally (STATUS_DLL_INIT_FAILED 0xC0000142, an
+# access violation, a signal), a usage error, a launcher that could not start
+# it.
+HAS_SESSION_ABSENT_RC = 1
+
+
+def session_state_from_rc(rc: int | None) -> SessionState:
+    """What one ``has-session -t`` client's exit code says about its session.
+
+    ``None`` (the client never answered) and every code that is neither
+    ``0`` nor ``HAS_SESSION_ABSENT_RC`` are ``unknown``: only a positive "no
+    such session" may lead the bring-up to kill the socket and create it afresh,
+    and a crashed client has said nothing about the session it was asked about
+    -- on the 2026-08-18 wedge the ones that did not answer were FROZEN live
+    agents. The code is compared as reported, so the unsigned NTSTATUS
+    (3221225794) and its signed twin (-1073741502) are both ``unknown``.
+    """
+    if rc is None:
+        return "unknown"
+    if rc == 0:
+        return "live"
+    if rc == HAS_SESSION_ABSENT_RC:
+        return "absent"
+    return "unknown"
+
+
 # How long a killed client gets to be collected. A kill cannot be refused
 # (TerminateProcess / SIGKILL), so this is only the OS's own teardown -- bounded
 # anyway, so the reap can never become the unbounded wait it exists to end.
@@ -409,9 +439,10 @@ def probe_sessions(
 
     The same ``has-session -t`` probe as ``has_session`` -- ``-t`` is
     load-bearing, see there -- fanned out and bounded by ``await_clients``. A
-    probe that times out, or that could not be spawned, is "unknown", never
-    "absent": only a positive answer that the session is not there may lead to
-    killing its socket and creating it afresh.
+    probe that times out, that could not be spawned, or that exited with
+    anything but 0 or ``HAS_SESSION_ABSENT_RC`` (a crashed client) is
+    "unknown", never "absent": only a positive answer that the session is not
+    there may lead to killing its socket and creating it afresh.
     """
     procs: list[subprocess.Popen[bytes] | None] = []
     for name in names:
@@ -428,7 +459,16 @@ def probe_sessions(
             procs.append(None)
     states: dict[str, SessionState] = {}
     for name, rc in zip(names, await_clients(procs, timeout), strict=True):
-        states[name] = "unknown" if rc is None else ("live" if rc == 0 else "absent")
+        states[name] = session_state_from_rc(rc)
+        if rc not in (None, 0, HAS_SESSION_ABSENT_RC):
+            get_logger("launch").warning(
+                "has-session -t %s exited %d (%#x), which is neither 'live' (0)"
+                " nor 'no such session' (%d): reading it as unknown, not absent",
+                name,
+                rc,
+                rc & 0xFFFFFFFF,
+                HAS_SESSION_ABSENT_RC,
+            )
     return states
 
 

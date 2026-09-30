@@ -158,6 +158,13 @@ put("calls", me, {{"pid": os.getpid(), "ppid": os.getppid(), "argv": argv}})
 rules = read(os.path.join(BASE, "rules.json"))
 if [verb, name] in rules["crash"]:
     raise RuntimeError("scripted crash: %s %s" % (verb, name))
+for rule in rules["exit"]:
+    # A client that dies with a scripted code and NO traceback: what a real
+    # psmux.exe does when Windows cannot initialize it (0xC0000142). Not a
+    # harness defect, so it is not routed through crashed().
+    if rule[:2] == [verb, name]:
+        # os._exit takes a C int: an NTSTATUS above 2**31 goes in as its signed twin.
+        os._exit(rule[2] - (1 << 32) if rule[2] > 0x7FFFFFFF else rule[2])
 
 
 def issued():
@@ -310,6 +317,7 @@ class _Fake:
         bare: tuple[str, ...] = (),
         late: tuple[str, ...] = (),
         crash: tuple[tuple[str, str], ...] = (),
+        exits: tuple[tuple[str, str, int], ...] = (),
     ) -> None:
         self.base = base
         self.bin_dir = base / "bin"
@@ -322,6 +330,7 @@ class _Fake:
                     "bare": list(bare),
                     "late": list(late),
                     "crash": [list(c) for c in crash],
+                    "exit": [list(e) for e in exits],
                 }
             ),
             encoding="utf-8",
@@ -380,8 +389,9 @@ class _Fake:
     def assert_never_crashed(self) -> None:
         """No fake raised anything it was not scripted to.
 
-        A crash exits non-zero, which a has-session caller reads as a real
-        "absent" -- a harness defect wearing a product answer. This is what
+        A crash a caller could read as an answer (an uncaught traceback exits
+        rc 1, which IS has-session's "absent") is a harness defect wearing a
+        product answer. This is what
         turns it back into a failure that says what happened.
         """
         crashes = self.take_crashes()
@@ -556,6 +566,21 @@ class TestTheDedupeProbeHasThreeAnswers:
         assert states == {"api": "live", "web": "unknown", "db": "absent"}
         fake.assert_no_client_left_behind(expect=1)
 
+    @pytest.mark.parametrize("rc", [2, _CRASH_RC, 194])
+    def test_a_client_that_died_abnormally_is_unknown_not_absent(self, fake_psmux, rc):
+        # Real processes, real exit codes. 194 is 0xC2, the low byte a POSIX
+        # process keeps of 0xC0000142; the Windows leg below sends the whole
+        # NTSTATUS. Neither is has-session's "no such session" (rc 1).
+        fake = fake_psmux(exits=(("has-session", "web", rc),), live=("api",))
+        states = _within(
+            _BUDGET_S,
+            fake,
+            lambda: psmux.probe_sessions(
+                ["api", "web", "db"], fake.path, timeout=_SHRUNK_S
+            ),
+        )
+        assert states == {"api": "live", "web": "unknown", "db": "absent"}
+
     def test_a_probe_that_cannot_even_start_is_unknown_not_absent(self, tmp_path):
         states = psmux.probe_sessions(
             ["api"], str(tmp_path / "no-such-psmux.exe"), timeout=_SHRUNK_S
@@ -602,8 +627,8 @@ class TestOneDeadlinePerFanOut:
 class TestACrashedFakeIsNeverAnAnswer:
     """The harness's own defects fail by name.
 
-    A fake that raises exits non-zero, and a non-zero has-session IS the
-    product's "absent" -- so an unguarded crash does not fail a pin, it hands
+    A fake that raises would exit rc 1 unguarded, and rc 1 IS has-session's
+    "absent" -- so an unguarded crash does not fail a pin, it hands
     the pin a wrong answer to fail on (the red main: one of ten hung clients
     hit a PermissionError reading a sibling's record, and read "absent").
     """
@@ -768,6 +793,25 @@ class TestTheBringUpNeverWaitsForever:
             assert fake.issued("send-keys", name), name
         fake.assert_no_client_left_behind(expect=1)
 
+    @pytest.mark.parametrize("rc", [_CRASH_RC, 0xC0000142, 0xC0000142 - (1 << 32)])
+    def test_a_client_that_crashed_is_left_alone_and_named(
+        self, fake_psmux, shrunk, rc
+    ):
+        # STATUS_DLL_INIT_FAILED, unsigned and signed, and an internal error:
+        # the client died without answering, which is not "no such session".
+        # The same safety property as a hung probe -- the session may be a live
+        # agent -- so it is never killed, never re-created, never typed into.
+        fake = fake_psmux(exits=(("has-session", "web", rc),))
+        refused = self._launch(fake, ["api", "web", "db"])
+
+        assert list(refused) == ["web"]
+        assert "could not tell whether web is running" in refused["web"]
+        assert fake.issued("kill-server", "web") == []
+        assert fake.issued("new-session", "web") == []
+        assert fake.issued("send-keys", "web") == []
+        for name in ("api", "db"):
+            assert fake.issued("new-session", name), name
+
     def test_an_unanswered_kill_server_is_never_created_on_top_of(
         self, fake_psmux, shrunk
     ):
@@ -820,6 +864,29 @@ class TestTheBringUpNeverWaitsForever:
         # Two: the dedupe probe, then the creation verify's probe of the name
         # it could not read.
         fake.assert_no_client_left_behind(expect=2)
+
+    def test_a_crashed_probe_is_never_repaired_by_the_verified_bring_up(
+        self, fake_psmux, shrunk
+    ):
+        # Through `launch_verified`: the creation verify counts the crashed
+        # name as MISSING and asks for a respawn, and the respawn goes back
+        # through the tri-state dedupe -- so the loop can never end in a
+        # kill-server on a session that only failed to ANSWER.
+        from magent.platform.windows import WindowsPlatform
+
+        fake = fake_psmux(exits=(("has-session", "web", 0xC0000142),))
+        failed = _within(
+            _BUDGET_S,
+            fake,
+            lambda: psmux.launch_verified(WindowsPlatform(), _windows(["api", "web"])),
+        )
+
+        assert list(failed) == ["web"]
+        assert "could not tell whether web is running" in failed["web"]
+        assert fake.issued("kill-server", "web") == []
+        assert fake.issued("new-session", "web") == []
+        assert fake.issued("send-keys", "web") == []
+        assert fake.issued("send-keys", "api")
 
     def test_a_session_created_after_its_wait_gave_up_stays_failed(
         self, fake_psmux, shrunk
