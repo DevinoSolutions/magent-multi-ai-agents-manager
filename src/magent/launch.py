@@ -97,6 +97,22 @@ SESSION0_SERVE_REFUSAL = (
     "needs for Alt+V. Run 'magent serve' on the host's own desktop, or set "
     "MAGENT_SESSION0_POLICY=allow for a headless host."
 )
+# The two other survivors a Session-0 magent could plant. Neither is a command
+# `magent attach` fires, so they are refused at their spawn seams (and `attention
+# -d`, a command shell like `serve --ensure`, hands off first).
+SESSION0_HOTKEY_REFUSAL = (
+    "refusing to start the Alt+V listener from a non-interactive logon session "
+    "(Session 0 / ssh): its keyboard hook would never see a key typed at this "
+    "host's desktop. Run 'magent serve' on the host's own desktop (it starts "
+    "the listener), or set MAGENT_SESSION0_POLICY=allow for a headless host."
+)
+SESSION0_ATTENTION_REFUSAL = (
+    "refusing to start the attention daemon from a non-interactive logon "
+    "session (Session 0 / ssh): it would badge windows on a desktop it cannot "
+    "see and revive the upload server out of this desktop's reach. Run "
+    "'magent attention -d' on the host's own desktop, or set "
+    "MAGENT_SESSION0_POLICY=allow for a headless host."
+)
 # The same refusal with a different cause, and worth its own sentence: the
 # policy DID ask for a hand-off and there is simply nowhere to hand off TO.
 # Telling that user to "run it on the desktop" would be advice they cannot
@@ -112,6 +128,7 @@ SESSION0_NO_DESKTOP = (
 # `serve --ensure` returns the moment a detached server answers.
 SESSION0_UP_TIMEOUT_S = 900.0
 SESSION0_SERVE_TIMEOUT_S = 60.0
+SESSION0_ATTENTION_TIMEOUT_S = 60.0
 
 
 def session0_disposition(plat: Platform) -> Literal["run", "handoff", "refuse"]:
@@ -154,17 +171,28 @@ def session0_refusal(plat: Platform, base: str = SESSION0_REFUSAL) -> str:
     return base
 
 
+def session0_block(base: str, plat: Platform | None = None) -> str | None:
+    """Why a daemon spawn seam must not spawn here, or None when it may run.
+
+    The question every daemon spawn seam asks (``base`` names what was
+    refused). A seam is not the command the user typed, so it can never hand
+    off -- only refuse, exactly like the psmux choke point. The wording falls
+    to ``SESSION0_NO_DESKTOP`` when there is no desktop to go to.
+    """
+    plat = plat or get_platform()
+    if session0_disposition(plat) == "run":
+        return None
+    return session0_refusal(plat, base)
+
+
 def session0_note() -> str | None:
-    """The one-line reason session creation is blocked here, or None.
+    """The one-line reason a spawn is blocked here, or None when it may run.
 
     What the "N session(s) failed to come up" printers add so a casualty list
     carries its cause. A user staring at 40 failed names must not have to find
     launch.log to learn that nothing was even attempted.
     """
-    plat = get_platform()
-    if session0_disposition(plat) == "run":
-        return None
-    return session0_refusal(plat)
+    return session0_block(SESSION0_REFUSAL)
 
 
 def report_bring_up_casualties(
@@ -285,7 +313,14 @@ def start_hotkey_listener(server_url: str, ssh_host: str | None = None) -> int |
     this exact target (see ``hotkey_restart_reason``); anything else is killed
     and respawned. Repeat calls with identical arguments are therefore a no-op,
     which matters because `magent attach` re-runs this on every attach.
+
+    Refused in a non-interactive logon session (Session 0), before anything
+    else: a keyboard hook there never sees a key typed at the desktop.
     """
+    refusal = session0_block(SESSION0_HOTKEY_REFUSAL)
+    if refusal:
+        get_logger("hotkey").warning("%s", refusal)
+        return None
     from magent.hotkey import (  # ImportError off-Windows (hotkey.py guards); must stay lazy
         listener_manifest,
         listener_pid,
@@ -432,6 +467,14 @@ def ensure_upload_server(port: int, config_path: str | None = None) -> bool:
     """
     if _probe_upload_port(port):
         return False
+    # The choke point for every serve spawner that does not hand off (--go,
+    # menu "u", and anything run over ssh): a Session-0 serve takes the port
+    # this host's desktop needs. Asked only once a spawn is due, so a live
+    # server costs no probe of the logon session.
+    refusal = session0_block(SESSION0_SERVE_REFUSAL)
+    if refusal:
+        get_logger("upload").warning("%s", refusal)
+        return False
     spawn_detached(upload_server_argv(port, config_path))
     return True
 
@@ -572,6 +615,12 @@ class UploadServerSupervisor:
             )
             return False
         self._last_spawn = now
+        refusal = session0_block(SESSION0_SERVE_REFUSAL)
+        if refusal:
+            # Stamped like a spawn so the refusal is logged once per cooldown,
+            # not once per poll; there is no child for _still_starting to time.
+            log.warning("upload supervisor: %s", refusal)
+            return False
         # ASCII only: this line goes to a rotating logfile that gets read back
         # through whatever the host console's code page happens to be.
         log.warning(
@@ -1167,7 +1216,15 @@ def _start_psmux_and_upload(
             f" {style('or', dim=True)} {style('magent sessions', fg='cyan')}"
         )
 
-        if config.settings.upload_server:
+        # The sessions above were refused at the psmux choke point in Session
+        # 0; the server and listener below would be refused at theirs, so say
+        # it once here instead of advertising a URL nothing will answer.
+        serve_refusal = config.settings.upload_server and session0_block(
+            SESSION0_SERVE_REFUSAL, plat
+        )
+        if serve_refusal:
+            click.echo(f"\n  {style(serve_refusal, dim=True)}")
+        elif config.settings.upload_server:
             port = config.settings.upload_port
             # Probe first, like every other spawner: this used to spawn a
             # serve on EVERY bring-up, and on a machine whose server was

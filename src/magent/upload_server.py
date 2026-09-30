@@ -1543,7 +1543,19 @@ def _supervise_hotkey(
         return
     # heavy subsystem: in-body per policy. launch owns the spawn recipe; this
     # module must not import the cli package (LS-A-001).
-    from magent.launch import ensure_hotkey_listener
+    from magent.launch import (
+        SESSION0_HOTKEY_REFUSAL,
+        ensure_hotkey_listener,
+        session0_block,
+    )
+
+    # A serve running in Session 0 (a foreground `magent serve` over ssh) would
+    # otherwise plant a detached listener there that outlives it -- and then
+    # retry the refusal every interval for the life of the server. Say it once.
+    refusal = session0_block(SESSION0_HOTKEY_REFUSAL)
+    if refusal:
+        log.warning("supervisor: %s", refusal)
+        return
 
     while True:
         try:

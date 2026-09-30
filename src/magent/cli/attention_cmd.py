@@ -313,6 +313,45 @@ def _setup_from_config(
     return engine, renderers, warnings, cfg
 
 
+def _handoff_daemon(config_path: str | None, interval: float | None) -> bool:
+    """Hand `attention -d` to the desktop, or refuse, per policy.
+
+    The same shape as `serve --ensure`'s gate (``cli/mobile._handoff_ensure``),
+    because it is the same kind of command: it plants a detached survivor. Run
+    over ssh on Windows that survivor lands in logon Session 0, badging windows
+    on a desktop it cannot see and reviving the upload server out of this
+    desktop's reach. True means this invocation is DONE (the desktop copy ran
+    and this process exits with its code, or the policy refused).
+    """
+    from magent.launch import (  # heavy subsystem: in-body per policy
+        SESSION0_ATTENTION_REFUSAL,
+        SESSION0_ATTENTION_TIMEOUT_S,
+        relay_handoff,
+        session0_disposition,
+        session0_refusal,
+    )
+    from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+    plat = get_platform()
+    disposition = session0_disposition(plat)
+    if disposition == "run":
+        return False
+    if disposition == "refuse":
+        reason = session0_refusal(plat, SESSION0_ATTENTION_REFUSAL)
+        click.echo(f"  {style('x', fg='red')} {reason}", err=True)
+        sys.exit(1)
+    argv = [sys.executable, "-m", "magent"]
+    if config_path:
+        argv += ["--config", str(config_path)]
+    argv += ["attention", "-d"]
+    if interval is not None:
+        argv += ["--interval", str(interval)]
+    rc = relay_handoff(plat, argv, timeout_s=SESSION0_ATTENTION_TIMEOUT_S)
+    if rc != 0:
+        sys.exit(rc)
+    return True
+
+
 @main.command("attention")
 @click.option("--daemon", "-d", "as_daemon", is_flag=True, help="Run detached")
 @click.option("--stop", "do_stop", is_flag=True, help="Stop the running daemon")
@@ -349,6 +388,8 @@ def attention_cmd(
     config_file = find_config(config_path)
 
     if as_daemon:
+        if _handoff_daemon(config_path, interval):
+            return
         try:
             with exclusive_lock("attention"):
                 existing = daemon_pid()
