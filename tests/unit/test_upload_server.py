@@ -908,6 +908,161 @@ class TestHealth:
         assert data["uptime_s"] >= 0
 
 
+class TestHealthSessionCountIsHonest:
+    """F4: a fresh serve answered ``session_count: 0`` until the first
+    ``/sessions`` request filled the cache -- a false zero for every /health
+    consumer. /health may never sweep (it is a liveness probe: cheap, never
+    blocked on psmux), so before the first sweep it says ``null`` (unknown),
+    and serve warms the cache on a background thread at startup so the unknown
+    is brief."""
+
+    @pytest.fixture(autouse=True)
+    def _server(self, tmp_path, monkeypatch):
+        import magent.upload_server as mod
+
+        self.mod = mod
+        monkeypatch.setattr(mod, "_UPLOAD_DIR", tmp_path / "uploads")
+        # A never-swept handler: exactly the state of a freshly started serve.
+        monkeypatch.setattr(UploadHandler, "cached_sessions", [])
+        monkeypatch.setattr(UploadHandler, "sessions_ts", 0)
+        monkeypatch.setattr(UploadHandler, "config_path", None)
+        monkeypatch.setattr(UploadHandler, "port", 8080)
+        monkeypatch.setattr(UploadHandler, "pid", 4321)
+        monkeypatch.setattr(UploadHandler, "started_at", time.time() - 5)
+        self.sweeps: list[str | None] = []
+        self.live = [
+            {"name": "marka", "session": "marka", "path": "INTERNAL/marka"},
+            {"name": "upup", "session": "upup", "path": "INTERNAL/upup"},
+        ]
+
+        def _discover(config_path):
+            self.sweeps.append(config_path)
+            return self.live
+
+        monkeypatch.setattr(mod, "_discover_sessions", _discover)
+
+        from http.server import HTTPServer
+
+        self.server = HTTPServer(("127.0.0.1", 0), UploadHandler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        yield
+        self.server.shutdown()
+
+    def _health(self) -> dict:
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        return json.loads(resp.read())
+
+    def test_a_never_swept_serve_says_unknown_not_zero(self):
+        data = self._health()
+
+        assert data["ok"] is True  # liveness is unaffected
+        assert data["session_count"] is None
+        assert data["sessions_age_s"] is None
+
+    def test_health_never_sweeps(self):
+        # Probed constantly; a psmux fan-out per probe would be the cost.
+        self._health()
+        self._health()
+
+        assert self.sweeps == []
+
+    def test_warming_makes_health_report_the_real_count(self):
+        self.mod._warm_sessions()
+
+        data = self._health()
+
+        assert data["session_count"] == 2
+        assert 0 <= data["sessions_age_s"] < 5
+        assert len(self.sweeps) == 1  # /health added none of its own
+
+    def test_a_real_empty_fleet_is_zero_not_unknown(self):
+        self.live = []
+        self.mod._warm_sessions()
+
+        assert self._health()["session_count"] == 0
+
+    def test_a_failed_warm_stays_unknown_and_never_raises(self, monkeypatch, caplog):
+        def _boom(config_path):
+            raise OSError("psmux exploded")
+
+        monkeypatch.setattr(self.mod, "_discover_sessions", _boom)
+
+        with caplog.at_level(logging.WARNING, logger="magent.upload"):
+            self.mod._warm_sessions()  # must not propagate: it runs on a daemon thread
+
+        assert self._health()["session_count"] is None
+        assert any("session cache" in r.getMessage() for r in caplog.records)
+
+    def test_health_answers_while_a_sweep_is_stuck_in_psmux(self, monkeypatch):
+        """The sweep holds the sessions lock for as long as psmux takes. /health
+        must not queue behind it."""
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow(config_path):
+            entered.set()
+            release.wait(10)
+            return self.live
+
+        monkeypatch.setattr(self.mod, "_discover_sessions", _slow)
+        warm = threading.Thread(target=self.mod._warm_sessions, daemon=True)
+        warm.start()
+        try:
+            assert entered.wait(5), "the warm-up never started its sweep"
+            started = time.monotonic()
+            data = self._health()
+            assert time.monotonic() - started < 2
+            assert data["session_count"] is None  # nothing landed yet
+        finally:
+            release.set()
+            warm.join(5)
+
+        assert self._health()["session_count"] == 2
+
+    def test_serve_warms_the_cache_at_startup(self, monkeypatch):
+        """End of the wiring: run_server really starts the warm-up."""
+        started: list[object] = []
+        real_thread = threading.Thread
+
+        class _Recording(real_thread):
+            def __init__(self, *args, target=None, **kwargs) -> None:
+                super().__init__(*args, target=target, **kwargs)
+                self.recorded_target = target
+
+            def start(self) -> None:
+                started.append(self.recorded_target)
+
+        monkeypatch.setattr(self.mod.threading, "Thread", _Recording)
+        monkeypatch.setattr(self.mod, "_bind_addresses", lambda _h: ["127.0.0.1"])
+
+        class _FakeServer:
+            def __init__(self, addr, _handler) -> None:
+                self.server_address = addr
+
+            def serve_forever(self) -> None:
+                raise KeyboardInterrupt
+
+            def shutdown(self) -> None:
+                return None
+
+            def server_close(self) -> None:
+                return None
+
+        monkeypatch.setattr(self.mod, "_NoFqdnHTTPServer", _FakeServer)
+        monkeypatch.setattr(
+            self.mod, "_pid_path", lambda port: Path(self.mod._UPLOAD_DIR) / "x.pid"
+        )
+
+        with pytest.raises(KeyboardInterrupt):
+            self.mod.run_server(port=0)
+
+        assert self.mod._warm_sessions in started
+
+
 class TestInSessionFeedback:
     """Upload progress is flashed into the magent:<project> psmux status line
     -- for the MOBILE page, which has no other screen in that window.

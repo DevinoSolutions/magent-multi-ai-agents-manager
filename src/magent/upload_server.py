@@ -984,7 +984,8 @@ class UploadHandler(BaseHTTPRequestHandler):
     pid: int | None = None
     started_at: float = 0.0
 
-    def _sessions(self) -> list[dict[str, object]]:
+    @staticmethod
+    def _sessions_snapshot() -> list[dict[str, object]]:
         now = time.time()
         with _sessions_lock:
             if now - UploadHandler.sessions_ts > 10:
@@ -993,6 +994,9 @@ class UploadHandler(BaseHTTPRequestHandler):
                 )
                 UploadHandler.sessions_ts = now
             return UploadHandler.cached_sessions
+
+    def _sessions(self) -> list[dict[str, object]]:
+        return self._sessions_snapshot()
 
     def _send_bytes(self, data: bytes, content_type: str, cache: bool = False) -> None:
         self.send_response(200)
@@ -1102,6 +1106,11 @@ class UploadHandler(BaseHTTPRequestHandler):
                 if UploadHandler.started_at
                 else 0.0
             )
+            # Lock-free and sweep-free on purpose: this is a liveness probe, and
+            # the sessions lock is held for as long as psmux takes to answer.
+            # `sessions_ts` is written AFTER the list, so a nonzero stamp means
+            # the list read below is a real sweep's result.
+            swept_at = UploadHandler.sessions_ts
             body = json.dumps(
                 {
                     "ok": True,
@@ -1109,8 +1118,15 @@ class UploadHandler(BaseHTTPRequestHandler):
                     "port": UploadHandler.port,
                     "pid": UploadHandler.pid,
                     "uptime_s": uptime,
-                    # P3-18: a COUNT, named distinctly from the /api/sessions LIST.
-                    "session_count": len(UploadHandler.cached_sessions),
+                    # P3-18: a COUNT, named distinctly from the /api/sessions
+                    # LIST. `null` = unknown (no sweep has landed yet), never a
+                    # false 0; `sessions_age_s` says how old a known count is.
+                    "session_count": (
+                        len(UploadHandler.cached_sessions) if swept_at else None
+                    ),
+                    "sessions_age_s": (
+                        max(0.0, time.time() - swept_at) if swept_at else None
+                    ),
                 }
             ).encode()
             self._send_bytes(body, "application/json")
@@ -1617,6 +1633,21 @@ def _serve_bind(server: ThreadingHTTPServer, log: logging.Logger) -> None:
         log.exception("upload server: bind %s stopped serving", server.server_address)
 
 
+def _warm_sessions() -> None:
+    """Fill ``UploadHandler.cached_sessions`` once, at startup, off-thread.
+
+    /health reports the cache and must never sweep psmux itself, so without
+    this a fresh serve had no count to report until the first ``/sessions``
+    request. Every failure is a log line: warming is an optimization of an
+    honest ``null``, never a reason for serve to fall over."""
+    try:
+        UploadHandler._sessions_snapshot()
+    except Exception:  # noqa: BLE001  # reason: a warm-up on a daemon thread must never kill serve; any discovery fault degrades to the honest null and a log line
+        get_logger("upload").warning(
+            "upload server: could not warm the session cache", exc_info=True
+        )
+
+
 def run_server(
     port: int = 8080, config_path: str | None = None, host: str | None = None
 ) -> None:
@@ -1685,6 +1716,11 @@ def run_server(
 
     for s in servers[1:]:
         threading.Thread(target=_serve_bind, args=(s, log), daemon=True).start()
+
+    # /health's session count comes from this cache; fill it now rather than
+    # when the first phone happens to load the page. Daemon: it must not hold
+    # the process open, and psmux may be slow.
+    threading.Thread(target=_warm_sessions, daemon=True).start()
 
     # Alt+V is only as alive as its listener, and nothing else in the product
     # ever re-checks it. Daemon thread: it must not hold the process open, and
