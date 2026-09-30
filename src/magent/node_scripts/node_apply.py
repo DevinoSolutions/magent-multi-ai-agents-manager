@@ -1690,6 +1690,70 @@ def run(*, work: Path, home: Path, path: str, token: str, force: bool) -> int:
     return 1 if "fail" in ctx.rows else 0
 
 
+def _home_or_above(folder: str, home: Path) -> bool:
+    """True when ``folder`` is ``home`` or a folder above it, by name or by
+    what either resolves to."""
+    for name, mine in (
+        (os.path.normpath(folder), os.path.normpath(str(home))),
+        (os.path.realpath(folder), os.path.realpath(str(home))),
+    ):
+        if Path(name) == Path(mine) or Path(name) in Path(mine).parents:
+            return True
+    return False
+
+
+def trust_folder(home: Path, root: str) -> int:
+    """Mark the project folder ``root`` trusted for Claude Code in ``home``'s
+    ~/.claude.json: Claude asks the first time it starts in a folder, and
+    its default answer exits -- nobody is at a node's pane to answer. Only
+    ``projects[root].hasTrustDialogAccepted`` changes, merged the way the
+    onboarding flag is (``_merge_into``); its physical name is trusted too
+    when it differs, since that is the agent's cwd. Claude counts a folder
+    trusted when any folder above it is, so ``home``, anything above it and
+    a relative name are refused. One row; 1 unless it did or skipped."""
+    ctx = Ctx(work=home, home=home, path="", token="", force=False, manifest={})
+    if not root or not os.path.isabs(root) or _home_or_above(root, home):
+        _row(ctx, "fail", "trust", f"{root!r} is not a project folder; not trusted")
+        return 1
+    folders = [os.path.normpath(root)]
+    real = os.path.realpath(root)
+    if real not in folders and not _home_or_above(real, home):
+        folders.append(real)
+    odd: list[bool] = []
+
+    def change(node: dict[str, object]) -> dict[str, object] | None:
+        projects = node.get("projects", {})
+        if not isinstance(projects, dict):
+            odd.append(True)
+            return None
+        want = dict(projects)
+        for folder in folders:
+            entry = want.get(folder, {})
+            entry = entry if isinstance(entry, dict) else {}
+            if entry.get("hasTrustDialogAccepted") is not True:
+                want[folder] = {**entry, "hasTrustDialogAccepted": True}
+        return None if want == projects else {**node, "projects": want}
+
+    shown = "~/.claude.json"
+    done = _merge_into(ctx, "trust", home / ".claude.json", shown, change)
+    if odd:
+        _row(ctx, "fail", "trust", f"projects in {shown} is not a JSON object")
+    elif done == "did":
+        _row(ctx, "did", "trust", f"{folders[0]} trusted in {shown}")
+    elif done == "skip":
+        _row(ctx, "skip", "trust", f"{folders[0]} already trusted")
+    return 0 if done in ("did", "skip") and not odd else 1
+
+
+def trust_main(argv: list[str]) -> int:
+    """bring_up.sh's entry: trust the one project folder in ``argv`` under
+    this user's home."""
+    parser = argparse.ArgumentParser(prog="node_apply trust")
+    parser.add_argument("root")
+    args = parser.parse_args(argv)
+    return trust_folder(Path.home(), args.root)
+
+
 def main(argv: list[str]) -> int:
     """provision.sh's entry: the gh token is the first stdin line, never an
     argument. Applies to this user's home."""

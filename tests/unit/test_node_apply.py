@@ -450,6 +450,132 @@ class TestNoFirstRunScreenStandsBeforeTheToken:
         assert "claude_onboarding" not in [line.item for line in _lines(capsys)]
 
 
+class TestTheProjectFolderIsTrusted:
+    """Claude Code asks whether to trust a folder the first time it starts
+    there, and its default answer exits: nobody is at a node's pane to
+    answer. bring_up.sh marks the project folder -- that folder only --
+    trusted in ~/.claude.json with the same merge provisioning uses."""
+
+    def _claude_json(self, box: Box) -> Path:
+        return box.home / ".claude.json"
+
+    def _root(self, box: Box) -> str:
+        return str(box.home / "magent" / "api")
+
+    def test_a_node_without_the_file_gets_the_folder_trusted(self, box, capsys):
+        root = self._root(box)
+        assert node_apply.trust_folder(box.home, root) == 0
+        assert _json(self._claude_json(box)) == {
+            "projects": {root: {"hasTrustDialogAccepted": True}}
+        }
+        if POSIX:
+            assert self._claude_json(box).stat().st_mode & 0o777 == 0o600
+        assert _status(_lines(capsys), "trust") == "did"
+
+    def test_every_other_key_stays(self, box):
+        root = self._root(box)
+        other = str(box.home / "elsewhere")
+        _put(
+            self._claude_json(box),
+            {
+                "hasCompletedOnboarding": True,
+                "numStartups": 3,
+                "projects": {
+                    other: {"hasTrustDialogAccepted": False, "history": ["a"]},
+                    root: {"allowedTools": ["Bash"], "history": ["b"]},
+                },
+            },
+        )
+        assert node_apply.trust_folder(box.home, root) == 0
+        assert _json(self._claude_json(box)) == {
+            "hasCompletedOnboarding": True,
+            "numStartups": 3,
+            "projects": {
+                other: {"hasTrustDialogAccepted": False, "history": ["a"]},
+                root: {
+                    "allowedTools": ["Bash"],
+                    "history": ["b"],
+                    "hasTrustDialogAccepted": True,
+                },
+            },
+        }
+
+    def test_trusted_already_is_a_skip_that_writes_nothing(self, box, capsys):
+        root = self._root(box)
+        _put(
+            self._claude_json(box),
+            {"projects": {root: {"hasTrustDialogAccepted": True}}},
+        )
+        before = self._claude_json(box).read_bytes()
+        assert node_apply.trust_folder(box.home, root) == 0
+        assert self._claude_json(box).read_bytes() == before
+        assert _status(_lines(capsys), "trust") == "skip"
+
+    def test_the_key_is_the_normalized_folder(self, box):
+        root = self._root(box)
+        node_apply.trust_folder(box.home, root + os.sep)
+        assert list(_json(self._claude_json(box))["projects"]) == [root]
+
+    @pytest.mark.parametrize("which", ["root", "home", "above home", "relative", ""])
+    def test_home_anything_above_it_or_a_relative_folder_is_refused(
+        self, box, capsys, which
+    ):
+        # Claude Code counts a folder trusted when any folder above it is, so
+        # trusting $HOME (or / or /home) would trust every folder under it.
+        folder = {
+            "root": os.path.abspath(os.sep),
+            "home": str(box.home),
+            "above home": str(box.home.parent),
+            "relative": "magent/api",
+            "": "",
+        }[which]
+        assert node_apply.trust_folder(box.home, folder) == 1
+        assert not self._claude_json(box).exists()
+        assert _status(_lines(capsys), "trust") == "fail"
+
+    def test_a_projects_value_that_is_not_an_object_is_left_alone(self, box, capsys):
+        _put(self._claude_json(box), {"projects": ["odd"]})
+        before = self._claude_json(box).read_bytes()
+        assert node_apply.trust_folder(box.home, self._root(box)) == 1
+        assert self._claude_json(box).read_bytes() == before
+        assert _status(_lines(capsys), "trust") == "fail"
+
+    def test_an_unreadable_file_is_left_alone(self, box, capsys):
+        self._claude_json(box).write_text("{torn", encoding="utf-8")
+        assert node_apply.trust_folder(box.home, self._root(box)) == 1
+        assert self._claude_json(box).read_text(encoding="utf-8") == "{torn"
+        assert _status(_lines(capsys), "trust") == "warn"
+
+    @pytest.mark.skipif(not POSIX, reason="a symlinked folder")
+    def test_a_linked_folder_is_trusted_by_both_names(self, box):
+        # The agent's cwd is the physical folder: the name Claude Code looks up.
+        real = box.root / "disk" / "api"
+        real.mkdir(parents=True)
+        (box.home / "magent").mkdir()
+        (box.home / "magent" / "api").symlink_to(real)
+        root = self._root(box)
+        node_apply.trust_folder(box.home, root)
+        projects = _json(self._claude_json(box))["projects"]
+        assert projects == {
+            root: {"hasTrustDialogAccepted": True},
+            str(real): {"hasTrustDialogAccepted": True},
+        }
+
+    def test_the_entry_point_trusts_under_this_users_home(self, monkeypatch, box):
+        monkeypatch.setattr(node_apply.Path, "home", classmethod(lambda cls: box.home))
+        root = self._root(box)
+        assert node_apply.trust_main([root]) == 0
+        assert _json(self._claude_json(box))["projects"][root] == {
+            "hasTrustDialogAccepted": True
+        }
+
+    def test_the_bring_up_script_runs_the_entry_point_before_the_session(self):
+        text = node_scripts.source("bring_up.sh")
+        assert "from node_apply import trust_main" in text
+        body = text.split("\nmain() {\n", 1)[1]
+        assert body.index("trust_folder ") < body.index("mux new-session")
+
+
 class TestThePayloadCarriesTheClaudeToken:
     def _members(self, payload: bytes) -> dict[str, tarfile.TarInfo]:
         with tarfile.open(

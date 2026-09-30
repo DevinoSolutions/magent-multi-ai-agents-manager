@@ -2851,7 +2851,12 @@ def bring_up(
     ValueError for a recipe that cannot be framed (NodeConfigError for a node
     folder that is not absolute); OSError for a push file that cannot be
     read. Every push-file refusal lands before any ssh."""
-    files = _files(recipe, memory=True)
+    # node_apply.py rides along for its trust_main: bring_up.sh marks the
+    # project folder trusted with it before the agent starts.
+    files = [
+        *_files(recipe, memory=True),
+        ("node_apply.py", node_scripts.source("node_apply.py").encode("utf-8")),
+    ]
     home = _remote_home(node)
     root = _node_path(recipe.remote_root, home)
     header = _header(recipe, allow_dirty=allow_dirty, home=home, resume_id=resume_id)

@@ -2924,6 +2924,16 @@ class TestThePayloadAndResultShapes:
         ]
         assert members["memory/sub/c.md"] == b"c\n"
 
+    def test_a_bring_up_carries_the_applier_that_trusts_the_folder(
+        self, node_home, tmp_path
+    ):
+        _answers(node_home)
+        remote_mux.bring_up(NODE, _recipe(tmp_path))
+        members = _members(node_home.calls()[1].stdin)
+        assert members["node_apply.py"] == node_scripts.source("node_apply.py").encode(
+            "utf-8"
+        )
+
     def test_attached_existing_is_true_only_for_json_true(self, node_home, tmp_path):
         _answers(node_home, {**_RESULT, "attached_existing": "false"})
         assert remote_mux.bring_up(NODE, _recipe(tmp_path)).attached_existing is False
@@ -3602,6 +3612,31 @@ class TestBringUpShOnARealShell:
             self._session(rig)
             == f"cwd={root}\nenv=LANG=C.UTF-8\ncmd=bash -lc {remote_mux.SESSION_AUTH_PRELUDE}exec claude\n"
         )
+
+    def test_a_first_bring_up_trusts_the_project_folder_only(self, rig):
+        # Claude Code's trust prompt defaults to "exit" and nobody is at a
+        # node's pane to answer it: the folder is trusted before the agent
+        # starts, and nothing else in ~/.claude.json changes.
+        claude_json = Path.home() / ".claude.json"
+        claude_json.write_text(
+            json.dumps({"numStartups": 7, "projects": {"/elsewhere": {"x": 1}}}),
+            encoding="utf-8",
+        )
+        remote_mux.bring_up(rig["node"], rig["recipe"])
+        assert json.loads(claude_json.read_text(encoding="utf-8")) == {
+            "numStartups": 7,
+            "projects": {
+                "/elsewhere": {"x": 1},
+                str(rig["root"]): {"hasTrustDialogAccepted": True},
+            },
+        }
+
+    def test_a_trust_that_cannot_be_written_still_starts_the_session(self, rig):
+        # Like the decoration: the prompt comes back, the session is not lost.
+        (Path.home() / ".claude.json").write_text("{torn", encoding="utf-8")
+        result = remote_mux.bring_up(rig["node"], rig["recipe"])
+        assert result.attached_existing is False
+        assert "cmd=" in self._session(rig)
 
     def test_the_session_keeps_the_users_umask(self, rig):
         # umask 077 guards the payload's secrets; the agent (and the tmux

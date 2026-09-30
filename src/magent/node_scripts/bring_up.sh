@@ -8,6 +8,7 @@
 #   decorate  tmux commands for the session's status line
 #   project/  files that ship beside the clone
 #   memory/   the project's Claude memory (seeded only if absent)
+#   node_apply.py  marks the project folder trusted (trust_folder)
 # Exit codes: 2 bad input, 3 dirty node tree, 4 tmux, 5 git or a write.
 # The last stdout line is ONE JSON object; remote_mux._parse_result reads it.
 # Its "dirty" holds a tree only where this run read it (never on an attach
@@ -253,6 +254,18 @@ seed_memory() {
   copy_tree "$src" "$dest"
 }
 
+# Claude Code asks whether to trust a folder the first time it starts there,
+# and its default answer exits: nobody is at a node's pane to answer. The
+# project folder -- that one, never $HOME or above it -- is marked trusted in
+# ~/.claude.json by the payload's node_apply.py (trust_main: the merge
+# provisioning writes the onboarding flag with). Like decorate it may fail
+# and the session still starts: the prompt is back, nothing is lost.
+# sys.path[0] is replaced, as provision.sh does: under -c it is the cwd.
+trust_folder() {
+  PYTHONIOENCODING=utf-8 python3 -B -s -c     'import sys; sys.path[0] = sys.argv[1]; from node_apply import trust_main; sys.exit(trust_main(sys.argv[2:]))'     "$1" "$2" </dev/null >&2 ||
+    echo "magent: could not mark $2 trusted for Claude Code; it will ask on first start" >&2
+}
+
 # mode, sid, root, allow and work are deliberately global: emit, update_repo
 # and the EXIT trap read them, and the trap runs after main has returned.
 main() {
@@ -324,6 +337,7 @@ main() {
   mkdir -p -- "$root" || die 5 "cannot create $root"
   ship_files "$unpacked/project" "$root"
   seed_memory "$unpacked/memory" "$HOME/.claude/projects/$enc/memory"
+  trust_folder "$unpacked" "$root"
   # Read after the ship: the trees the session starts on. --allow-dirty
   # checked nothing, so it reports nothing either way.
   # So a shipped file git does not ignore (.env) reads dirty: the fail-safe side.
