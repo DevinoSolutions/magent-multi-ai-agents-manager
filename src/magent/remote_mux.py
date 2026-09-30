@@ -15,8 +15,8 @@ local git reads a bring-up needs. Every function returns data or raises
 - ``BatchMode=yes`` everywhere: a password prompt nobody can answer is a hang.
 
 A leaf: never imports ``magent.cli`` (LS-A-001); its magent imports are the
-leaves ``attach_client``, ``env``, ``log``, ``node_scripts``, ``nodes``,
-``psmux`` and ``sessions``.
+leaves ``attach_client``, ``env``, ``log``, ``node_auth``, ``node_scripts``,
+``nodes``, ``psmux`` and ``sessions``.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from magent import json_depth, node_scripts, nodes, psmux
+from magent import json_depth, node_auth, node_scripts, nodes, psmux
 
 # find_ssh is bound by value, not read off attach_client at call time: the
 # conftest guard answers None for attach_client.find_ssh, and this module's own
@@ -1085,25 +1085,33 @@ def build_payload(
     gh_token: str | None,
     gh_login: str | None,
     state_hook: str,
+    claude_token: str | None = None,
 ) -> bytes:
     """What follows the sentinel on provision.sh's stdin: the gh token (or an
     empty line) and a gzip tar of the user scope + manifest. Deterministic --
-    identical input, identical bytes. The token is in the first line ONLY.
+    identical input, identical bytes. The gh token is in the first line ONLY;
+    the Claude subscription token (``node_auth``), when there is one, is the
+    owner-only ``claude-oauth-token`` member and nowhere else -- the manifest
+    carries its digest, never the token.
 
-    It owns its framing: ValueError for a token outside
-    ``GH_TOKEN_PATTERN``, for a token without a login, and for a skill path
-    that could name a member outside ``skills/``. No message quotes the
-    token."""
+    It owns its framing: ValueError for a gh token outside
+    ``GH_TOKEN_PATTERN``, for a gh token without a login, for a Claude token
+    that is not a subscription token (an API key never ships), and for a
+    skill path that could name a member outside ``skills/``. No message
+    quotes a token."""
     if gh_token:
         if not GH_TOKEN_PATTERN.fullmatch(gh_token):
             raise ValueError("gh token has characters the payload cannot frame")
         if gh_login is None:
             raise ValueError("gh token without a gh login: pass both or neither")
+    if claude_token and not node_auth.TOKEN_RE.fullmatch(claude_token):
+        raise ValueError("the Claude token is not a subscription token")
     for f in scope.skills:
         _check_skill_path(f.path)
     entries = state_hook_entries()
     digests = scope.digests()
     digests["gh"] = _sha(f"{gh_login}\n{gh_token}") if gh_token else ""
+    digests["claude_auth"] = _sha(f"claude\n{claude_token}") if claude_token else ""
     digests["state_hook"] = _sha(state_hook + _canonical(entries))
     manifest = {
         "version": PAYLOAD_VERSION,
@@ -1132,6 +1140,10 @@ def build_payload(
     if "settings" not in scope.unread:
         members.append(
             ("settings.json", _canonical(scope.settings).encode("utf-8"), 0o600)
+        )
+    if claude_token:
+        members.append(
+            ("claude-oauth-token", (claude_token + "\n").encode("utf-8"), 0o600)
         )
     members += [
         (f"skills/{f.path}", f.data, 0o700 if f.executable else 0o600)
@@ -1239,6 +1251,8 @@ def provision(
     # refused. After the programs rule: a server it drops takes its text too.
     user_scope = without_unsendable_items(user_scope)
     login, token, gh_rows = _gh_to_share()
+    claude_token, claude_rows = _claude_to_share()
+    gh_rows = (*gh_rows, *claude_rows)
     notes = tuple(ScriptLine("skip", "scope", note) for note in user_scope.notes)
     try:
         payload = build_payload(
@@ -1246,6 +1260,7 @@ def provision(
             gh_token=token,
             gh_login=login,
             state_hook=node_scripts.script("state_hook"),
+            claude_token=claude_token,
         )
     except ValueError as exc:
         # The last line of defence: a refused payload fails this node's
@@ -1323,6 +1338,39 @@ def _gh_to_share() -> tuple[str | None, str | None, tuple[ScriptLine, ...]]:
     return _gh_not_shared(token)
 
 
+def _claude_to_share() -> tuple[str | None, tuple[ScriptLine, ...]]:
+    """(token, rows) for ``provision``: this PC's stored Claude subscription
+    token (``node_auth``), or None. None and no row when there is no token
+    at all -- the node's own ``claude_auth`` row names the repair; None and a
+    ``warn`` row when the file cannot be trusted or the token has expired. It
+    never mints (that is ``magent node setup``'s / ``node auth refresh``'s
+    one interactive step), and a row never quotes the token or the path."""
+    try:
+        stored = node_auth.read_token()
+    except node_auth.TokenFileError as exc:
+        get_logger("nodes").warning("claude token not shared: %s", exc)
+        return None, (
+            ScriptLine(
+                "warn",
+                "claude-auth",
+                "not shared -- this PC's Claude token file cannot be trusted; "
+                f"run: {node_auth.REFRESH_COMMAND}",
+            ),
+        )
+    if stored is None:
+        return None, ()
+    if time.time() >= stored.expires_at:
+        return None, (
+            ScriptLine(
+                "warn",
+                "claude-auth",
+                "not shared -- this PC's Claude token has expired; "
+                f"run: {node_auth.REFRESH_COMMAND}",
+            ),
+        )
+    return stored.token, ()
+
+
 def _gh_not_shared(
     refusal: GhUnavailable,
 ) -> tuple[None, None, tuple[ScriptLine, ...]]:
@@ -1386,46 +1434,47 @@ SSH_KEY_SCOPES = frozenset({"admin:public_key", "write:public_key"})
 SSH_KEY_TYPE_PREFIXES = ("ssh-", "ecdsa-", "sk-")
 
 
+KEY_NOT_NEEDED = "not needed: git uses the gh login"
+
+
+def _key_skipped(reason: str) -> ScriptLine:
+    return ScriptLine("skip", "github-key", f"{KEY_NOT_NEEDED} ({reason})")
+
+
 def register_ssh_key(pubkey: str, *, title: str) -> ScriptLine:
     """Add a node's public key to this PC's GitHub account (gh, authentication
     key), once: a key already on the account is a skip. One ``github-key``
-    row; never raises. The key is public, but it rides stdin anyway."""
+    row; never raises. The key is public, but it rides stdin anyway.
+
+    OPTIONAL: git on the node reaches github.com over https with the shared
+    gh login (node_apply's git step), so the key is only tried when this PC's
+    gh can already add one -- never a new scope, never a step for the user.
+    Every reason not to try is a ``skip`` saying so; an add that was tried
+    and did not land is a ``warn``. Never a ``fail``."""
     account = local_gh_account()
     if isinstance(account, GhUnavailable):
         _log_gh_refusal(account, "github-key not registered")
-        # No gh at all keeps the one wording `node setup` has always printed
-        # (and pins); every other reason names its own repair.
-        detail = (
-            "gh is not logged in on this PC: gh auth login"
+        reason = (
+            "gh is not logged in on this PC"
             if account.reason == "missing"
             else account.hint
         )
-        return ScriptLine("fail", "github-key", detail)
+        return _key_skipped(reason)
     if not account.scopes:
         # gh prints no scopes for a token it did not mint (GH_TOKEN, a
-        # fine-grained PAT); `gh auth refresh` cannot widen those.
-        return ScriptLine(
-            "fail",
-            "github-key",
-            (
-                "gh reports no token scopes (a GH_TOKEN/fine-grained token?): "
-                "use a classic token with admin:public_key, or gh auth login"
-            ),
+        # fine-grained PAT).
+        return _key_skipped(
+            "gh reports no token scopes (a GH_TOKEN/fine-grained token?)"
         )
     if not account.scopes & SSH_KEY_SCOPES:
-        return ScriptLine(
-            "fail",
-            "github-key",
-            (
-                f"this PC's gh login ({account.login}) cannot add ssh keys: "
-                "gh auth refresh -h github.com -s admin:public_key"
-            ),
+        return _key_skipped(
+            f"this PC's gh login ({account.login}) has no admin:public_key scope"
         )
     # A public key line opens with its type; anything else (a PEM private key
     # pasted by mistake) never leaves this PC.
     parts = pubkey.split()
     if len(parts) < 2 or not parts[0].startswith(SSH_KEY_TYPE_PREFIXES):
-        return ScriptLine("fail", "github-key", "not an ssh public key line")
+        return ScriptLine("warn", "github-key", "not an ssh public key line")
     listed = _gh(["api", "--paginate", "user/keys", "--jq", ".[].key"])
     if (
         listed is not None
@@ -1442,7 +1491,7 @@ def register_ssh_key(pubkey: str, *, title: str) -> ScriptLine:
     if added is None:
         # A timed-out add may still have landed (RemoteError's rc None).
         return ScriptLine(
-            "fail",
+            "warn",
             "github-key",
             "gh ssh-key add did not finish (spawn failure or timeout); rerun to check",
         )
@@ -1452,7 +1501,7 @@ def register_ssh_key(pubkey: str, *, title: str) -> ScriptLine:
         refusal = _gh_refusal(added)
         _log_gh_refusal(refusal, "github-key not registered (ssh-key add)")
         shown = "see the nodes log" if refusal.reason == "failed" else refusal.hint
-        return ScriptLine("fail", "github-key", f"gh ssh-key add failed; {shown}")
+        return ScriptLine("warn", "github-key", f"gh ssh-key add failed; {shown}")
     # gh de-duplicates too, and says so on stderr with exit 0: when our own
     # listing failed, that is the only word that the key was already there.
     if "already exists" in added.stderr.decode("utf-8", "replace"):
@@ -1464,15 +1513,17 @@ def register_ssh_key(pubkey: str, *, title: str) -> ScriptLine:
     )
 
 
-# doctor.sh bounds every probe (claude 8s, github 12s, tmux 4s, df 4s, and
-# 4s for each of its five version reads, each plus a 2s kill grace): 66s if
-# all of them hang at once, plus the ssh connect. 60s could not hold that.
-DOCTOR_TIMEOUT_S = 90.0
+# doctor.sh bounds every probe (claude auth status 8s, the Anthropic liveness
+# call 12s, git credential fill 6s, the GitHub API call 12s, tmux 4s, df 4s,
+# and 4s for each of its five version reads, each plus a 2s kill grace): 88s
+# if all of them hang at once, plus the ssh connect. 90s could not hold that.
+DOCTOR_TIMEOUT_S = 120.0
 
 
 def doctor(node: Node, *, timeout_s: float) -> ProvisionReport:
-    """doctor.sh's rows for ``node``. The script is read-only apart from
-    known_hosts TOFU (its github.com probe) and exits 0 whatever it finds;
+    """doctor.sh's rows for ``node``. The script is read-only (the Claude
+    token and git's github.com credential reach curl on stdin, never an argv
+    or a row) and exits 0 whatever it finds;
     ssh's own failure (255) raises, and an unreachable node is the caller's
     row to print. The tmux socket is not an argument here: run_script passes
     ``SOCKET`` first on every call (DECISION-26 ii)."""
@@ -2493,11 +2544,29 @@ def _node_path(path: str, home: str) -> str:
     return expanded
 
 
+# What every node session runs before its agent (``_login_argv``, the ONE
+# seam): the API-key variables the login shell may carry are dropped -- any of
+# them outranks a subscription token in Claude Code, and a node never runs on
+# an API key -- and the node's subscription token, the file node_apply installs
+# (node_apply.CLAUDE_TOKEN_FILE, pinned by test), becomes
+# CLAUDE_CODE_OAUTH_TOKEN. The token is read by the shell itself, so it is
+# never in an argv or a header token. No file: no token, not even an
+# inherited one -- claude falls back to the node's own login, if it has one,
+# and ``magent node doctor``'s claude-auth check names the repair.
+SESSION_AUTH_PRELUDE = (
+    "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; "
+    'if [ -r "$HOME/.magent/claude-oauth-token" ]; then '
+    'IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < "$HOME/.magent/claude-oauth-token"; '
+    'if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then export CLAUDE_CODE_OAUTH_TOKEN; '
+    "else unset CLAUDE_CODE_OAUTH_TOKEN; fi; fi; "
+)
+
+
 def _login_argv(cmd: str) -> list[str]:
     """``cmd`` run by the node user's LOGIN bash (so ~/.profile's PATH, where
-    ``claude`` is usually installed, applies) and exec'd, so the agent IS the
-    pane's process. Empty for no command."""
-    return ["bash", "-lc", f"exec {cmd}"] if cmd else []
+    ``claude`` is usually installed, applies) after ``SESSION_AUTH_PRELUDE``,
+    and exec'd, so the agent IS the pane's process. Empty for no command."""
+    return ["bash", "-lc", f"{SESSION_AUTH_PRELUDE}exec {cmd}"] if cmd else []
 
 
 def _start_argvs(recipe: Recipe, resume_id: str | None) -> tuple[list[str], list[str]]:

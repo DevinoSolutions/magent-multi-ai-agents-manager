@@ -28,7 +28,10 @@ to the umask, and never inherited from a stale temp file): the digest store
 and every JSON file 0600, the state hook 0700, a directory it creates 0700.
 The gh token is never written anywhere by this module and never printed: it
 goes to ``gh auth login --with-token`` on stdin, and ``_row`` masks it out of
-any detail (a tool's stderr included).
+any detail (a tool's stderr included). The Claude subscription token (the
+payload's ``claude-oauth-token`` member) is written to exactly one file,
+``CLAUDE_TOKEN_FILE`` (0600), and masked out of every row the same way; the
+node's own claude login is never touched.
 """
 
 from __future__ import annotations
@@ -70,6 +73,19 @@ TOOL_TIMEOUT_S = 120
 _CLEAN = frozenset({"ok", "did", "skip", "drop"})
 # What a detail shows in place of the gh token, should a tool ever echo it.
 _MASK = "[gh-token]"
+# The Claude subscription token (the PC's ``claude setup-token``), under
+# $HOME: remote_mux.SESSION_AUTH_PRELUDE reads it into
+# CLAUDE_CODE_OAUTH_TOKEN as each session starts (pinned by test).
+CLAUDE_TOKEN_FILE = ".magent/claude-oauth-token"
+# A copy of node_auth.TOKEN_RE (pinned equal by tests/unit/test_node_apply.py):
+# a subscription OAuth token, never an API key.
+_CLAUDE_TOKEN = re.compile(r"sk-ant-oat[A-Za-z0-9_-]{16,512}")
+_CLAUDE_MASK = "[claude-token]"
+# git fetches github.com over https, where gh is its credential helper: both
+# ssh spellings of a github.com remote are rewritten to it.
+_INSTEAD_OF = "url.https://github.com/.insteadOf"
+_SSH_FORMS = ("git@github.com:", "ssh://git@github.com/")
+_GH_HELPER = "credential.https://github.com.helper"
 # gh prefers any of these over the login it is told to store, and
 # `gh auth login --with-token` refuses while one is set: never hand them on.
 _GH_TOKEN_VARS = frozenset(
@@ -127,6 +143,9 @@ class Ctx:
     # Set once the PC stopped reading (it gave up and its ssh closed the
     # pipe): later rows are dropped, and every step still runs.
     quiet: bool = False
+    # The payload's claude-oauth-token member as read ("" when absent), valid
+    # or not: masked out of every row either way.
+    claude_token: str = ""
 
 
 def _say(line: str) -> bool:
@@ -159,17 +178,26 @@ def _printable(line: str) -> str:
     return line.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def _mask(ctx: Ctx, text: str) -> str:
+    """``text`` with the gh token and the Claude token masked. An empty token
+    masks nothing (``str.replace`` with an empty needle would insert the mask
+    between every character)."""
+    if ctx.token:
+        text = text.replace(ctx.token, _MASK)
+    if ctx.claude_token:
+        text = text.replace(ctx.claude_token, _CLAUDE_MASK)
+    return text
+
+
 def _row(ctx: Ctx, status: str, item: str, detail: str = "") -> None:
     """One status<TAB>item<TAB>detail line; the detail is flattened onto it,
-    and the gh token and any URL's userinfo and query are masked out of it --
+    and both tokens and any URL's userinfo and query are masked out of it --
     the backstop. The row itself is never cut, so a repair hint after a tool's
     output always survives: only the tool's fragment is cut, by ``_last``,
     which masks both itself before it cuts -- so no cut can split a secret
     before a mask sees it. Every row goes through ``_printable`` here, so no
     name a row carries -- off a disk or out of the payload -- can fail it."""
-    if ctx.token:
-        detail = detail.replace(ctx.token, _MASK)
-    detail = _unauth(detail)
+    detail = _unauth(_mask(ctx, detail))
     ctx.rows.append(status)
     if not ctx.quiet:
         line = f"{status}\t{item}\t{' '.join(detail.split())}\n"
@@ -534,13 +562,10 @@ def _last(ctx: Ctx, text: str) -> str:
     child a later step starts (``claude plugin marketplace add`` cloning a
     private repo) can hold the token too. Masking before the cut means a
     token straddling char 200 can never leave a prefix ``_row``'s backstop
-    would not recognize. An empty token masks nothing (``str.replace`` with
-    an empty needle would insert the mask between every character). A URL's
-    userinfo and query are masked before the cut for the same reason: a cut
-    that drops the "@" or the "?" leaves nothing ``_unauth`` matches."""
-    if ctx.token:
-        text = text.replace(ctx.token, _MASK)
-    lines = _unauth(text).strip().splitlines()
+    would not recognize; the Claude token is masked the same way (``_mask``).
+    A URL's userinfo and query are masked before the cut for the same reason:
+    a cut that drops the "@" or the "?" leaves nothing ``_unauth`` matches."""
+    lines = _unauth(_mask(ctx, text)).strip().splitlines()
     return lines[-1][:200] if lines else "no output"
 
 
@@ -759,6 +784,123 @@ def _step_gh(ctx: Ctx) -> None:
         else:
             _row(ctx, "did", "gh", f"logged in as {login}")
     _remember(ctx, "gh", want, mark)
+
+
+def _step_git(ctx: Ctx) -> None:
+    """Make git reach github.com with the shared gh login: gh stays its
+    github.com credential helper (put back when it went missing), and an ssh
+    remote -- git@github.com:o/r or ssh://git@github.com/o/r -- is fetched
+    over https instead, so no node key has to be on the GitHub account. It
+    keeps no digest: git's own config is read every run, and what is already
+    there is a skip. Without a shared login git's config is left alone."""
+    if not ctx.token or not isinstance(ctx.manifest.get("gh_login"), str):
+        _row(ctx, "skip", "git", "no gh login shared; git's config left alone")
+        return
+    git = _which(ctx, "git")
+    if git is None:
+        _row(
+            ctx,
+            "warn",
+            "git",
+            "git is not installed on this node -- run: magent node setup",
+        )
+        return
+    env = _gh_env()
+    done: list[str] = []
+    helpers = _tool([git, "config", "--global", "--get-all", _GH_HELPER], env=env)
+    if "auth git-credential" not in helpers.stdout:
+        gh = _which(ctx, "gh")
+        fixed = _tool([gh, "auth", "setup-git"], env=env) if gh else None
+        if fixed is None or fixed.returncode != 0:
+            why = _last(ctx, fixed.stderr) if fixed is not None else "no gh"
+            _row(
+                ctx,
+                "warn",
+                "git",
+                f"git does not use the gh login for github.com ({why}) -- "
+                "run: magent node setup",
+            )
+            return
+        done.append("gh credential helper")
+    have = _tool([git, "config", "--global", "--get-all", _INSTEAD_OF], env=env)
+    present = set(have.stdout.split()) if have.returncode == 0 else set()
+    missing = [form for form in _SSH_FORMS if form not in present]
+    for form in missing:
+        added = _tool([git, "config", "--global", "--add", _INSTEAD_OF, form], env=env)
+        if added.returncode != 0:
+            # The form is not named: _row's userinfo mask would garble it.
+            _row(
+                ctx,
+                "warn",
+                "git",
+                "could not point github.com ssh remotes at https: "
+                f"{_last(ctx, added.stderr)}",
+            )
+            return
+    if missing:
+        done.append("ssh remotes -> https")
+    shown = "github.com over https with the gh login"
+    if done:
+        _row(ctx, "did", "git", f"{shown} (set: {', '.join(done)})")
+    else:
+        _row(ctx, "skip", "git", shown)
+
+
+def _token_in_place(path: Path, data: bytes) -> bool:
+    """True when ``path`` is a plain file (not a link) holding ``data``, and
+    -- where there are owners -- only this user's, mode 600."""
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and (
+        st.st_mode & 0o777 != 0o600 or st.st_uid != os.getuid()
+    ):
+        return False
+    try:
+        return path.read_bytes() == data
+    except OSError:
+        return False
+
+
+def _step_claude_auth(ctx: Ctx) -> None:
+    """Install this PC's Claude subscription token (``claude setup-token``'s
+    OAuth token, never an API key) owner-only at ``CLAUDE_TOKEN_FILE``, where
+    each node session's prelude reads it. The node's claude login
+    (~/.claude/.credentials.json) is never touched. No token in the payload
+    leaves the node's file alone and names the PC-side repair."""
+    if not ctx.claude_token:
+        _row(
+            ctx,
+            "warn",
+            "claude_auth",
+            "this PC has no Claude subscription token to share -- "
+            "on the PC run: magent node auth refresh",
+        )
+        ctx.store.pop("claude_auth", None)
+        return
+    if not _CLAUDE_TOKEN.fullmatch(ctx.claude_token):
+        _row(
+            ctx,
+            "fail",
+            "claude_auth",
+            "the payload's Claude token is not a subscription token; nothing "
+            "written -- on the PC run: magent node auth refresh",
+        )
+        ctx.store.pop("claude_auth", None)
+        return
+    target = ctx.home / CLAUDE_TOKEN_FILE
+    data = (ctx.claude_token + "\n").encode("utf-8")
+    want = _digest(ctx, "claude_auth")
+    if _unchanged(ctx, "claude_auth", want) and _token_in_place(target, data):
+        _row(ctx, "skip", "claude_auth", "~/" + CLAUDE_TOKEN_FILE)
+        return
+    mark = len(ctx.rows)
+    _install(target, data, 0o600)
+    _row(ctx, "did", "claude_auth", "~/" + CLAUDE_TOKEN_FILE)
+    _remember(ctx, "claude_auth", want, mark)
 
 
 def _step_state_hook(ctx: Ctx) -> None:
@@ -1394,10 +1536,13 @@ def _step_plugins(ctx: Ctx) -> None:
     _remember(ctx, "plugins", want, mark)
 
 
-# In order: the settings wire hooks to the installed script, and the MCP OAuth
-# entries follow the servers the node ends up with.
+# In order: git's credential helper is gh's once gh is logged in, the settings
+# wire hooks to the installed script, and the MCP OAuth entries follow the
+# servers the node ends up with.
 STEPS: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
     ("gh", _step_gh),
+    ("git", _step_git),
+    ("claude_auth", _step_claude_auth),
     ("state_hook", _step_state_hook),
     ("settings", _step_settings),
     ("mcp", _step_mcp),
@@ -1411,6 +1556,7 @@ STEPS: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
 # it by tests/unit/test_node_apply.py); everything else lives under skills/.
 PAYLOAD_FILES = frozenset(
     {
+        "claude-oauth-token",
         "manifest.json",
         "mcp_oauth.json",
         "mcp_servers.json",
@@ -1454,6 +1600,14 @@ def _off_contract(work: Path) -> str | None:
     return None
 
 
+def _claude_member(work: Path) -> str:
+    """The payload's Claude token member, stripped; "" when there is none."""
+    try:
+        return (work / "claude-oauth-token").read_text("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
 def run(*, work: Path, home: Path, path: str, token: str, force: bool) -> int:
     """Apply the payload unpacked in ``work`` to ``home``. 1 when any step
     failed, else 0. A payload build_payload could not have made
@@ -1485,6 +1639,7 @@ def run(*, work: Path, home: Path, path: str, token: str, force: bool) -> int:
         manifest=manifest,
         store=dict(digests) if isinstance(digests, dict) else {},
         shipped=dict(shipped) if isinstance(shipped, dict) else {},
+        claude_token=_claude_member(work),
     )
     try:
         for name, step in STEPS:

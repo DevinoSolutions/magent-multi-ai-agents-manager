@@ -26,13 +26,19 @@ from pathlib import Path
 
 import pytest
 
-from magent import cli, json_depth, log, node_scripts, nodes, remote_mux
+from magent import cli, json_depth, log, node_auth, node_scripts, nodes, remote_mux
 from magent.cli import hooks_cmd
 from magent.config import MagentConfig
 from magent.node_scripts import node_apply
 from magent.nodes import Node, UserScope
 from magent.remote_mux import ProvisionReport, RemoteError, ScriptLine
-from tests.unit._fake_ssh import FakeCall, FakeSsh, gh_auth_status, make_fake_ssh
+from tests.unit._fake_ssh import (
+    FakeCall,
+    FakeSsh,
+    env_sha256,
+    gh_auth_status,
+    make_fake_ssh,
+)
 
 
 class TestTheNodeStateHookIsWiredLikeThisPcs:
@@ -3890,7 +3896,12 @@ class TestThePayload:
         _, _, data = _unpack(_payload(scope))
         manifest = json.loads(data["manifest.json"])
         assert manifest["version"] == remote_mux.PAYLOAD_VERSION
-        assert set(manifest["digests"]) == {*scope.digests(), "gh", "state_hook"}
+        assert set(manifest["digests"]) == {
+            *scope.digests(),
+            "gh",
+            "claude_auth",
+            "state_hook",
+        }
         assert manifest["plugins"] == ["p@mkt"]
         assert manifest["marketplaces"] == {"mkt": "owner/mkt"}
         assert manifest["gh_login"] == "demo"
@@ -7225,6 +7236,14 @@ ADD_FAILED_ROW = "gh ssh-key add failed; see the nodes log"
 ADD_LOGGED = "github-key not registered (ssh-key add): this PC's gh gave"
 
 
+def _not_needed(reason: str) -> ScriptLine:
+    """register_ssh_key's row when no key is attempted: git on the node uses
+    the shared gh login, so the key is optional and its absence no failure."""
+    return ScriptLine(
+        "skip", "github-key", f"not needed: git uses the gh login ({reason})"
+    )
+
+
 def _on_screen(lines: tuple[ScriptLine, ...]) -> str:
     return "\n".join(f"{x.status}\t{x.item}\t{x.detail}" for x in lines)
 
@@ -7269,13 +7288,9 @@ class TestGhsOwnWordsStayOffTheScreen:
             ),
         )
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine(
-            "fail",
-            "github-key",
-            (
-                "this PC's gh could not verify its github.com login (demo): "
-                "check this PC's network, then retry"
-            ),
+        assert row == _not_needed(
+            "this PC's gh could not verify its github.com login (demo): "
+            "check this PC's network, then retry"
         )
         for gh_words in ("https://", "lookup", "no such host", "dial tcp"):
             assert gh_words not in row.detail
@@ -7287,9 +7302,7 @@ class TestGhsOwnWordsStayOffTheScreen:
         caplog.set_level("WARNING", logger="magent.nodes")
         fake_gh.set_reply("auth status", stderr=PROXY_REFUSED + "\n", rc=1)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine(
-            "fail", "github-key", "this PC's gh failed; see the nodes log"
-        )
+        assert row == _not_needed("this PC's gh failed; see the nodes log")
         assert PROXY_REFUSED in _nodes_log(caplog)
 
     def test_a_failed_add_is_a_class_only_github_key_row(self, fake_gh, caplog):
@@ -7297,7 +7310,7 @@ class TestGhsOwnWordsStayOffTheScreen:
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", KEY_SCOPES))
         fake_gh.set_reply("ssh-key add", stderr=ADD_REFUSED, rc=1)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine("fail", "github-key", ADD_FAILED_ROW)
+        assert row == ScriptLine("warn", "github-key", ADD_FAILED_ROW)
         for gh_words in ("https://", "10.1.2.3", "proxyconnect", "keyring", "dbus"):
             assert gh_words not in row.detail
         assert f"{ADD_LOGGED} failed: {ADD_REFUSED_LAST}" in _nodes_log(caplog)
@@ -7307,7 +7320,7 @@ class TestGhsOwnWordsStayOffTheScreen:
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", KEY_SCOPES))
         fake_gh.set_reply("ssh-key add", stderr=f"HTTP 401: bad token {TOKEN}\n", rc=1)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine("fail", "github-key", ADD_FAILED_ROW)
+        assert row == ScriptLine("warn", "github-key", ADD_FAILED_ROW)
         logged = _nodes_log(caplog)
         assert f"{ADD_LOGGED} failed: HTTP 401: bad token <redacted>" in logged
         assert TOKEN not in caplog.text
@@ -7319,7 +7332,7 @@ class TestGhsOwnWordsStayOffTheScreen:
         fake_gh.set_reply("ssh-key add", stderr="unknown flag: --type\n", rc=1)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
         assert row == ScriptLine(
-            "fail",
+            "warn",
             "github-key",
             f"gh ssh-key add failed; {GhUnavailable('too-old').hint}",
         )
@@ -7331,7 +7344,7 @@ class TestGhsOwnWordsStayOffTheScreen:
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", KEY_SCOPES))
         fake_gh.set_reply("ssh-key add", rc=3)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine("fail", "github-key", ADD_FAILED_ROW)
+        assert row == ScriptLine("warn", "github-key", ADD_FAILED_ROW)
         assert f"{ADD_LOGGED} failed: exited 3" in _nodes_log(caplog)
 
     def test_the_repr_never_carries_gh_s_words(self):
@@ -7358,11 +7371,9 @@ class TestGhsOwnWordsStayOffTheScreen:
 
 
 class TestRegisterSshKey:
-    def test_no_gh_login_on_this_pc_fails_and_names_the_login(self):
+    def test_no_gh_login_on_this_pc_is_a_skip_that_names_it(self):
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine(
-            "fail", "github-key", "gh is not logged in on this PC: gh auth login"
-        )
+        assert row == _not_needed("gh is not logged in on this PC")
 
     # F6: every other reason gh gave no account names its own repair, and no
     # key is added on an account nobody verified.
@@ -7389,28 +7400,26 @@ class TestRegisterSshKey:
             "auth status", stdout=gh_auth_status(None, "", accounts=accounts)
         )
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine("fail", "github-key", hint)
+        assert row == _not_needed(hint)
         assert _adds(fake_gh) == []
 
-    def test_a_login_without_the_key_scope_names_the_refresh(self, fake_gh):
+    def test_a_login_without_the_key_scope_is_a_skip_never_a_refresh(self, fake_gh):
+        # No new scope and no user step: git uses the gh login instead.
         fake_gh.set_reply(
             "auth status", stdout=gh_auth_status("demo", "repo, workflow")
         )
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row.status == "fail"
-        assert row.detail.endswith("gh auth refresh -h github.com -s admin:public_key")
+        assert row == _not_needed(
+            "this PC's gh login (demo) has no admin:public_key scope"
+        )
+        assert "gh auth refresh" not in row.detail
         assert _adds(fake_gh) == []
 
-    def test_a_login_with_no_reported_scopes_names_a_classic_token(self, fake_gh):
+    def test_a_login_with_no_reported_scopes_is_a_skip(self, fake_gh):
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", ""))
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine(
-            "fail",
-            "github-key",
-            (
-                "gh reports no token scopes (a GH_TOKEN/fine-grained token?): "
-                "use a classic token with admin:public_key, or gh auth login"
-            ),
+        assert row == _not_needed(
+            "gh reports no token scopes (a GH_TOKEN/fine-grained token?)"
         )
         assert _adds(fake_gh) == []
 
@@ -7462,12 +7471,12 @@ class TestRegisterSshKey:
         remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
         assert len(_adds(fake_gh)) == 1
 
-    def test_a_refused_add_fails_and_logs_ghs_own_words(self, fake_gh, caplog):
+    def test_a_refused_add_warns_and_logs_ghs_own_words(self, fake_gh, caplog):
         caplog.set_level("WARNING", logger="magent.nodes")
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", KEY_SCOPES))
         fake_gh.set_reply("ssh-key add", stderr=REFUSED_ADD_STDERR, rc=1)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
-        assert row == ScriptLine("fail", "github-key", ADD_FAILED_ROW)
+        assert row == ScriptLine("warn", "github-key", ADD_FAILED_ROW)
         assert "key is already in use" in _nodes_log(caplog)
 
     def test_another_key_of_the_same_type_is_not_a_match(self, fake_gh):
@@ -7496,7 +7505,7 @@ class TestRegisterSshKey:
     def test_a_malformed_key_is_refused_before_gh_is_asked_for_keys(self, fake_gh):
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", KEY_SCOPES))
         row = remote_mux.register_ssh_key("ssh-ed25519", title=TITLE)
-        assert row == ScriptLine("fail", "github-key", "not an ssh public key line")
+        assert row == ScriptLine("warn", "github-key", "not an ssh public key line")
         assert [c.argv[:2] for c in fake_gh.calls()] == [["auth", "status"]]
 
     def test_a_private_key_never_leaves_this_pc(self, fake_gh):
@@ -7504,11 +7513,11 @@ class TestRegisterSshKey:
         row = remote_mux.register_ssh_key(
             "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAA", title=TITLE
         )
-        assert row == ScriptLine("fail", "github-key", "not an ssh public key line")
+        assert row == ScriptLine("warn", "github-key", "not an ssh public key line")
         assert _adds(fake_gh) == []
         assert all(c.stdin == b"" for c in fake_gh.calls())
 
-    def test_an_add_that_cannot_run_fails(self, fake_gh, monkeypatch):
+    def test_an_add_that_cannot_run_warns(self, fake_gh, monkeypatch):
         fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", KEY_SCOPES))
         real_gh = remote_mux._gh
 
@@ -7522,7 +7531,7 @@ class TestRegisterSshKey:
         monkeypatch.setattr(remote_mux, "_gh", gh_without_add)
         row = remote_mux.register_ssh_key(NODE_KEY, title=TITLE)
         assert row == ScriptLine(
-            "fail",
+            "warn",
             "github-key",
             "gh ssh-key add did not finish (spawn failure or timeout); rerun to check",
         )
@@ -7559,32 +7568,43 @@ class TestRegisterSshKey:
         assert row == ScriptLine("skip", "github-key", "already registered to demo")
 
 
-DOCTOR_TOOLS = ("bash", "awk", "dirname", "head", "wc", "timeout")
-NODE_TOOLS = ("tmux", "git", "claude", "python3", "gh", "ssh", "locale", "df")
+DOCTOR_TOOLS = ("bash", "awk", "dirname", "head", "wc", "timeout", "stat")
+NODE_TOOLS = ("tmux", "git", "claude", "python3", "gh", "curl", "locale", "df")
 GIB_KB = 1024 * 1024
-HI = "Hi demo! You've successfully authenticated, but GitHub does not provide shell access."
+DOCTOR_TOKEN = "sk-ant-oat01-DECOY-" + "cd34_-" * 16
+GH_PASSWORD = "gho_DECOY_sentinel-secret-9d2a"
+CRED = f"protocol=https\nhost=github.com\nusername=demo\npassword={GH_PASSWORD}\n"
+REWRITES = "git@github.com:\nssh://git@github.com/\n"
+OAUTH_STATUS = {
+    "loggedIn": True,
+    "authMethod": "oauth_token",
+    "apiProvider": "firstParty",
+}
+REFRESH = "on the PC run: magent node auth refresh"
 DOCTOR_ITEMS = (
     "tmux",
     "git",
     "claude",
     "python3",
     "gh",
-    "claude-login",
-    "github-key",
+    "claude-auth",
+    "github",
     "locale",
     "disk",
     "sessions",
 )
 
 
-# Probes doctor.sh bounds with `timeout`, as (fake, argv match): the four that
+# Probes doctor.sh bounds with `timeout`, as (fake, argv match): the ones that
 # can stall, plus three of the five version reads (a required tool's, and gh's,
 # which only warns). A hung one sleeps past every bound, and past the whole
 # call's before the fix.
 HUNG_PROBES = {
     "tmux": ("tmux", "list-sessions"),
     "claude": ("claude", "auth status"),
-    "ssh": ("ssh", "git@github.com"),
+    "anthropic": ("curl", "count_tokens"),
+    "cred": ("git", "credential fill"),
+    "github-api": ("curl", "api.github.com"),
     "df": ("df", "-Pk"),
     "tmux-version": ("tmux", "-V"),
     "git-version": ("git", "--version"),
@@ -7605,8 +7625,14 @@ def _doctor_box(
     *,
     tools: tuple[str, ...] = NODE_TOOLS,
     base_tools: tuple[str, ...] = DOCTOR_TOOLS,
-    logged_in: bool = True,
-    github: str = HI,
+    auth_status: dict[str, object] | None = None,
+    token: str | None = DOCTOR_TOKEN + "\n",
+    token_mode: int = 0o600,
+    anthropic: tuple[int | str, str] = (200, '{"input_tokens":3}'),
+    cred: str = CRED,
+    cred_rc: int = 0,
+    rewrites: str = REWRITES,
+    github: tuple[int | str, str] = (200, '{"login":"demo","id":1}'),
     charmap: str = "UTF-8",
     avail_kb: int = 50 * GIB_KB,
     tmux_version: str = "tmux 3.4",
@@ -7625,8 +7651,9 @@ def _doctor_box(
         # Registered first: the first matching reply wins.
         name, match = HUNG_PROBES[hang]
         fakes[name].set_reply(match, hang_s=HANG_S, ignore_term=hang_ignores_term)
+    status = OAUTH_STATUS if auth_status is None else auth_status
     replies = {
-        "claude": [("auth status", json.dumps({"loggedIn": logged_in}) + "\n")],
+        "claude": [("auth status", json.dumps(status) + "\n")],
         "locale": [("charmap", charmap + "\n")],
         "df": [("-Pk", _df(avail_kb))],
     }
@@ -7638,9 +7665,21 @@ def _doctor_box(
         fakes["tmux"].set_reply(
             "list-sessions", stdout=sessions, stderr=sessions_stderr, rc=sessions_rc
         )
-    if "ssh" in fakes:
-        fakes["ssh"].set_reply("git@github.com", stderr=github + "\n", rc=1)
+    if "curl" in fakes:
+        # What `curl -w '\n%{http_code}'` prints: the body, then the code.
+        code, body = anthropic
+        fakes["curl"].set_reply("count_tokens", stdout=f"{body}\n{code}")
+        code, body = github
+        fakes["curl"].set_reply("api.github.com", stdout=f"{body}\n{code}")
+    if "git" in fakes:
+        fakes["git"].set_reply("credential fill", stdout=cred, rc=cred_rc)
+        fakes["git"].set_reply("insteadOf", stdout=rewrites)
     (tmp_path / "node" / "magent").mkdir(parents=True, exist_ok=True)
+    if token is not None:
+        path = tmp_path / "node" / node_apply.CLAUDE_TOKEN_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(token, encoding="utf-8")
+        path.chmod(token_mode)
     sysbin = _sysbin(tmp_path, base_tools, python=False, name="doctorbin")
     env = {
         "HOME": str(tmp_path / "node"),
@@ -7689,7 +7728,8 @@ class TestDoctorShUnderRealBash:
         assert r.returncode == 0, r.stderr
         assert _rows(r) == dict.fromkeys(DOCTOR_ITEMS, "ok")
         details = {line.item: line.detail for line in _report(r).lines}
-        assert details["github-key"] == "authenticates as demo"
+        assert details["claude-auth"] == "subscription token accepted by Anthropic"
+        assert details["github"] == "git authenticates as demo"
         assert details["sessions"] == f"2 on tmux socket {remote_mux.SOCKET}"
         assert details["tmux"] == "tmux 3.4"
 
@@ -7816,49 +7856,6 @@ class TestDoctorShUnderRealBash:
         rows = _rows(_run_doctor(env))
         assert (rows["git"], rows["gh"]) == ("fail", "warn")
 
-    def test_a_node_not_logged_in_names_the_one_command_that_fixes_it(self, tmp_path):
-        _, env = _doctor_box(tmp_path, logged_in=False)
-        report = _report(_run_doctor(env))
-        (row,) = [line for line in report.lines if line.item == "claude-login"]
-        assert row.status == "fail"
-        assert row.detail.endswith("run once: ssh demo@devino-second claude")
-
-    def test_a_refused_github_key_fails(self, tmp_path):
-        _, env = _doctor_box(
-            tmp_path, github="git@github.com: Permission denied (publickey)."
-        )
-        report = _report(_run_doctor(env))
-        (row,) = [line for line in report.lines if line.item == "github-key"]
-        assert row.status == "fail"
-        assert "Permission denied (publickey)." in row.detail
-        # A refused key is the one github-key failure setup repairs.
-        assert row.detail.endswith("-- run: magent node setup")
-
-    def test_a_github_transport_failure_quotes_ssh_and_blames_no_key(self, tmp_path):
-        # DNS, a firewall, a reset: the key was never tried, so neither the
-        # "refused" wording nor the setup hint may appear.
-        last = "ssh: Could not resolve hostname github.com: Temporary failure in name resolution"
-        _, env = _doctor_box(tmp_path, github=last)
-        (row,) = [
-            ln for ln in _report(_run_doctor(env)).lines if ln.item == "github-key"
-        ]
-        assert row.status == "fail"
-        assert last in row.detail
-        assert "refused" not in row.detail
-        assert "magent node setup" not in row.detail
-
-    def test_a_silent_github_failure_says_no_output(self, tmp_path):
-        # ssh exits non-zero having printed nothing: the row still says so,
-        # rather than quoting an empty last line.
-        _, env = _doctor_box(tmp_path, github="")
-        (row,) = [
-            ln for ln in _report(_run_doctor(env)).lines if ln.item == "github-key"
-        ]
-        assert (row.status, row.detail) == (
-            "fail",
-            "could not reach GitHub over ssh (no output)",
-        )
-
     def test_no_tmux_server_is_zero_sessions(self, tmp_path):
         # No server on the socket yet (tmux exits 1, says so on stderr) is a
         # healthy node with nothing running, not one session.
@@ -7889,15 +7886,6 @@ class TestDoctorShUnderRealBash:
             ),
         )
         assert not [c for f in fakes.values() for c in f.calls()]
-
-    def test_a_node_without_ssh_says_so(self, tmp_path):
-        tools = tuple(t for t in NODE_TOOLS if t != "ssh")
-        _, env = _doctor_box(tmp_path, tools=tools)
-        (row,) = [
-            ln for ln in _report(_run_doctor(env)).lines if ln.item == "github-key"
-        ]
-        assert row.status == "fail"
-        assert row.detail == "ssh is not on PATH -- install openssh-client on this node"
 
     def test_only_a_leading_tilde_slash_means_home(self, tmp_path):
         # `~bob/x` is not this user's home: it is never pasted onto $HOME
@@ -7948,23 +7936,12 @@ class TestDoctorShUnderRealBash:
             "claude": "fail",
             "python3": "fail",
             "gh": "warn",
-            "claude-login": "skip",
-            "github-key": "fail",
+            "claude-auth": "skip",
+            "github": "fail",
             "locale": "warn",
             "disk": "warn",
             "sessions": "ok",
         }
-
-    def test_the_github_probe_is_batch_bounded_and_tofu_only(self, tmp_path):
-        fakes, env = _doctor_box(tmp_path)
-        _run_doctor(env)
-        (call,) = fakes["ssh"].calls()
-        assert call.argv[-1] == "git@github.com"
-        assert "-T" in call.argv
-        opts = [call.argv[i + 1] for i, a in enumerate(call.argv) if a == "-o"]
-        assert "BatchMode=yes" in opts
-        assert "StrictHostKeyChecking=accept-new" in opts
-        assert any(o.startswith("ConnectTimeout=") for o in opts)
 
     def test_a_version_printed_on_stderr_is_still_the_detail(self, tmp_path):
         fakes, env = _doctor_box(tmp_path)
@@ -8022,36 +7999,32 @@ class TestDoctorShUnderRealBash:
         _, env = _doctor_box(tmp_path, tools=tools)
         (tmp_path / "lb").mkdir()
         claude = make_fake_ssh(tmp_path / "lb", name="claude")
-        claude.set_reply("auth status", stdout='{"loggedIn": true}\n')
+        claude.set_reply("auth status", stdout=json.dumps(OAUTH_STATUS) + "\n")
         local_bin = tmp_path / "node" / ".local" / "bin"
         local_bin.parent.mkdir(parents=True, exist_ok=True)
         local_bin.symlink_to(claude.base)
         rows = _rows(_run_doctor(env))
-        assert (rows["claude"], rows["claude-login"]) == ("ok", "ok")
-
-    def test_the_github_row_carries_ssh_last_line_only(self, tmp_path):
-        _, env = _doctor_box(
-            tmp_path,
-            github=(
-                "Warning: Permanently added 'github.com' (ED25519) to the list"
-                " of known hosts.\ngit@github.com: Permission denied (publickey)."
-            ),
-        )
-        (row,) = [
-            ln for ln in _report(_run_doctor(env)).lines if ln.item == "github-key"
-        ]
-        assert row.status == "fail"
-        assert "Permission denied (publickey)." in row.detail
-        assert "Warning" not in row.detail
+        assert (rows["claude"], rows["claude-auth"]) == ("ok", "ok")
 
     def test_no_probe_reads_the_script_stream(self, tmp_path):
         # `exec </dev/null`: bash reads the script from stdin, so a probe that
-        # inherited it would swallow whatever follows.
+        # inherited it would swallow whatever follows. The three that are fed
+        # on purpose (a secret never goes in an argv) read exactly that.
         fakes, env = _doctor_box(tmp_path)
         _doctor_raw(
             env, "--root", "~/magent", "--target", "t", payload=b"TRAILING-BYTES\n"
         )
-        assert all(c.stdin == b"" for f in fakes.values() for c in f.calls())
+        fed = {
+            "credential fill": b"protocol=https\nhost=github.com\n\n",
+            "count_tokens": f"Authorization: Bearer {DOCTOR_TOKEN}\n".encode(),
+            "api.github.com": f"Authorization: token {GH_PASSWORD}\n".encode(),
+        }
+        seen = set()
+        for call in (c for f in fakes.values() for c in f.calls()):
+            (key,) = [k for k in fed if k in " ".join(call.argv)] or [None]
+            assert call.stdin == fed.get(key, b""), call.argv
+            seen.add(key)
+        assert seen == {None, *fed}
 
     @pytest.mark.parametrize(
         ("hang", "item", "status", "bound_s", "detail"),
@@ -8065,12 +8038,26 @@ class TestDoctorShUnderRealBash:
             ),
             (
                 "claude",
-                "claude-login",
+                "claude-auth",
                 "warn",
                 8,
                 "claude auth status did not answer in 8s",
             ),
-            ("ssh", "github-key", "fail", 12, "ssh to github.com timed out after 12s"),
+            (
+                "anthropic",
+                "claude-auth",
+                "warn",
+                12,
+                "the Anthropic API did not answer in 12s",
+            ),
+            ("cred", "github", "warn", 6, "git credential fill did not answer in 6s"),
+            (
+                "github-api",
+                "github",
+                "warn",
+                12,
+                "the GitHub API did not answer in 12s",
+            ),
             ("df", "disk", "warn", 4, "df did not answer in 4s under ~/magent"),
             ("tmux-version", "tmux", "fail", 4, "tmux -V timed out after 4s"),
             ("git-version", "git", "fail", 4, "git --version timed out after 4s"),
@@ -8127,13 +8114,296 @@ class TestDoctorShUnderRealBash:
         assert r.returncode == 0, r.stderr
         bounds, grace = _doctor_bounds()
         calls = [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
-        # tmux -V, four --version reads, claude auth, ssh, df, list-sessions.
-        assert len(calls) == 9, calls
+        # tmux -V, four --version reads, claude auth status, the Anthropic
+        # call, git credential fill, the GitHub call, df, list-sessions.
+        assert len(calls) == 11, calls
         assert all(
             c[:2] == ["-k", str(grace)] and int(c[2]) in bounds.values() for c in calls
         ), calls
         worst = sum(int(c[2]) + grace for c in calls)
         assert worst + remote_mux.CONNECT_TIMEOUT_S < remote_mux.DOCTOR_TIMEOUT_S
+
+
+def _row(r: subprocess.CompletedProcess[bytes], item: str) -> ScriptLine:
+    (row,) = [line for line in _report(r).lines if line.item == item]
+    return row
+
+
+@POSIX_BASH
+class TestDoctorChecksTheSubscriptionToken:
+    """claude-auth: the token node setup shipped is there, owner-only and a
+    subscription token; Claude Code would use IT (not an API key); and
+    Anthropic still accepts it. The token itself is never in a row."""
+
+    def _auth(self, tmp_path: Path, **box: object) -> ScriptLine:
+        _, env = _doctor_box(tmp_path, **box)
+        r = _run_doctor(env)
+        assert r.returncode == 0, r.stderr
+        assert DOCTOR_TOKEN.encode() not in r.stdout + r.stderr
+        return _row(r, "claude-auth")
+
+    def test_no_token_file_names_setup(self, tmp_path):
+        row = self._auth(tmp_path, token=None)
+        assert (row.status, row.detail) == (
+            "fail",
+            "no Claude subscription token on this node -- run: magent node setup",
+        )
+
+    def test_a_widened_file_is_not_trusted(self, tmp_path):
+        row = self._auth(tmp_path, token_mode=0o644)
+        assert (row.status, row.detail) == (
+            "fail",
+            "the Claude token file is not owner-only (mode 644) -- run: magent node setup",
+        )
+
+    def test_a_symlinked_file_is_not_the_token(self, tmp_path):
+        fakes, env = _doctor_box(tmp_path, token=None)
+        (tmp_path / "node" / ".magent").mkdir(parents=True, exist_ok=True)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.write_text(DOCTOR_TOKEN + "\n", encoding="utf-8")
+        elsewhere.chmod(0o600)
+        (tmp_path / "node" / node_apply.CLAUDE_TOKEN_FILE).symlink_to(elsewhere)
+        row = _row(_run_doctor(env), "claude-auth")
+        assert row.status == "fail"
+        assert row.detail.startswith("no Claude subscription token on this node")
+        assert not [c for c in fakes["curl"].calls() if "count_tokens" in c.argv[-1]]
+
+    def test_an_api_key_in_the_file_is_refused_unquoted(self, tmp_path):
+        key = "sk-ant-api03-DECOY-" + "ef56" * 12
+        _, env = _doctor_box(tmp_path, token=key + "\n")
+        r = _run_doctor(env)
+        assert key.encode() not in r.stdout + r.stderr
+        row = _row(r, "claude-auth")
+        assert (row.status, row.detail) == (
+            "fail",
+            f"the file on this node is not a Claude subscription token -- {REFRESH}",
+        )
+
+    def test_auth_status_runs_on_the_token_with_the_keys_scrubbed(self, tmp_path):
+        fakes, env = _doctor_box(tmp_path)
+        env["ANTHROPIC_API_KEY"] = "sk-ant-api03-DECOY-inherited"
+        env["ANTHROPIC_AUTH_TOKEN"] = "DECOY-inherited"
+        r = _run_doctor(env)
+        assert _row(r, "claude-auth").status == "ok"
+        (call,) = [c for c in fakes["claude"].calls() if "auth" in c.argv]
+        assert call.argv == ["auth", "status", "--json"]
+        assert call.env == {
+            "CLAUDE_CODE_OAUTH_TOKEN": env_sha256(DOCTOR_TOKEN),
+            "ANTHROPIC_API_KEY": None,
+            "ANTHROPIC_AUTH_TOKEN": None,
+        }
+
+    def test_the_token_reaches_anthropic_on_stdin_only(self, tmp_path):
+        fakes, env = _doctor_box(tmp_path)
+        _run_doctor(env)
+        (call,) = [c for c in fakes["curl"].calls() if "count_tokens" in c.argv[-1]]
+        assert call.stdin == f"Authorization: Bearer {DOCTOR_TOKEN}\n".encode()
+        assert DOCTOR_TOKEN not in " ".join(call.argv)
+        assert call.argv[-1] == (
+            "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
+        )
+        assert call.argv[call.argv.index("@-") - 1 :][:2] == ["-H", "@-"]
+        assert "anthropic-beta: oauth-2025-04-20,token-counting-2024-11-01" in (
+            call.argv
+        )
+        # The liveness call is the no-charge token count, never a message.
+        assert [
+            c.argv[-1] for c in fakes["curl"].calls() if "anthropic" in c.argv[-1]
+        ] == [call.argv[-1]]
+
+    @pytest.mark.parametrize(
+        ("status", "source"),
+        [
+            (
+                {**OAUTH_STATUS, "apiKeySource": "ANTHROPIC_API_KEY"},
+                "ANTHROPIC_API_KEY",
+            ),
+            ({"loggedIn": True, "authMethod": "api_key_helper"}, "api_key_helper"),
+            ({"loggedIn": True, "authMethod": "api_key"}, "api_key"),
+        ],
+    )
+    def test_a_configured_api_key_fails_because_it_would_win(
+        self, tmp_path, status, source
+    ):
+        # An API key (a settings env, an apiKeyHelper) outranks the token:
+        # sessions would bill it. Never the subscription's "ok".
+        row = self._auth(tmp_path, auth_status=status)
+        assert (row.status, row.detail) == (
+            "fail",
+            (
+                f"Claude Code here would bill an API key ({source}), not the "
+                "subscription -- remove it from this user's Claude settings"
+            ),
+        )
+
+    def test_a_token_claude_does_not_accept_names_the_refresh(self, tmp_path):
+        row = self._auth(
+            tmp_path, auth_status={"loggedIn": False, "authMethod": "none"}
+        )
+        assert (row.status, row.detail) == (
+            "fail",
+            f"Claude Code here does not accept the shared token -- {REFRESH}",
+        )
+
+    def test_another_login_that_wins_warns(self, tmp_path):
+        row = self._auth(
+            tmp_path, auth_status={"loggedIn": True, "authMethod": "claude.ai"}
+        )
+        assert (row.status, row.detail) == (
+            "warn",
+            (
+                "Claude Code here would authenticate with claude.ai, not the shared "
+                "subscription token"
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        ("answer", "status", "detail"),
+        [
+            (
+                (429, '{"type":"error"}'),
+                "ok",
+                "subscription token accepted by Anthropic",
+            ),
+            (
+                (401, '{"type":"error","error":{"type":"authentication_error"}}'),
+                "fail",
+                f"Anthropic rejected this node's Claude token -- {REFRESH}",
+            ),
+            (
+                (403, '{"error":{"message":"OAuth token has been revoked"}}'),
+                "fail",
+                f"Anthropic rejected this node's Claude token (revoked) -- {REFRESH}",
+            ),
+            (
+                (403, '{"error":{"message":"not allowed"}}'),
+                "warn",
+                "could not confirm the Claude token with Anthropic (HTTP 403)",
+            ),
+            (
+                (500, "oops"),
+                "warn",
+                "could not confirm the Claude token with Anthropic (HTTP 500)",
+            ),
+            ((0, ""), "warn", "could not reach the Anthropic API from this node"),
+        ],
+    )
+    def test_anthropic_s_answer_is_graded(self, tmp_path, answer, status, detail):
+        code, body = answer
+        row = self._auth(tmp_path, anthropic=(code or "000", body))
+        assert (row.status, row.detail) == (status, detail)
+
+    def test_no_curl_is_a_warning_not_an_ok(self, tmp_path):
+        tools = tuple(t for t in NODE_TOOLS if t != "curl")
+        row = self._auth(tmp_path, tools=tools)
+        assert (row.status, row.detail) == (
+            "warn",
+            (
+                "token in place; not checked with Anthropic: curl is not on PATH -- "
+                "run: magent node setup"
+            ),
+        )
+
+
+@POSIX_BASH
+class TestDoctorChecksGitUsesTheGhLogin:
+    """github: git's own github.com credential (gh's helper) exists, GitHub
+    accepts it, and ssh remotes are rewritten to https. No ssh key, no ssh."""
+
+    def _github(self, tmp_path: Path, **box: object) -> ScriptLine:
+        _, env = _doctor_box(tmp_path, **box)
+        r = _run_doctor(env)
+        assert r.returncode == 0, r.stderr
+        assert GH_PASSWORD.encode() not in r.stdout + r.stderr
+        return _row(r, "github")
+
+    def test_git_asks_for_the_credential_a_clone_would(self, tmp_path):
+        fakes, env = _doctor_box(tmp_path)
+        _run_doctor(env)
+        (call,) = [c for c in fakes["git"].calls() if "credential" in c.argv]
+        assert call.argv == ["credential", "fill"]
+        assert call.stdin == b"protocol=https\nhost=github.com\n\n"
+
+    def test_the_credential_reaches_github_on_stdin_only(self, tmp_path):
+        fakes, env = _doctor_box(tmp_path)
+        _run_doctor(env)
+        (call,) = [c for c in fakes["curl"].calls() if "api.github.com" in c.argv[-1]]
+        assert call.stdin == f"Authorization: token {GH_PASSWORD}\n".encode()
+        assert GH_PASSWORD not in " ".join(call.argv)
+        assert call.argv[-1] == "https://api.github.com/user"
+
+    def test_no_credential_names_setup(self, tmp_path):
+        row = self._github(tmp_path, cred="", cred_rc=128)
+        assert (row.status, row.detail) == (
+            "fail",
+            "git has no github.com login -- run: magent node setup",
+        )
+
+    def test_a_credential_without_a_password_is_none(self, tmp_path):
+        row = self._github(tmp_path, cred="protocol=https\nhost=github.com\n")
+        assert row.status == "fail"
+
+    def test_a_rejected_login_names_the_pc_s_gh(self, tmp_path):
+        row = self._github(tmp_path, github=(401, '{"message":"Bad credentials"}'))
+        assert (row.status, row.detail) == (
+            "fail",
+            (
+                "GitHub rejected the gh login git uses -- on the PC run: gh auth login, "
+                "then magent node setup"
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "rewrites", ["", "git@github.com:\n", "ssh://git@github.com/\n"]
+    )
+    def test_a_missing_rewrite_warns(self, tmp_path, rewrites):
+        row = self._github(tmp_path, rewrites=rewrites)
+        assert (row.status, row.detail) == (
+            "warn",
+            "github.com ssh remotes are not pointed at https -- run: magent node setup",
+        )
+
+    def test_github_unreachable_warns(self, tmp_path):
+        row = self._github(tmp_path, github=("000", ""))
+        assert (row.status, row.detail) == (
+            "warn",
+            "could not reach the GitHub API from this node",
+        )
+
+    def test_no_git_fails(self, tmp_path):
+        tools = tuple(t for t in NODE_TOOLS if t != "git")
+        row = self._github(tmp_path, tools=tools)
+        assert (row.status, row.detail) == (
+            "fail",
+            "git is not on PATH -- run: magent node setup",
+        )
+
+    def test_no_curl_is_a_warning_not_an_ok(self, tmp_path):
+        tools = tuple(t for t in NODE_TOOLS if t != "curl")
+        row = self._github(tmp_path, tools=tools)
+        assert row.status == "warn"
+        assert "curl is not on PATH" in row.detail
+
+
+def test_the_doctor_reads_the_file_node_apply_installs():
+    # One file, three readers: node_apply writes it, the session prelude
+    # exports it, the doctor grades it -- and all hold it to one token shape.
+    text = node_scripts.script("doctor")
+    assert f"CLAUDE_TOKEN_FILE={node_apply.CLAUDE_TOKEN_FILE}\n" in text
+    assert f'"$HOME/{node_apply.CLAUDE_TOKEN_FILE}"' in (
+        remote_mux.SESSION_AUTH_PRELUDE
+    )
+    assert f"^{node_auth.TOKEN_RE.pattern}$" in text
+
+
+def test_the_doctor_never_uses_ssh():
+    # The github check is git's https credential: no key, no ssh, and no
+    # known_hosts write (NODE_TOOLS carries no ssh, so a healthy row proves it).
+    text = node_scripts.script("doctor")
+    assert "ssh" not in NODE_TOOLS
+    assert "command -v ssh" not in text
+    assert "ssh -" not in text
+    assert "known_hosts" not in text
 
 
 def test_doctor_inlines_the_tmux_floor():
@@ -8404,3 +8674,64 @@ class TestProvisionNode:
         ]
         assert hits == [("remote_mux.py", 1)]
         assert "nodes.user_scope(" in inspect.getsource(remote_mux.provision_node)
+
+
+CLAUDE_DECOY = "sk-ant-oat01-DECOY-" + "ab12_-" * 16
+
+
+class TestThePcsClaudeTokenShips:
+    """provision reads the PC's stored subscription token (node_auth) and it
+    rides the payload as its own owner-only member -- never the first line,
+    never the manifest, never a row or a log line."""
+
+    @staticmethod
+    def _provision() -> ProvisionReport:
+        return remote_mux.provision(
+            NODE, _scope(), timeout_s=remote_mux.PROVISION_TIMEOUT_S
+        )
+
+    def test_the_stored_token_rides_the_payload(self, fake_ssh, caplog):
+        caplog.set_level("DEBUG")
+        node_auth.write_token(CLAUDE_DECOY)
+        report = self._provision()
+        (call,) = fake_ssh.calls()
+        head, infos, data = _unpack(_sent(call))
+        assert data["claude-oauth-token"] == (CLAUDE_DECOY + "\n").encode()
+        assert infos["claude-oauth-token"].mode == 0o600
+        assert CLAUDE_DECOY not in head
+        assert CLAUDE_DECOY.encode() not in data["manifest.json"]
+        assert CLAUDE_DECOY not in " ".join(call.argv)
+        assert CLAUDE_DECOY not in repr(report)
+        assert CLAUDE_DECOY not in caplog.text
+        assert not [line for line in report.lines if line.item == "claude-auth"]
+
+    def test_no_stored_token_ships_nothing_and_says_nothing(self, fake_ssh):
+        report = self._provision()
+        _, data = _applied(fake_ssh, report)
+        assert "claude-oauth-token" not in data
+        # The node's own claude_auth row names the repair.
+        assert not [line for line in report.lines if line.item == "claude-auth"]
+
+    def test_an_untrusted_file_ships_nothing_and_names_the_repair(
+        self, fake_ssh, caplog
+    ):
+        path = node_auth.token_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not a token file\n", encoding="utf-8")
+        report = self._provision()
+        _, data = _applied(fake_ssh, report)
+        assert "claude-oauth-token" not in data
+        (line,) = [line for line in report.lines if line.item == "claude-auth"]
+        assert line.status == "warn"
+        assert node_auth.REFRESH_COMMAND in line.detail
+        assert str(path) not in line.detail
+
+    def test_an_expired_token_is_never_shipped(self, fake_ssh):
+        node_auth.write_token(CLAUDE_DECOY, now=time.time() - 400 * 86400.0)
+        report = self._provision()
+        _, data = _applied(fake_ssh, report)
+        assert "claude-oauth-token" not in data
+        (line,) = [line for line in report.lines if line.item == "claude-auth"]
+        assert line.status == "warn"
+        assert "expired" in line.detail
+        assert node_auth.REFRESH_COMMAND in line.detail

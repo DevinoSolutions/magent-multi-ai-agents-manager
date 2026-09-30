@@ -2179,11 +2179,11 @@ class TestOneConnectionBringsAProjectUp:
             "3",
             "bash",
             "-lc",
-            "exec claude --continue",
+            remote_mux.SESSION_AUTH_PRELUDE + "exec claude --continue",
             "3",
             "bash",
             "-lc",
-            "exec claude",
+            remote_mux.SESSION_AUTH_PRELUDE + "exec claude",
         ]
 
     def test_allow_dirty_is_the_second_token(self, node_home, tmp_path):
@@ -2196,7 +2196,13 @@ class TestOneConnectionBringsAProjectUp:
         remote_mux.bring_up(NODE, _recipe(tmp_path), resume_id="abc")
         tokens = _tokens(_members(node_home.calls()[1].stdin))
         resume = build_resume_command("claude", "claude --continue", "abc")
-        assert tokens[6:] == ["3", "bash", "-lc", f"exec {resume}", "0"]
+        assert tokens[6:] == [
+            "3",
+            "bash",
+            "-lc",
+            f"{remote_mux.SESSION_AUTH_PRELUDE}exec {resume}",
+            "0",
+        ]
 
     def test_no_fresh_form_is_a_zero_count(self, node_home, tmp_path):
         _answers(node_home)
@@ -3594,7 +3600,7 @@ class TestBringUpShOnARealShell:
         # No transcript on the node for this folder: the fresh form runs.
         assert (
             self._session(rig)
-            == f"cwd={root}\nenv=LANG=C.UTF-8\ncmd=bash -lc exec claude\n"
+            == f"cwd={root}\nenv=LANG=C.UTF-8\ncmd=bash -lc {remote_mux.SESSION_AUTH_PRELUDE}exec claude\n"
         )
 
     def test_the_session_keeps_the_users_umask(self, rig):
@@ -3612,7 +3618,10 @@ class TestBringUpShOnARealShell:
         store.mkdir(parents=True)
         (store / "abc.jsonl").write_bytes(b"{}\n")
         remote_mux.bring_up(rig["node"], rig["recipe"])
-        assert "cmd=bash -lc exec claude --continue\n" in self._session(rig)
+        assert (
+            f"cmd=bash -lc {remote_mux.SESSION_AUTH_PRELUDE}exec claude --continue\n"
+            in self._session(rig)
+        )
 
     def test_existing_memory_on_the_node_is_never_overwritten(self, rig):
         memory = Path.home() / ".claude" / "projects" / rig["enc"] / "memory"
@@ -3993,7 +4002,10 @@ class TestBringUpShOnARealShell:
         result = remote_mux.bring_up(rig["node"], rig["recipe"])
         assert result.shipped == (".env",)
         assert (store / "memory" / "MEMORY.md").read_bytes() == b"- remember\n"
-        assert "cmd=bash -lc exec claude --continue\n" in self._session(rig)
+        assert (
+            f"cmd=bash -lc {remote_mux.SESSION_AUTH_PRELUDE}exec claude --continue\n"
+            in self._session(rig)
+        )
 
     @pytest.mark.parametrize(
         "field", ["url", "branch", "dir"], ids=["url", "branch", "relative-dir"]
@@ -4386,3 +4398,77 @@ class TestRunScriptCanHandBackAFailure:
             NODE, "sample", [], timeout_s=remote_mux.SCRIPT_TIMEOUT_S, check=False
         )
         assert (r.returncode, r.stdout) == (1, b"fail\tx\ty\n")
+
+
+_REAL_BASH = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None,
+    reason="needs a POSIX bash",
+)
+CLAUDE_DECOY = "sk-ant-oat01-DECOY-" + "ab12_-" * 16
+
+
+class TestANodeSessionStartsOnTheSubscription:
+    """ONE seam: every node session's command runs the auth prelude first --
+    the API-key variables scrubbed, the node's subscription token (the file
+    node_apply installs) exported as CLAUDE_CODE_OAUTH_TOKEN."""
+
+    def test_the_agent_runs_after_the_prelude(self):
+        assert remote_mux._login_argv("claude --continue") == [
+            "bash",
+            "-lc",
+            remote_mux.SESSION_AUTH_PRELUDE + "exec claude --continue",
+        ]
+        assert remote_mux._login_argv("") == []
+
+    def test_the_prelude_names_no_secret_only_the_file(self):
+        prelude = remote_mux.SESSION_AUTH_PRELUDE
+        assert "sk-ant" not in prelude
+        assert '"$HOME/.magent/claude-oauth-token"' in prelude
+        assert "\n" not in prelude  # one header token, one line
+
+    def _session_env(self, home: Path, **inherited: str) -> dict[str, str]:
+        """What a session's agent is started with: the prelude under a real
+        bash, ``env`` standing in for claude."""
+        (cmd,) = remote_mux._login_argv("env")[2:]
+        done = subprocess.run(
+            ["bash", "-c", cmd],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", **inherited},
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return dict(
+            line.split("=", 1)
+            for line in done.stdout.decode("utf-8").splitlines()
+            if "=" in line
+        )
+
+    def _token_file(self, home: Path, body: str) -> None:
+        path = home / ".magent" / "claude-oauth-token"
+        path.parent.mkdir(parents=True)
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o600)
+
+    @_REAL_BASH
+    def test_the_token_is_exported_and_the_keys_are_scrubbed(self, tmp_path):
+        self._token_file(tmp_path, CLAUDE_DECOY + "\n")
+        env = self._session_env(
+            tmp_path,
+            ANTHROPIC_API_KEY="sk-ant-api03-DECOY-key",
+            ANTHROPIC_AUTH_TOKEN="DECOY-auth",
+        )
+        assert env["CLAUDE_CODE_OAUTH_TOKEN"] == CLAUDE_DECOY
+        assert "ANTHROPIC_API_KEY" not in env
+        assert "ANTHROPIC_AUTH_TOKEN" not in env
+
+    @_REAL_BASH
+    def test_a_file_without_a_final_newline_still_reads(self, tmp_path):
+        self._token_file(tmp_path, CLAUDE_DECOY)
+        assert self._session_env(tmp_path)["CLAUDE_CODE_OAUTH_TOKEN"] == CLAUDE_DECOY
+
+    @_REAL_BASH
+    def test_no_file_means_no_inherited_token_either(self, tmp_path):
+        env = self._session_env(
+            tmp_path, CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-DECOY-inherited"
+        )
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env

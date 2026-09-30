@@ -26,6 +26,9 @@ from magent.nodes import SkillFile, UserScope
 from tests.unit._fake_ssh import FakeSsh, make_fake_ssh
 
 TOKEN = "gho_FAKE0123456789abcdefTOKEN"
+# The PC's Claude subscription token, and a second one (a refresh minted it).
+CLAUDE = "sk-ant-oat01-DECOY-" + "ab12_-" * 16
+CLAUDE_2 = "sk-ant-oat01-DECOY-" + "cd34-_" * 16
 HOOK_TEXT = "#!/usr/bin/env bash\necho hook\n"
 POSIX = sys.platform != "win32"
 
@@ -41,14 +44,17 @@ def _work(
     login: str | None = None,
     name: str = "work",
     hook: str = HOOK_TEXT,
+    claude: str | None = None,
 ) -> Path:
     """build_payload's real archive, unpacked the way provision.sh's tar
-    does. ``login`` set = a PC with a gh login (the token is TOKEN)."""
+    does. ``login`` set = a PC with a gh login (the token is TOKEN);
+    ``claude`` = the PC's Claude subscription token."""
     payload = remote_mux.build_payload(
         scope,
         gh_token=TOKEN if login else None,
         gh_login=login,
         state_hook=hook,
+        claude_token=claude,
     )
     work = root / name
     with tarfile.open(
@@ -287,6 +293,285 @@ class TestGhRunsWithoutATokenFromTheEnvironment:
             assert env is not None
             assert not set(names) & set(env)
             assert env["F8_KEEP_ME"] == "kept"
+
+
+def _token_file(box: Box) -> Path:
+    return box.home / node_apply.CLAUDE_TOKEN_FILE
+
+
+class TestTheClaudeSubscriptionToken:
+    """The PC's setup-token OAuth token lands in ONE owner-only file the
+    node's session prelude reads -- never in the claude login, never in a
+    row."""
+
+    def test_it_is_installed_owner_only(self, box, tmp_path, capsys):
+        assert box.apply(_work(tmp_path, claude=CLAUDE)) == 0
+        assert _token_file(box).read_text(encoding="utf-8") == CLAUDE + "\n"
+        if POSIX:
+            assert _token_file(box).stat().st_mode & 0o777 == 0o600
+            assert _token_file(box).parent.stat().st_mode & 0o777 == 0o700
+        out = capsys.readouterr().out
+        assert CLAUDE not in out
+        lines = list(remote_mux.parse_report(out).lines)
+        assert _status(lines, "claude_auth") == "did"
+
+    def test_a_second_run_skips_it(self, box, tmp_path, capsys):
+        work = _work(tmp_path, claude=CLAUDE)
+        box.apply(work)
+        capsys.readouterr()
+        box.apply(work)
+        assert _status(_lines(capsys), "claude_auth") == "skip"
+
+    def test_a_new_token_replaces_the_old(self, box, tmp_path, capsys):
+        box.apply(_work(tmp_path, claude=CLAUDE))
+        capsys.readouterr()
+        box.apply(_work(tmp_path, claude=CLAUDE_2, name="refreshed"))
+        assert _status(_lines(capsys), "claude_auth") == "did"
+        assert _token_file(box).read_text(encoding="utf-8") == CLAUDE_2 + "\n"
+
+    def test_a_file_changed_on_the_node_is_rewritten(self, box, tmp_path, capsys):
+        work = _work(tmp_path, claude=CLAUDE)
+        box.apply(work)
+        _token_file(box).write_text("edited\n", encoding="utf-8")
+        capsys.readouterr()
+        box.apply(work)
+        assert _status(_lines(capsys), "claude_auth") == "did"
+        assert _token_file(box).read_text(encoding="utf-8") == CLAUDE + "\n"
+
+    @pytest.mark.skipif(not POSIX, reason="POSIX modes")
+    def test_a_widened_file_is_made_owner_only_again(self, box, tmp_path, capsys):
+        work = _work(tmp_path, claude=CLAUDE)
+        box.apply(work)
+        _token_file(box).chmod(0o644)
+        capsys.readouterr()
+        box.apply(work)
+        assert _status(_lines(capsys), "claude_auth") == "did"
+        assert _token_file(box).stat().st_mode & 0o777 == 0o600
+
+    @pytest.mark.skipif(not POSIX, reason="POSIX symlinks")
+    def test_a_link_at_the_path_is_replaced_never_followed(self, box, tmp_path):
+        elsewhere = tmp_path / "elsewhere.txt"
+        elsewhere.write_text("untouched\n", encoding="utf-8")
+        _token_file(box).parent.mkdir(parents=True)
+        _token_file(box).symlink_to(elsewhere)
+        box.apply(_work(tmp_path, claude=CLAUDE))
+        assert elsewhere.read_text(encoding="utf-8") == "untouched\n"
+        assert not _token_file(box).is_symlink()
+        assert _token_file(box).read_text(encoding="utf-8") == CLAUDE + "\n"
+
+    def test_no_token_on_the_pc_warns_and_names_the_repair(self, box, tmp_path, capsys):
+        assert box.apply(_work(tmp_path)) == 0
+        (line,) = [line for line in _lines(capsys) if line.item == "claude_auth"]
+        assert line.status == "warn"
+        assert "magent node auth refresh" in line.detail
+
+    def test_no_token_on_the_pc_leaves_the_nodes_file_alone(self, box, tmp_path):
+        box.apply(_work(tmp_path, claude=CLAUDE))
+        box.apply(_work(tmp_path, name="no-token"))
+        assert _token_file(box).read_text(encoding="utf-8") == CLAUDE + "\n"
+
+    def test_a_member_that_is_not_a_subscription_token_fails_unshown(
+        self, box, tmp_path, capsys
+    ):
+        work = _work(tmp_path, claude=CLAUDE)
+        key = "sk-ant-api03-DECOY-" + "ef56" * 12
+        (work / "claude-oauth-token").write_text(key + "\n", encoding="utf-8")
+        assert box.apply(work) == 1
+        out = capsys.readouterr().out
+        assert key not in out
+        (line,) = [
+            line
+            for line in remote_mux.parse_report(out).lines
+            if line.item == "claude_auth"
+        ]
+        assert line.status == "fail"
+        assert not _token_file(box).exists()
+
+    def test_the_claude_login_is_never_touched(self, box, tmp_path):
+        login = {"accessToken": "NODE-LOGIN", "refreshToken": "NODE-REFRESH"}
+        _put(_credentials(box), {"claudeAiOauth": login})
+        box.apply(_work(tmp_path, claude=CLAUDE))
+        assert _json(_credentials(box)) == {"claudeAiOauth": login}
+
+    def test_a_row_masks_the_token(self, tmp_path, capsys):
+        ctx = replace(_ctx(tmp_path, ""), claude_token=CLAUDE)
+        node_apply._row(ctx, "warn", "x", f"a tool said {CLAUDE} here")
+        shown = node_apply._last(ctx, f"first\nlast {CLAUDE}")
+        out = capsys.readouterr().out
+        assert CLAUDE not in out
+        assert "[claude-token]" in out
+        assert CLAUDE not in shown
+        assert "[claude-token]" in shown
+
+    def test_it_reads_tokens_the_way_the_pc_mints_them(self):
+        from magent import node_auth
+
+        assert node_apply._CLAUDE_TOKEN.pattern == node_auth.TOKEN_RE.pattern
+
+    def test_the_session_prelude_reads_the_file_it_installs(self):
+        assert f'"$HOME/{node_apply.CLAUDE_TOKEN_FILE}"' in (
+            remote_mux.SESSION_AUTH_PRELUDE
+        )
+
+
+class TestThePayloadCarriesTheClaudeToken:
+    def _members(self, payload: bytes) -> dict[str, tarfile.TarInfo]:
+        with tarfile.open(
+            fileobj=io.BytesIO(payload.partition(b"\n")[2]), mode="r:gz"
+        ) as tar:
+            return {info.name: info for info in tar.getmembers()}
+
+    def _manifest(self, payload: bytes) -> dict[str, object]:
+        with tarfile.open(
+            fileobj=io.BytesIO(payload.partition(b"\n")[2]), mode="r:gz"
+        ) as tar:
+            member = tar.extractfile("manifest.json")
+            assert member is not None
+            manifest = json.loads(member.read())
+        assert isinstance(manifest, dict)
+        return manifest
+
+    def _payload(self, claude: str | None) -> bytes:
+        return remote_mux.build_payload(
+            EMPTY,
+            gh_token=None,
+            gh_login=None,
+            state_hook=HOOK_TEXT,
+            claude_token=claude,
+        )
+
+    def test_it_is_an_owner_only_member_outside_the_manifest(self):
+        payload = self._payload(CLAUDE)
+        info = self._members(payload)["claude-oauth-token"]
+        assert info.mode == 0o600
+        manifest = self._manifest(payload)
+        assert CLAUDE not in json.dumps(manifest)
+        digests = manifest["digests"]
+        assert isinstance(digests, dict)
+        assert digests["claude_auth"] not in ("", CLAUDE)
+        # The first line is the gh token's, and there is none.
+        assert payload.partition(b"\n")[0] == b""
+
+    def test_a_new_token_changes_its_digest(self):
+        one = self._manifest(self._payload(CLAUDE))["digests"]
+        two = self._manifest(self._payload(CLAUDE_2))["digests"]
+        assert isinstance(one, dict)
+        assert isinstance(two, dict)
+        assert one["claude_auth"] != two["claude_auth"]
+
+    def test_no_token_is_no_member(self):
+        payload = self._payload(None)
+        assert "claude-oauth-token" not in self._members(payload)
+        digests = self._manifest(payload)["digests"]
+        assert isinstance(digests, dict)
+        assert digests["claude_auth"] == ""
+
+    def test_an_api_key_is_refused_unquoted(self):
+        key = "sk-ant-api03-DECOY-" + "ef56" * 12
+        with pytest.raises(ValueError) as caught:
+            self._payload(key)
+        assert key not in str(caught.value)
+
+
+_INSTEAD_OF = "url.https://github.com/.insteadOf"
+_HELPER = "credential.https://github.com.helper"
+
+
+def _git(box: Box, *, rewrites: bool = False, helper: bool = True) -> FakeSsh:
+    """A fake git: ``helper`` = gh is already its github.com credential
+    helper; ``rewrites`` = both ssh-to-https rewrites are already set."""
+    git = box.add("git")
+    if helper:
+        git.set_reply(
+            f"--get-all {_HELPER}", stdout="\n!/usr/bin/gh auth git-credential\n"
+        )
+    else:
+        git.set_reply(f"--get-all {_HELPER}", rc=1)
+    if rewrites:
+        git.set_reply(
+            f"--get-all {_INSTEAD_OF}",
+            stdout="git@github.com:\nssh://git@github.com/\n",
+        )
+    else:
+        git.set_reply(f"--get-all {_INSTEAD_OF}", rc=1)
+    return git
+
+
+def _rewrites_added(git: FakeSsh) -> list[list[str]]:
+    return [c.argv for c in git.calls() if "--add" in c.argv]
+
+
+class TestGitUsesTheGhLogin:
+    """With the PC's gh login shared, git reaches github.com over https with
+    it -- an ssh remote (git@github.com:o/r) included -- so no node key has to
+    be on the account."""
+
+    def test_both_ssh_forms_are_rewritten_to_https(self, box, tmp_path, capsys):
+        box.add("gh")
+        git = _git(box)
+        assert box.apply(_work(tmp_path, login="demo"), token=TOKEN) == 0
+        assert _rewrites_added(git) == [
+            ["config", "--global", "--add", _INSTEAD_OF, "git@github.com:"],
+            ["config", "--global", "--add", _INSTEAD_OF, "ssh://git@github.com/"],
+        ]
+        assert _status(_lines(capsys), "git") == "did"
+        assert all(TOKEN not in " ".join(c.argv) for c in git.calls())
+
+    def test_rewrites_already_there_are_a_skip(self, box, tmp_path, capsys):
+        box.add("gh")
+        git = _git(box, rewrites=True)
+        assert box.apply(_work(tmp_path, login="demo"), token=TOKEN) == 0
+        assert _rewrites_added(git) == []
+        assert _status(_lines(capsys), "git") == "skip"
+
+    def test_a_lost_credential_helper_is_put_back(self, box, tmp_path, capsys):
+        gh = box.add("gh")
+        gh.set_reply("api user", stdout="demo\n")
+        _git(box, rewrites=True, helper=False)
+        work = _work(tmp_path, login="demo")
+        box.apply(work, token=TOKEN)
+        capsys.readouterr()
+
+        def setups() -> int:
+            return [c.argv[:2] for c in gh.calls()].count(["auth", "setup-git"])
+
+        before = setups()
+        box.apply(work, token=TOKEN)  # gh itself is a skip: its login held
+        lines = _lines(capsys)
+        assert _status(lines, "gh") == "skip"
+        assert setups() == before + 1
+        assert _status(lines, "git") == "did"
+
+    def test_a_helper_gh_cannot_set_is_a_warning(self, box, tmp_path, capsys):
+        gh = box.add("gh")
+        gh.set_reply("auth setup-git", stderr="setup-git broke\n", rc=1)
+        _git(box, helper=False)
+        assert box.apply(_work(tmp_path, login="demo"), token=TOKEN) == 0
+        (line,) = [line for line in _lines(capsys) if line.item == "git"]
+        assert line.status == "warn"
+        assert "magent node setup" in line.detail
+
+    def test_a_refused_rewrite_is_a_warning(self, box, tmp_path, capsys):
+        box.add("gh")
+        git = _git(box)
+        git.set_reply("--add", stderr="could not lock config file\n", rc=255)
+        assert box.apply(_work(tmp_path, login="demo"), token=TOKEN) == 0
+        (line,) = [line for line in _lines(capsys) if line.item == "git"]
+        assert line.status == "warn"
+        assert "could not lock config file" in line.detail
+
+    def test_no_gh_login_shared_leaves_git_alone(self, box, tmp_path, capsys):
+        git = _git(box)
+        assert box.apply(_work(tmp_path)) == 0
+        assert git.calls() == []
+        assert _status(_lines(capsys), "git") == "skip"
+
+    def test_no_git_on_the_node_is_a_warning(self, box, tmp_path, capsys):
+        box.add("gh")
+        assert box.apply(_work(tmp_path, login="demo"), token=TOKEN) == 0
+        (line,) = [line for line in _lines(capsys) if line.item == "git"]
+        assert line.status == "warn"
+        assert "magent node setup" in line.detail
 
 
 class TestTheStateHook:
@@ -649,9 +934,10 @@ class TestAnOffContractPayloadIsRefusedWhole:
             names = tar.getnames()
         top = {n for n in names if "/" not in n}
         # The list is what MAY sit at the top: a sender that leaves
-        # settings.json out (its PC settings did not read) is on contract.
+        # settings.json out (its PC settings did not read) is on contract,
+        # and so is one with no Claude token to share.
         assert top <= node_apply.PAYLOAD_FILES
-        assert node_apply.PAYLOAD_FILES - top <= {"settings.json"}
+        assert node_apply.PAYLOAD_FILES - top <= {"settings.json", "claude-oauth-token"}
         assert {n.split("/")[0] for n in names if "/" in n} == {"skills"}
 
     def test_a_real_payload_passes(self, box, tmp_path, capsys):
@@ -2115,16 +2401,27 @@ def _everything() -> UserScope:
 def _stocked(box: Box) -> None:
     """A node with gh (logged in as demo once asked) and claude on its PATH."""
     box.add("gh").set_reply("api user", stdout="demo\n")
+    _git(box, rewrites=True)
     _claude(box)
 
 
-STEP_ITEMS = {"gh", "state_hook", "settings", "mcp", "mcp_oauth", "plugins", "skills"}
+STEP_ITEMS = {
+    "gh",
+    "git",
+    "claude_auth",
+    "state_hook",
+    "settings",
+    "mcp",
+    "mcp_oauth",
+    "plugins",
+    "skills",
+}
 
 
 class TestAppliedTwice:
     def test_a_second_run_prints_only_skip_rows(self, box, tmp_path, capsys):
         _stocked(box)
-        work = _work(tmp_path, _everything(), login="demo")
+        work = _work(tmp_path, _everything(), login="demo", claude=CLAUDE)
         assert box.apply(work, token=TOKEN) == 0
         capsys.readouterr()
         assert box.apply(work, token=TOKEN) == 0
@@ -2135,12 +2432,16 @@ class TestAppliedTwice:
     def test_force_redoes_every_step_but_mcp_oauth(self, box, tmp_path, capsys):
         # F10 decision 2: a node-refreshed token is never overwritten by force.
         _stocked(box)
-        work = _work(tmp_path, _everything(), login="demo")
+        work = _work(tmp_path, _everything(), login="demo", claude=CLAUDE)
         box.apply(work, token=TOKEN)
         capsys.readouterr()
         assert box.apply(work, token=TOKEN, force=True) == 0
         lines = _lines(capsys)
-        assert {line.item for line in lines if line.status == "skip"} == {"mcp_oauth"}
+        # git keeps no digest: it reads git's own config, which says the
+        # rewrites are there.
+        skipped = {line.item for line in lines if line.status == "skip"}
+        assert skipped == {"mcp_oauth", "git"}
+        assert _status(lines, "claude_auth") == "did"
         assert {"plugin:p@mkt", "skills", "mcp_oauth"} <= {line.item for line in lines}
 
     def test_an_empty_pc_needs_no_tool_on_the_node(self, box, tmp_path, capsys):
@@ -2150,6 +2451,8 @@ class TestAppliedTwice:
         assert box.apply(_work(tmp_path)) == 0
         assert {line.item: line.status for line in _lines(capsys)} == {
             "gh": "warn",
+            "git": "skip",
+            "claude_auth": "warn",
             "state_hook": "did",
             "settings": "did",
             "mcp": "skip",
