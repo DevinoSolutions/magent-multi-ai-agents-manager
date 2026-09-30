@@ -405,6 +405,69 @@ class TestListenerStateMachine:
         assert status_mod._listener_state("on") == "stale"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the listener is Windows-only")
+class TestListenerAfterARestart:
+    """The listener's pid file outlives a restart, and Windows reuses pid
+    numbers. Read through the REAL ``hotkey.listener_pid`` (not a stub), a
+    recycled pid used to be a live listener with an expired heartbeat: STALE,
+    exit 3, and a doctor FAIL telling the user their message loop was wedged."""
+
+    def _restarted(self, monkeypatch, tmp_path):
+        import os
+
+        from magent import hotkey
+
+        p = tmp_path / "hotkey.pid"
+        p.write_text(str(os.getpid()))  # alive, as a recycled pid is
+        os.utime(p, (1000.0, 1000.0))
+        monkeypatch.setattr(hotkey, "_PID_PATH", p)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 5000.0)
+        monkeypatch.setattr("magent.cli.status.heartbeat_fresh", lambda name: False)
+        monkeypatch.setattr("magent.upload_server.supervision_enabled", lambda: True)
+
+    def test_a_recycled_pid_is_not_a_stale_listener(self, monkeypatch, tmp_path):
+        # Nothing is serving yet, so nobody promised a listener: plain off.
+        self._restarted(monkeypatch, tmp_path)
+        assert status_mod._listener_state("off") == "off"
+
+    def test_a_serving_server_with_no_listener_is_still_dead(
+        self, monkeypatch, tmp_path
+    ):
+        # The restart does not excuse a serve that failed to start one: its
+        # supervisor checks at once, so this is the real fault it always was.
+        self._restarted(monkeypatch, tmp_path)
+        assert status_mod._listener_state("on") == "dead"
+
+    def test_doctor_does_not_call_it_wedged(self, monkeypatch, tmp_path):
+        # doctor reads the same state machine, so it inherits the fix -- pinned
+        # because its old verdict here was a FAIL naming a wedged message loop.
+        from magent.cli import doctor
+
+        self._restarted(monkeypatch, tmp_path)
+        monkeypatch.setattr("magent.cli.status._upload_state", lambda port: "off")
+
+        level, message = doctor._check_hotkey(None)
+
+        assert level != doctor.FAIL
+        assert "wedged" not in message
+
+    def test_status_exits_clean(self, runner, tmp_config, monkeypatch, tmp_path):
+        # _both_off minus its listener stub: this test reads the real one.
+        _no_psmux(monkeypatch)
+        monkeypatch.setattr("magent.cli.status._health_check", lambda port: False)
+        monkeypatch.setattr("magent.cli.status._probe_port", lambda port: False)
+        monkeypatch.setattr("magent.upload_server.server_pid", lambda port: None)
+        self._restarted(monkeypatch, tmp_path)
+        monkeypatch.setattr("magent.cli.attention_cmd.daemon_pid", lambda: None)
+        monkeypatch.setattr("magent.cli.status.heartbeat_age", lambda name: None)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status", "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["listener"] == "off"
+
+
 def test_listener_state_is_off_where_the_platform_has_no_hotkey(
     monkeypatch, fake_platform
 ):

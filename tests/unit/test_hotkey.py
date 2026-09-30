@@ -290,6 +290,109 @@ class TestListenerLifecycle:
         assert hotkey.listener_pid() is None
         assert not p.exists()  # stale pid file is cleaned up
 
+    def test_a_pid_file_from_before_the_boot_is_not_a_listener(
+        self, tmp_path, monkeypatch
+    ):
+        # A restart kills the listener without letting it remove its pid file,
+        # and Windows hands pid numbers out again. Believed, the recycled pid
+        # is a "running" listener: serve's supervisor never starts a real one
+        # (Alt+V dead after every such reboot) and status calls it STALE.
+        import os
+
+        from magent import hotkey
+
+        p = tmp_path / "hotkey.pid"
+        p.write_text("4321")
+        os.utime(p, (1000.0, 1000.0))
+        monkeypatch.setattr(hotkey, "_PID_PATH", p)
+        monkeypatch.setattr(hotkey, "pid_alive", lambda pid: True)  # recycled
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 5000.0)
+
+        assert hotkey.listener_pid() is None
+        assert not p.exists()
+
+    def test_a_pid_file_written_since_the_boot_is_read_as_before(
+        self, tmp_path, monkeypatch
+    ):
+        from magent import hotkey
+
+        p = tmp_path / "hotkey.pid"
+        p.write_text("4321")
+        monkeypatch.setattr(hotkey, "_PID_PATH", p)
+        monkeypatch.setattr(hotkey, "pid_alive", lambda pid: True)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 1000.0)
+
+        assert hotkey.listener_pid() == 4321
+
+    def test_an_unknown_boot_time_changes_nothing(self, tmp_path, monkeypatch):
+        import os
+
+        from magent import hotkey
+
+        p = tmp_path / "hotkey.pid"
+        p.write_text("4321")
+        os.utime(p, (1000.0, 1000.0))
+        monkeypatch.setattr(hotkey, "_PID_PATH", p)
+        monkeypatch.setattr(hotkey, "pid_alive", lambda pid: True)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: None)
+
+        assert hotkey.listener_pid() == 4321
+
+    def test_stop_never_kills_a_pid_recorded_before_the_boot(
+        self, tmp_path, monkeypatch
+    ):
+        # `down --all` after a restart must not taskkill whatever process now
+        # wears the old listener's pid number.
+        import os
+        import subprocess
+
+        from magent import hotkey
+
+        p = tmp_path / "hotkey.pid"
+        p.write_text("4321")
+        os.utime(p, (1000.0, 1000.0))
+        monkeypatch.setattr(hotkey, "_PID_PATH", p)
+        monkeypatch.setattr(hotkey, "pid_alive", lambda pid: True)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 5000.0)
+        calls = []
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
+
+        assert hotkey.stop_listener() is False
+        assert calls == []
+
+    def test_the_supervisor_starts_a_listener_past_a_pre_boot_pid_file(
+        self, tmp_path, monkeypatch
+    ):
+        # The consequence that matters: serve's supervision entry point spawns
+        # a listener instead of keeping a recycled pid it thinks is one.
+        import os
+
+        from magent import hotkey, launch
+
+        p = tmp_path / "hotkey.pid"
+        p.write_text("4321")
+        os.utime(p, (1000.0, 1000.0))
+        monkeypatch.setattr(hotkey, "_PID_PATH", p)
+        monkeypatch.setattr(hotkey, "_MANIFEST_PATH", tmp_path / "hotkey.json")
+        # A manifest that matches exactly, as the dead listener left it: on its
+        # own it would make the supervisor keep the recorded pid.
+        hotkey._write_manifest("http://127.0.0.1:8034", None)
+        monkeypatch.setattr(hotkey, "pid_alive", lambda pid: True)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 5000.0)
+        stopped = []
+        monkeypatch.setattr(hotkey, "stop_listener", lambda: stopped.append(1))
+        spawned = []
+        monkeypatch.setattr(
+            "magent.launch.spawn_detached",
+            lambda args, **k: spawned.append(args) or _StillStarting(rc=1),
+        )
+
+        launch.ensure_hotkey_listener("http://127.0.0.1:8034")
+
+        assert len(spawned) == 1
+        assert "hotkey" in spawned[0]
+        assert stopped == []  # nothing of ours to stop: the pid is not ours
+
     def test_stop_kills_and_removes(self, tmp_path, monkeypatch):
         import subprocess
 

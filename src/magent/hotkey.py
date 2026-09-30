@@ -45,7 +45,7 @@ from magent.log import (
     get_logger,
     write_heartbeat,
 )
-from magent.procs import pid_alive
+from magent.procs import pid_alive, predates_boot
 from magent.sessions import (
     FLASH_TINT_ERR,
     build_code_open_command,
@@ -395,12 +395,21 @@ _MANIFEST_PATH = Path.home() / ".magent" / "hotkey.json"
 
 
 def listener_pid() -> int | None:
-    """PID of the running Alt+V listener, or None. Clears a stale pid file."""
+    """PID of the running Alt+V listener, or None. Clears a stale pid file.
+
+    A pid file written before the last boot is stale whatever its pid is doing
+    now: a restart kills the listener without letting it remove the file, and
+    Windows hands pid numbers out again. Believed, the recycled pid is a
+    "running" listener -- serve's supervisor never starts a real one, status
+    calls it STALE, and `down --all` would taskkill whatever wears the number.
+    Every liveness and kill decision about the listener reads through here.
+    """
     try:
         pid = int(_PID_PATH.read_text().strip())
+        written = _PID_PATH.stat().st_mtime
     except (OSError, ValueError):
         return None
-    if pid_alive(pid):
+    if pid_alive(pid) and not predates_boot(written):
         return pid
     with contextlib.suppress(OSError):
         _PID_PATH.unlink()
