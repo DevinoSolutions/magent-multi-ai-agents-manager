@@ -562,6 +562,66 @@ class TestSessionsJson:
             "node": "second",
         }
 
+    def test_a_live_node_row_reads_its_model_off_the_nodes_pane(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        # Field report: model/effort null for every node row. The pane is
+        # read ON the node, through remote_mux's one ssh path.
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        fake_ssh.set_reply(
+            "capture-pane", stdout=f"{CARET} \n  Haiku 4.5 {MID} medium\n"
+        )
+
+        result = runner.invoke(
+            cli.main,
+            ["--config", self._node_config(tmp_config, tmp_path), "sessions", "--json"],
+        )
+
+        row = json.loads(result.stdout)[1]
+        assert (row["state"], row["model"], row["effort"]) == (
+            "live",
+            "Haiku 4.5",
+            "medium",
+        )
+        (call,) = fake_ssh.calls()
+        assert "demo@devino-second" in call.argv
+        assert call.argv[-1] == "bash -c 'tmux -L magent capture-pane -p -t =api:'"
+
+    def test_an_unreachable_node_leaves_the_model_null(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        fake_ssh.set_reply("capture-pane", stderr="ssh: connect refused", rc=255)
+
+        result = runner.invoke(
+            cli.main,
+            ["--config", self._node_config(tmp_config, tmp_path), "sessions", "--json"],
+        )
+
+        assert result.exit_code == 0
+        row = json.loads(result.stdout)[1]
+        assert (row["state"], row["model"], row["effort"]) == ("live", None, None)
+
+    def test_a_stale_node_is_not_dialled(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        # Stale is a node this PC has not heard from: a capture there is a
+        # 10s wait for a likely-null answer.
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=0.0)
+
+        runner.invoke(
+            cli.main,
+            ["--config", self._node_config(tmp_config, tmp_path), "sessions", "--json"],
+        )
+
+        assert fake_ssh.calls() == []
+
     def test_a_node_row_is_named_by_the_session_it_was_started_under(
         self, runner, tmp_config, tmp_path, monkeypatch
     ):
@@ -742,6 +802,135 @@ class TestSessionsJson:
             {"name": "api", **stale, "node": "second"},
             {"name": "web", **stale, "node": None},
         ]
+
+
+class TestTheFleetCommandsKnowNodeSessions:
+    """Field report: ``magent peek <node project>`` said "no live session
+    matches". A node session is named like a local one: ``peek`` reads its
+    pane on the node (one bounded ssh capture), and ``send``/``model`` say
+    they do not reach node sessions yet instead of claiming it is not there."""
+
+    _node_config = TestSessionsJson._node_config
+    _node_state = TestSessionsJson._node_state
+
+    def _invoke(self, runner, tmp_config, tmp_path, *args):
+        return runner.invoke(
+            cli.main, ["--config", self._node_config(tmp_config, tmp_path), *args]
+        )
+
+    def test_peek_prints_the_node_panes_tail(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        fake = make_fake_psmux(tmp_path, live=["caramel"])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        fake_ssh.set_reply("capture-pane", stdout="one\ntwo\nthree\n")
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "API", "-n", "2")
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "two\nthree\n"
+        (call,) = fake_ssh.calls()
+        assert call.argv[-1] == "bash -c 'tmux -L magent capture-pane -p -t =api:'"
+
+    def test_peek_needs_no_local_psmux_for_a_node_session(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: None)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        fake_ssh.set_reply("capture-pane", stdout="pane\n")
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "api")
+
+        assert result.exit_code == 0
+        assert result.stdout == "pane\n"
+
+    def test_without_psmux_a_name_no_node_carries_is_still_a_psmux_error(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: None)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "caramel")
+
+        assert result.exit_code == 3
+        assert "psmux not found" in result.stderr
+        assert fake_ssh.calls() == []
+
+    def test_peek_on_an_unreachable_node_is_exit_3_not_a_crash(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        fake_ssh.set_reply("capture-pane", stderr="ssh: connect refused", rc=255)
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "api")
+
+        assert result.exit_code == 3
+        assert "could not read api's pane on node second" in result.stderr
+
+    def test_a_stale_node_session_is_still_worth_a_peek(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=0.0)
+        fake_ssh.set_reply("capture-pane", stdout="still here\n")
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "api")
+
+        assert (result.exit_code, result.stdout) == (0, "still here\n")
+
+    def test_a_node_session_the_last_pull_saw_gone_is_not_found(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        from magent import nodes
+
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        nodes.write_json_atomic(
+            nodes.sessions_path("second"), {"ts": time.time(), "sessions": []}
+        )
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "api")
+
+        assert result.exit_code == 2
+        assert "no live session matches 'api'" in result.stderr
+        assert fake_ssh.calls() == []
+
+    def test_no_match_lists_node_sessions_with_the_local_ones(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
+    ):
+        fake = make_fake_psmux(tmp_path, live=["caramel"])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+
+        result = self._invoke(runner, tmp_config, tmp_path, "peek", "zzz")
+
+        assert result.exit_code == 2
+        assert "live: caramel, api" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("command", "args"), [("send", ["hello"]), ("model", ["opus"])]
+    )
+    def test_send_and_model_refuse_a_node_session_by_name(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh, command, args
+    ):
+        fake = make_fake_psmux(tmp_path, live=["caramel"])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+
+        result = self._invoke(runner, tmp_config, tmp_path, command, "api", *args)
+
+        assert result.exit_code == 2
+        assert "api runs on node second" in result.stderr
+        assert "not supported for node sessions yet" in result.stderr
+        assert "no live session matches" not in result.stderr
+        # Nothing was typed anywhere: not on the node, not into a local pane.
+        assert fake_ssh.calls() == []
+        assert not [c for c in fake.calls() if "send-keys" in c]
 
 
 class _BusyMap:

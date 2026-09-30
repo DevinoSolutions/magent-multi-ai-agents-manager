@@ -1601,6 +1601,31 @@ def kill_session(node: Node, sid: str) -> bool | None:
     return {0: True, 1: False}.get(result.returncode)
 
 
+# A pane is a screenful of text; a reply far past that is not one.
+CAPTURE_MAX_BYTES = 256 * 1024
+
+
+def capture_pane(node: Node, sid: str) -> str | None:
+    """The visible text of ``sid``'s pane on ``node`` (``capture-pane -p``),
+    decoded the way ``psmux.capture_pane`` decodes a local one. None when it
+    could not be read -- unreachable, no such session, a timeout past
+    ``PROBE_TIMEOUT_S``, a reply over ``CAPTURE_MAX_BYTES``: "could not read"
+    is never an empty pane. ``=sid:`` is the exact session's current pane."""
+    try:
+        result = run(
+            node,
+            tmux_argv("capture-pane", "-p", "-t", f"={sid}:"),
+            timeout_s=PROBE_TIMEOUT_S,
+            check=False,
+            max_stdout_bytes=CAPTURE_MAX_BYTES,
+        )
+    except RemoteError:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode("utf-8", "replace")
+
+
 def decoration_args(sid: str, nick: str, code_hint: bool) -> list[list[str]]:
     """The ten decoration commands of a node session: the SAME vocabulary as
     ``psmux.decoration_argv`` (status hints, the F1/F2 bindings, the window

@@ -1417,6 +1417,43 @@ class TestHasSession:
         assert remote_mux.has_session(NODE, "api") is None
 
 
+class TestCapturePane:
+    """``peek`` and ``sessions --json`` read a node session's pane with ONE
+    bounded ssh call; a node that does not answer is "could not read", never
+    a crash and never an empty pane."""
+
+    def test_the_capture_targets_the_exact_session_on_the_magent_socket(self, fake_ssh):
+        remote_mux.capture_pane(NODE, "api")
+        (call,) = fake_ssh.calls()
+        # `=api:` -- capture-pane takes a PANE target, where a bare `=api` is
+        # no pane (see decoration_args), and `api` alone would prefix-match.
+        assert call.argv[-1] == "bash -c 'tmux -L magent capture-pane -p -t =api:'"
+
+    def test_the_pane_text_comes_back(self, fake_ssh):
+        fake_ssh.set_reply("capture-pane", stdout="hello\nFable 5.1 · high\n")
+        assert remote_mux.capture_pane(NODE, "api") == "hello\nFable 5.1 · high\n"
+
+    @pytest.mark.parametrize("rc", [1, 255, 127])
+    def test_a_failed_capture_is_none(self, fake_ssh, rc):
+        fake_ssh.set_reply("capture-pane", stdout="partial", rc=rc)
+        assert remote_mux.capture_pane(NODE, "api") is None
+
+    def test_a_hung_node_is_none_within_the_probe_bound(self, fake_ssh, monkeypatch):
+        fake_ssh.set_mode("timeout")
+        monkeypatch.setattr(remote_mux, "PROBE_TIMEOUT_S", 1.0)
+        started = time.monotonic()
+        assert remote_mux.capture_pane(NODE, "api") is None
+        assert time.monotonic() - started < 4.5
+
+    def test_a_reply_past_the_cap_is_none(self, fake_ssh, monkeypatch):
+        fake_ssh.set_mode("flood")
+        monkeypatch.setattr(remote_mux, "CAPTURE_MAX_BYTES", 64 * 1024)
+        assert remote_mux.capture_pane(NODE, "api") is None
+
+    def test_no_ssh_client_is_none(self):
+        assert remote_mux.capture_pane(NODE, "api") is None
+
+
 class TestTheNumberReaders:
     # The readers are nodes' (the leaf owns the one load-sample parse);
     # remote_mux reaches them only through nodes._load_sample.
