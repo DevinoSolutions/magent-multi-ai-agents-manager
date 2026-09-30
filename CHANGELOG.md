@@ -5,6 +5,30 @@ All notable changes to magent are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The attention daemon comes back by itself after a restart.** After a
+  reboot, the next bring-up restarted the upload server and the Alt+V
+  listener, but nothing restarted the attention daemon, so title badges,
+  taskbar flashes and pushes stayed off until you ran `magent attention -d`
+  again. `magent serve` now watches the daemon, just as the daemon already
+  watches serve. It restarts a daemon that crashed or that a restart took
+  down, within about 30 seconds. It never starts a daemon you did not run,
+  or one you stopped with `magent attention --stop` or `magent down --all`.
+  It also skips a config whose attention signals are all turned off. Set
+  `MAGENT_ATTENTION_SUPERVISOR=0` to manage the daemon yourself.
+
+- **`magent status` no longer calls a daemon that a restart stopped
+  "CRASHED".** A reboot leaves behind the same heartbeat file a crash does,
+  so `status` sent you to the logs for a crash that never happened. It now
+  says "not running since the last restart" and exits 0, because nothing
+  failed. `status --json` reports `"attention": "off-since-restart"`. A
+  daemon that dies while the machine stays up is still CRASHED, with exit 3.
+  `magent doctor` has a new `attention` check that uses the same states. It
+  warns at worst.
+
 ## [3.19.4] - 2026-09-29
 
 ### Fixed

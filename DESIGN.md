@@ -1015,6 +1015,108 @@ when the upload server reads DEAD **and** the daemon is off **and** it would
 actually supervise (config on, env not opted out). Suggesting the daemon to
 someone who disabled it would be advice that does nothing.
 
+### The attention daemon is supervised by serve, and a restart is not a crash (2026-09-30)
+
+The decision above left one gap. The attention daemon supervised `serve`, but
+nothing supervised the daemon. On 2026-09-29 the owner restarted Windows. The
+next bring-up (`_start_psmux_and_upload`, the `--go`/menu launch path) started
+`serve`, and serve started the Alt+V listener. Nothing restarted the daemon.
+`status` then printed `CRASHED (daemon died — see logs)` about a daemon that had
+never crashed: the restart killed it before it could remove its heartbeat, and
+a leftover heartbeat was the crash marker.
+
+**1. Owner: `serve`.** The choice was between the bring-up path ensuring the
+daemon and serve's own supervisor thread ensuring it. Serve won, for two
+reasons.
+
+- The bring-up only runs when somebody launches. A daemon that crashes at 03:00
+  would stay dead until the next `--go`. That is the failure the upload-server
+  supervisor already fixed for serve.
+- Serve is the process that is effectively always up, and every entry point
+  already starts it: `--go`, the menu, `up` and `attach` (`serve --ensure`).
+
+So the supervision is now mutual, and each half covers the moment the other is
+dead. Serve runs a watchdog (`cli/attention_cmd.AttentionDaemonSupervisor`)
+that looks as soon as it binds and then every `WATCHDOG_INTERVAL_S` (30s). The
+first look is immediate because a serve that starts right after a reboot is
+exactly when the daemon is missing.
+
+*It revives only what was running.* The heartbeat file answers "was it
+running". Every clean stop removes it (`attention --stop`, `down --all`,
+Ctrl+C). A crash, a kill or a restart leaves it. So serve starts a daemon only
+when no daemon is live and a heartbeat lingers. A daemon the user never
+started, or stopped on purpose, stays stopped. A background process overruling
+a foreground decision would be the same kind of surprise as a watchdog nobody
+asked for. An explicit `settings.attention` autostart key was considered and
+left out: the heartbeat already records the user's intent, and there is no
+config switch whose absence means "yes".
+
+*It revives through the front door.* The revive runs the same `attention -d` a
+human types. Its `exclusive_lock("attention")` and live-pid check are what
+guarantee one daemon, so two serves on two ports, or a serve racing a human,
+end with one daemon and a "launch already in progress". It also skips a config
+the daemon would refuse. A config it cannot read, or one whose renderers are
+all off or unsupported, gets one log line and no spawn, rather than a spawn
+every cooldown that exits 1 forever.
+
+*The cooldown outlasts the launch.* `ATTENTION_RESPAWN_COOLDOWN_S` is 60s, and
+a test pins it above `procs.REGISTRATION_TIMEOUT_S`. The launcher holds the
+lock only until its child registers or that window runs out. A cooldown shorter
+than the window could start a second launcher beside a child that is merely
+slow ("A slow child is not a failed child"), and a late registration would
+leave two daemons.
+
+*Where the code lives.* `upload_server.run_server` takes generic
+`watchdogs` hooks and runs each on a daemon thread through `_run_watchdog`,
+after the bind. A serve that lost the port exits `PortInUse` having started
+nothing. The attention-specific judgement (pid, heartbeat, renderer plan)
+lives in `cli/attention_cmd.py` next to `_upload_watchdog`, so both halves of
+the mutual supervision sit in one file. `serve_cmd` builds the hook and hands
+it down, because a src module must not import the cli package (LS-A-001).
+
+*Two gates.* `MAGENT_ATTENTION_SUPERVISOR=0` is the opt-out, and like its three
+siblings it is a **test-isolation law**. A test that starts a real serve would
+otherwise start a real daemon behind it the moment its home held a heartbeat,
+and that daemon would badge the developer's windows with a pid no teardown
+knows. `tests/conftest.py` pins it to 0 for every tier, and every fixture that
+builds a child `env=` sets it next to `MAGENT_UPLOAD_SUPERVISOR`. The second
+gate is `launch.session0_disposition`. A serve in logon Session 0 (a foreground
+`magent serve` over ssh) would start a daemon on a desktop nobody sees, holding
+the `attention.pid` the real desktop's daemon needs, so serve supervises only
+where a launch would "run".
+
+**2. A restart is not a crash.** `procs.boot_time()` answers when the machine
+last started. It uses `GetTickCount64` on Windows, `sysctl kern.boottime` on
+macOS and `/proc/stat` `btime` elsewhere, all inside the `procs` leaf, so no
+business logic branches on `sys.platform`. `status` now has five attention
+states:
+
+- `crashed` is a lingering heartbeat from after the boot. It stays red and
+  exits 3.
+- `off-since-restart` is a lingering heartbeat whose last pulse predates the
+  boot. It prints "not running since the last restart" in yellow and exits 0.
+- `off` means no heartbeat. `on` and `stale` are unchanged.
+
+`off-since-restart` exits 0 because nothing failed. It is the same fact as
+`off`, plus the reason. Exit 3 means "something that should be running broke",
+and a monitor paging on every reboot would teach people to ignore it. The hint
+says what will actually happen: "the upload server restarts it" when a serving,
+supervising serve is up, otherwise the command to run. An unknown boot time
+keeps the old verdict. `doctor`'s `attention` check reads the same state
+machine and is WARN at worst.
+
+The same boot time closes a pid-reuse hole. `attention_cmd.daemon_pid()` treats
+a pid file written before the boot as stale, whatever that pid is doing now. A
+restart leaves the file behind and Windows hands pid numbers out again, and a
+recycled pid would read as a live daemon: `status` would report ON and serve
+would never revive the real one.
+
+*Known gap.* Windows Fast Startup ("Shut down" with hybrid boot) resumes a
+hibernated kernel, so the uptime counter does not reset and the boot time is
+the last cold boot. A daemon killed by a Fast-Startup shutdown still reads
+`crashed`, which is the old behaviour, and serve still revives it, because
+revival does not depend on the boot time. A real Restart always cold-boots.
+
 ### One port, one server (2026-09-26)
 
 The watchdog above, `serve --ensure` and a hand-run `magent serve` can each

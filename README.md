@@ -214,6 +214,12 @@ If it *isn't* working you will be told, rather than left guessing:
 
 To own the listener's lifetime yourself, set `MAGENT_HOTKEY_SUPERVISOR=0`; `status` still reports whether one is running.
 
+#### The attention daemon and the upload server keep each other alive
+
+`magent attention -d` restarts a dead upload server, and `magent serve` restarts the attention daemon. Serve checks as soon as it starts and then every 30 seconds. It restarts a daemon that crashed or that a reboot took down, so after a restart the next `magent --go`, `magent up` or `magent attach` brings back badges and flashes along with Alt+V. It never starts a daemon you did not run, or one you stopped with `magent attention --stop` or `magent down --all`. Set `MAGENT_ATTENTION_SUPERVISOR=0` to manage the daemon yourself.
+
+`magent status` tells the cases apart. `CRASHED` (exit 3) means the daemon died while the machine stayed up. `not running since the last restart` (exit 0) means a reboot stopped it. A plain `off` means it was never started or was stopped on purpose.
+
 ## Usage
 
 Run `magent` with no arguments for the interactive menu:
