@@ -5131,12 +5131,18 @@ def _sysbin(
     return sysbin
 
 
-def _node_payload(scope: UserScope | None = None, *, token: str | None = None) -> bytes:
+def _node_payload(
+    scope: UserScope | None = None,
+    *,
+    token: str | None = None,
+    claude_token: str | None = None,
+) -> bytes:
     return remote_mux.build_payload(
         scope if scope is not None else _scope(),
         gh_token=token,
         gh_login="demo" if token else None,
         state_hook=HOOK_TEXT,
+        claude_token=claude_token,
     )
 
 
@@ -5264,11 +5270,14 @@ def _member(name: str, *, link: str | None = None) -> tarfile.TarInfo:
 class TestProvisionShUnderRealBash:
     def test_an_empty_pc_provisions_with_no_tool_on_the_node(self, tmp_path):
         # R-F1: no gh login, no gh and no claude on the node -- rc 0, and the
-        # state hook is the one thing installed.
+        # state hook is the one thing installed. git's config is left alone,
+        # and the missing Claude token names the PC-side repair.
         r = _run_provision(tmp_path, _node_payload())
         assert r.returncode == 0, r.stderr
         assert _rows(r) == {
             "gh": "warn",
+            "git": "skip",
+            "claude_auth": "warn",
             "state_hook": "did",
             "settings": "did",
             "mcp": "skip",
@@ -5348,11 +5357,26 @@ class TestProvisionShUnderRealBash:
     def test_a_second_run_only_skips(self, tmp_path):
         gh = make_fake_ssh(tmp_path, name="gh")
         gh.set_reply("api user", stdout="demo\n")
-        payload = _node_payload(_scope(settings={"model": "opus"}), token=TOKEN)
-        _run_provision(tmp_path, payload, fakes=(gh,))
-        r = _run_provision(tmp_path, payload, fakes=(gh,))
+        # A real git, with gh already its github.com helper -- as a real
+        # `gh auth setup-git` leaves it (the fake gh writes no config).
+        sysbin = _sysbin(tmp_path, (*PROVISION_TOOLS, "git"), name="sysbin-git")
+        (tmp_path / "node").mkdir(exist_ok=True)
+        (tmp_path / "node" / ".gitconfig").write_text(
+            '[credential "https://github.com"]\n'
+            "\thelper =\n"
+            "\thelper = !gh auth git-credential\n",
+            encoding="utf-8",
+        )
+        payload = _node_payload(
+            _scope(settings={"model": "opus"}), token=TOKEN, claude_token=CLAUDE_DECOY
+        )
+        first = _run_provision(tmp_path, payload, fakes=(gh,), sysbin=sysbin)
+        assert _rows(first)["git"] == "did", first.stdout
+        r = _run_provision(tmp_path, payload, fakes=(gh,), sysbin=sysbin)
         assert r.returncode == 0, r.stderr
-        assert set(_rows(r).values()) == {"skip"}
+        rows = _rows(r)
+        assert {"git", "claude_auth", "claude_onboarding"} <= rows.keys()
+        assert set(rows.values()) == {"skip"}, rows
 
     def test_force_reaches_the_applier(self, tmp_path):
         payload = _node_payload()
