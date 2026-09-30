@@ -5,6 +5,34 @@ All notable changes to magent are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **An ssh login no longer leaves an upload server, Alt+V listener or
+  attention daemon behind in Session 0 (Windows).** Only `magent up` and
+  `magent serve --ensure` used to hand off to the desktop. Now
+  `magent attention -d` hands off too. `--go`, the menu's `u`, a foreground
+  `magent serve` and the attention daemon's watchdog refuse to start a daemon
+  there, and they name the reason instead of printing an upload URL nothing
+  will answer. A Session-0 server held the port the desktop's own Alt+V
+  needed. `MAGENT_SESSION0_POLICY=allow` still runs everything in place on a
+  headless host.
+- **`--go` and the menu no longer start a second upload server on every
+  bring-up.** They now check the port first, like every other spawner. The
+  extra server could only fail with "port in use", which left a warning in
+  `upload.log` each time.
+
+### Added
+
+- **`magent doctor` reports magent's own daemons stranded in Session 0
+  (Windows).** This is the `daemons-session0` check. It names each upload
+  server, Alt+V listener or attention daemon an ssh login left there, with
+  the elevated `taskkill` and the command to restart it on the desktop.
+  `magent status` prints the same line on stderr, and `status --json` gains a
+  `daemons_session0` count. The check only warns and never changes the exit
+  code.
+
 ## [3.19.4] - 2026-09-29
 
 ### Fixed

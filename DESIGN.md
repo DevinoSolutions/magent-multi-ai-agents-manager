@@ -1065,6 +1065,23 @@ not a crash for Sentry. The CLI shell prints the reason and exits 1 instead of
 a traceback. An address that cannot be bound for any other reason (a Tailscale
 IP that went away) still degrades with a warning, as before.
 
+One spawner never asked first. Every `--go` and menu bring-up spawned
+`magent serve` without looking. On a machine whose server was already up, that
+second serve could only die of `PortInUse`: a WARNING in `upload.log` on every
+bring-up, which read like a duplicate-server fault. It now goes through
+`ensure_upload_server`, the same probe-then-spawn every other spawner uses.
+
+Audited and left as they are:
+- **Two addresses at once.** Two serves on the default addresses cannot both
+  bind, because loopback is always claimed first and is exclusive. Two
+  explicit, disjoint `--host` addresses are two servers by the user's choice.
+- **Session 0 does not change the answer.** Sockets are machine-wide, so a
+  Session-0 serve conflicts with the desktop's like any other process.
+- **The 0.3s port probe can say "free" wrongly.** It happens when a wedged
+  serve's backlog is full, or when a server is bound only to a non-loopback
+  address. The spawn it lets through dies of `PortInUse` at the watchdog's
+  cooldown pace, so it cannot produce a second server.
+
 Pins:
 - `tests/unit/test_upload_server.py::TestOnePortOneServer` (real sockets,
   current OS, including the set-before-bind order);
@@ -1852,6 +1869,66 @@ TestEnsureHandsOffFromSessionZero`, and `tests/e2e/test_session0_handoff.py`
 `MAGENT_SESSION0_POLICY=allow` for every tier, and every fixture that builds an
 explicit child `env=` carries it: a CI runner is legitimately non-interactive,
 and the default would have it writing real scheduled tasks.
+
+### No daemon is planted in Session 0, and the ones already there are named (2026-09-30)
+
+The hand-off covered the two commands `magent attach` fires. Five other paths
+still left a SURVIVOR in Session 0 whenever they ran there, and all but the
+last are one ssh login away: `--go` and the menu's `u` (a detached serve plus
+an Alt+V listener), a foreground `magent serve` (its listener supervisor), and
+`magent attention -d` together with that daemon's own upload watchdog. The
+cost is sharper than a stranded psmux server's. A Session-0 serve holds the
+loopback port, so the desktop's serve dies of "port in use" while the desktop's
+Alt+V talks to a server that can see none of its sessions. A Session-0
+listener's keyboard hook never sees a key typed at the desktop.
+
+The same two altitudes apply, through the same policy function. The SEAMS every
+spawner passes through only refuse, via `launch.session0_block(base)`, which is
+`session0_disposition` plus the shared wording: `ensure_upload_server`,
+`UploadServerSupervisor.tick`, `start_hotkey_listener` and serve's
+`_supervise_hotkey`. The watchdog's refusal is logged once per cooldown, not
+once per poll. The listener seam refuses before `magent.hotkey` is imported, so
+the refusal is testable on every OS. Serve's supervisor says it once and stands
+down instead of retrying every interval for the life of the server. `--go`
+prints the serve refusal in place of an upload URL nothing will answer. The one
+COMMAND shell among them, `attention -d`, hands off exactly like
+`serve --ensure`: it rebuilds its argv from its parameters, with the same budget
+constant and the same refusal wording. `--stop` is never handed off, because
+stopping is not planting.
+
+A foreground `magent serve`, `magent hotkey` or `magent attention` typed over
+ssh is left alone. It dies with the ssh job and plants nothing that outlives
+the typing.
+
+**The ones already there.** `status`, as one stderr line, and `doctor`'s
+`daemons-session0` check (WARN at worst) name them, and `status --json` carries
+an additive `daemons_session0` count. This follows the `psmux_session0`
+precedent: none of it moves the 0/1/3 contract. The lookup works like this:
+
+- **Identity** comes from magent's own pid files. A high-integrity process's
+  command line cannot be read from the desktop, so the pid file is the only
+  record of which process is which daemon.
+- **Liveness and session** come from `procs.session0_residents`: one snapshot
+  plus the handle-free `session_id_of`.
+- **When to ask** is decided by `active_console_session_id`, and only whether a
+  desktop exists. On a headless host Session 0 is where daemons belong.
+- **Recycled pids** are filtered out by image name: only `python*`/`magent*`
+  images count. A stale pid file must never accuse a service.
+
+That identity source forced one change underneath. `pid_alive` needs a handle,
+so it answered False for exactly these processes, and `listener_pid` /
+`daemon_pid` deleted their pid files as stale, destroying the evidence on the
+first `status`. They now delete only when `procs.pid_gone` holds, meaning no
+session either. For a live-but-unopenable pid they return None ("not ours to
+use") and keep the file.
+
+Proof:
+- `tests/unit/test_session0_daemons.py` (every seam refuses and the command
+  shell hands off);
+- `tests/unit/test_session0_diagnostic.py` (residents, `pid_gone`, the kept pid
+  files, the collection and the wording);
+- `TestSessionZeroDaemons` in `test_status.py` and `TestCheckDaemonsSession0`
+  in `test_doctor.py`.
 
 ### The attach client is the renderer, so the human's colour setting wins (2026-09-13)
 
