@@ -667,9 +667,26 @@ class TestBootTime:
 
         monkeypatch.setattr(procs, "boot_time", lambda: 1000.0)
 
-        assert procs.predates_boot(999.0) is True
+        assert procs.predates_boot(1000.0 - procs.BOOT_CLOCK_SLACK_S - 1) is True
         assert procs.predates_boot(1000.0) is False
         assert procs.predates_boot(5000.0) is False
+
+    def test_a_timestamp_just_before_the_boot_is_given_the_benefit_of_the_doubt(
+        self, monkeypatch
+    ):
+        # The boot time is derived, not recorded: Windows computes it as "now
+        # minus uptime", so a clock correction after the boot moves it, and
+        # Linux's btime is rounded. A pid file a LIVE listener wrote seconds
+        # after the boot must never read as pre-boot -- that verdict discards it
+        # and a supervisor starts a second listener beside the first (two
+        # keyboard hooks, every Alt+V pasted twice). Erring the other way only
+        # costs a very fast restart the old wording.
+        from magent import procs
+
+        monkeypatch.setattr(procs, "boot_time", lambda: 1000.0)
+
+        assert procs.BOOT_CLOCK_SLACK_S >= 10
+        assert procs.predates_boot(1000.0 - procs.BOOT_CLOCK_SLACK_S + 1) is False
 
     def test_an_unknown_boot_time_never_claims_a_timestamp_predates_it(
         self, monkeypatch

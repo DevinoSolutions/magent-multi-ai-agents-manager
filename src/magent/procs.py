@@ -157,14 +157,26 @@ def boot_time() -> float | None:
         return None
 
 
+# How far before the boot a timestamp must be to count as "before the boot".
+# The boot time is derived, not recorded -- Windows computes it as now minus the
+# uptime, so a wall-clock correction after the boot moves it, and Linux's btime
+# is rounded -- and the two ways of being wrong are not the same size. A pid
+# file a LIVE listener or daemon wrote just after the boot, read as pre-boot,
+# is discarded and a supervisor starts a second one beside it. A heartbeat from
+# just before a very fast restart, read as newer than the boot, only gets the
+# wording it had before boot_time existed.
+BOOT_CLOCK_SLACK_S = 30.0
+
+
 def predates_boot(timestamp: float) -> bool:
-    """True when ``timestamp`` (epoch seconds) is older than the last boot.
+    """True when ``timestamp`` (epoch seconds) is older than the last boot by
+    more than ``BOOT_CLOCK_SLACK_S``.
 
     False when it is not -- and False when the boot time is unknown, so an
     unknown boot never re-labels anything.
     """
     boot = boot_time()
-    return boot is not None and timestamp < boot
+    return boot is not None and timestamp < boot - BOOT_CLOCK_SLACK_S
 
 
 def current_session_id() -> int | None:
