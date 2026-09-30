@@ -613,10 +613,13 @@ def ensure_token(
     home: Path | None = None,
     now: float | None = None,
     stdin: int | None = None,
+    force: bool = False,
 ) -> Ensured:
     """The stored token, minted first when there is none -- or it is due for
-    renewal, or its file cannot be trusted -- and a human is there to approve
-    it (``interactive``). Never mints twice for one call; never raises."""
+    renewal, or its file cannot be trusted, or ``force`` (``magent node auth
+    refresh``: Anthropic rejected it) -- and a human is there to approve it
+    (``interactive``). Never mints twice for one call; never raises. A mint
+    that fails keeps the stored token, and says so in ``reason``."""
     now = time.time() if now is None else now
     why = ""
     try:
@@ -624,7 +627,7 @@ def ensure_token(
     except TokenFileError as exc:
         stored = None
         why = f"{exc} -- run: {REFRESH_COMMAND}"
-    if stored is not None and not stored.renew_due(now):
+    if stored is not None and not stored.renew_due(now) and not force:
         return Ensured(stored)
     if not interactive:
         if stored is not None:

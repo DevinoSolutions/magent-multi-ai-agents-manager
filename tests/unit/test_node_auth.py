@@ -386,6 +386,43 @@ class TestEnsure:
         assert stored is not None
         assert stored.token == TOKEN
 
+    def test_force_mints_over_a_token_that_is_not_due(self, tmp_path, fake_claude):
+        # `magent node auth refresh`: Anthropic rejected a token its year has
+        # not ended -- only a new mint repairs that.
+        node_auth.write_token(OTHER, home=tmp_path)
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        got = node_auth.ensure_token(
+            interactive=True,
+            force=True,
+            out=lambda _s: None,
+            home=tmp_path,
+            stdin=subprocess.DEVNULL,
+        )
+        assert got.minted
+        assert got.token is not None
+        assert got.token.token == TOKEN
+        stored = node_auth.read_token(tmp_path)
+        assert stored is not None
+        assert stored.token == TOKEN
+
+    def test_a_forced_mint_that_fails_keeps_the_stored_token(
+        self, tmp_path, fake_claude
+    ):
+        node_auth.write_token(OTHER, home=tmp_path)
+        fake_claude.set_reply("setup-token", stdout="nope\n", rc=1)
+        got = node_auth.ensure_token(
+            interactive=True,
+            force=True,
+            out=lambda _s: None,
+            home=tmp_path,
+            stdin=subprocess.DEVNULL,
+        )
+        assert not got.minted
+        assert got.token is not None
+        assert got.token.token == OTHER
+        assert got.reason.startswith("renewal failed:")
+        assert OTHER not in got.reason
+
     def test_an_untrusted_file_without_a_terminal_names_the_repair(self, tmp_path):
         path = node_auth.token_path(tmp_path)
         path.parent.mkdir(parents=True)
