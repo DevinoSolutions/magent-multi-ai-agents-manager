@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 from magent import psmux, tailnet
 from magent.icons import render_icon
@@ -1601,6 +1601,38 @@ def _supervise_psmux_priority(
             return
 
 
+# --- Caller-supplied watchdogs ----------------------------------------------
+# Hooks the `serve` command hands in, each run on its own daemon thread for as
+# long as the server runs. Generic on purpose: the one in use today keeps the
+# attention daemon alive (cli/attention_cmd.attention_watchdog), and that needs
+# the daemon's pid/heartbeat/renderer judgement, which lives in the cli package
+# this module must never import (LS-A-001). Same cadence as the two
+# supervisors above.
+WATCHDOG_INTERVAL_S = 30.0
+
+
+def _run_watchdog(
+    tick: Callable[[], None],
+    stop_event: threading.Event,
+    interval: float = WATCHDOG_INTERVAL_S,
+) -> None:
+    """Call ``tick`` now, then once an interval until ``stop_event`` is set.
+
+    The first look is immediate: a serve that starts right after a restart is
+    exactly when whatever it watches is missing. A tick that raises is a log
+    line and another try next interval -- a watchdog must never be able to take
+    down the server it rides on.
+    """
+    log = get_logger("upload")
+    while True:
+        try:
+            tick()
+        except Exception:
+            log.exception("watchdog: check failed")
+        if stop_event.wait(interval):
+            return
+
+
 def _serve_bind(server: ThreadingHTTPServer, log: logging.Logger) -> None:
     """``serve_forever`` for a SECONDARY bind, on its own daemon thread.
 
@@ -1618,7 +1650,10 @@ def _serve_bind(server: ThreadingHTTPServer, log: logging.Logger) -> None:
 
 
 def run_server(
-    port: int = 8080, config_path: str | None = None, host: str | None = None
+    port: int = 8080,
+    config_path: str | None = None,
+    host: str | None = None,
+    watchdogs: Sequence[Callable[[], None]] = (),
 ) -> None:
     log = get_logger("upload")
     UploadHandler.config_path = config_path
@@ -1704,6 +1739,15 @@ def run_server(
         target=_supervise_psmux_priority, args=(boost_stop,), daemon=True
     ).start()
 
+    # ...and whatever the command shell asked this server to keep an eye on.
+    # After the bind, like the two above: a serve that lost the port to another
+    # one exits with PortInUse and must not have started anything on the way.
+    watchdog_stop = threading.Event()
+    for tick in watchdogs:
+        threading.Thread(
+            target=_run_watchdog, args=(tick, watchdog_stop), daemon=True
+        ).start()
+
     # Why this is not a bare `try/finally` any more: serve died silently twice
     # in one day and left NOTHING behind -- no traceback (a detached process has
     # no console), no log line, only a pid file whose process was gone. The
@@ -1725,6 +1769,7 @@ def run_server(
     finally:
         hotkey_stop.set()
         boost_stop.set()
+        watchdog_stop.set()
         for s in servers[1:]:
             s.shutdown()  # called from a different thread than its serve_forever -> safe
         for s in servers:

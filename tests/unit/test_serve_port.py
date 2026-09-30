@@ -117,7 +117,9 @@ class TestServeBlockingPathUsesConfiguredPort:
         result = runner.invoke(cli.main, ["--config", cfg, "serve"])
 
         assert result.exit_code == 0, result.output
-        assert served == [{"port": 8034, "config_path": cfg, "host": None}]
+        assert served == [
+            {"port": 8034, "config_path": cfg, "host": None, "watchdogs": []}
+        ]
 
     def test_explicit_port_still_wins(self, runner, tmp_path, served):
         cfg = _write_config(tmp_path / "magent.config.json", port=8034)
@@ -125,7 +127,9 @@ class TestServeBlockingPathUsesConfiguredPort:
         result = runner.invoke(cli.main, ["--config", cfg, "serve", "-p", "9099"])
 
         assert result.exit_code == 0, result.output
-        assert served == [{"port": 9099, "config_path": cfg, "host": None}]
+        assert served == [
+            {"port": 9099, "config_path": cfg, "host": None, "watchdogs": []}
+        ]
 
     def test_missing_config_falls_back_to_8033(self, runner, tmp_path, served):
         missing = str(tmp_path / "nope.json")
@@ -134,7 +138,12 @@ class TestServeBlockingPathUsesConfiguredPort:
 
         assert result.exit_code == 0, result.output
         assert served == [
-            {"port": _FALLBACK_UPLOAD_PORT, "config_path": missing, "host": None}
+            {
+                "port": _FALLBACK_UPLOAD_PORT,
+                "config_path": missing,
+                "host": None,
+                "watchdogs": [],
+            }
         ]
 
 

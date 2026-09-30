@@ -236,6 +236,7 @@ class _World:
         # default, so this file still says what it is exercising if the
         # default ever changes.
         env["MAGENT_UPLOAD_SUPERVISOR"] = "1"
+        env["MAGENT_ATTENTION_SUPERVISOR"] = "0"
         env["MAGENT_UPLOAD_RESPAWN_COOLDOWN_S"] = str(_COOLDOWN_S)
         # ...and the psmux priority sweep reaches processes by IMAGE NAME, which
         # no HOME redirect contains: a test-spawned serve/daemon must never

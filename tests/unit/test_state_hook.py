@@ -289,6 +289,7 @@ class TestModuleForm:
             "HOMEPATH": tail or os.sep,
             "MAGENT_HOTKEY_SUPERVISOR": "0",
             "MAGENT_UPLOAD_SUPERVISOR": "0",
+            "MAGENT_ATTENTION_SUPERVISOR": "0",
             "MAGENT_PSMUX_BOOST": "0",
             "MAGENT_SESSION0_POLICY": "allow",
         }

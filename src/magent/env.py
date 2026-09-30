@@ -92,6 +92,20 @@ class MagentEnv(BaseSettings):
     # settable -- the e2e tier drives a real revive twice and would otherwise
     # have to sit out the production default to prove the second one.
     upload_respawn_cooldown_s: float | None = None
+    # Whether `magent serve` keeps the attention daemon alive (see
+    # cli/attention_cmd.AttentionDaemonSupervisor) -- the other half of the
+    # mutual supervision above. On by default: after a restart the bring-up
+    # brings serve and the Alt+V listener back, and nothing else ever brought
+    # the attention daemon back. It only revives a daemon that was running and
+    # did not stop cleanly; a daemon never started or stopped on purpose is
+    # left alone.
+    #
+    # The fourth member of the same test-isolation law: a test that starts a
+    # real `magent serve` would otherwise start a real attention daemon behind
+    # it, badging and flashing the developer's own windows. tests/conftest.py
+    # pins it to 0 for every tier, and every fixture that builds a child env
+    # sets it alongside upload_supervisor.
+    attention_supervisor: bool = True
     # Whether magent raises every live psmux process to ABOVE_NORMAL priority
     # (see psmux.boost_priority). On by default -- psmux processes are the
     # keystroke path for every agent pane, they are I/O-bound (blocked on a

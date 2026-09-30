@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,7 +21,7 @@ from magent.cli.app import main
 from magent.cli.config_io import _load_config_or_exit
 from magent.lockfile import LockHeld, exclusive_lock
 from magent.paths import find_config
-from magent.procs import await_registration, pid_alive
+from magent.procs import await_registration, pid_alive, predates_boot
 from magent.style import style
 from magent.titles import get_leaf_name
 
@@ -41,12 +42,19 @@ _NOTHING_TO_DO = (
 
 
 def daemon_pid() -> int | None:
-    """PID of the running attention daemon, or None. Clears a stale pid file."""
+    """PID of the running attention daemon, or None. Clears a stale pid file.
+
+    A pid file written before the last boot is stale whatever its pid is doing
+    now: a restart kills the daemon without letting it remove the file, and the
+    OS hands pid numbers out again, so the recorded one can come back on an
+    unrelated process. Believing it would make `status` report a daemon that is
+    not there and make serve's supervisor leave the real one dead."""
     try:
         pid = int(_PID_PATH.read_text().strip())
+        written = _PID_PATH.stat().st_mtime
     except (OSError, ValueError):
         return None
-    if pid_alive(pid):
+    if pid_alive(pid) and not predates_boot(written):
         return pid
     with contextlib.suppress(OSError):
         _PID_PATH.unlink()
@@ -311,6 +319,198 @@ def _setup_from_config(
         att, plat, engine, str(topic) if topic else None
     )
     return engine, renderers, warnings, cfg
+
+
+# --- serve's half of the mutual supervision ---------------------------------
+# `attention -d` keeps `magent serve` alive (_upload_watchdog above); this is
+# the other direction. Measured after a Windows restart: the bring-up brought
+# serve and the Alt+V listener back, and nothing ever brought the attention
+# daemon back -- `status` then called it CRASHED, which it had not. Serve is
+# the process that is effectively always up, so it is the one that looks.
+#
+# The code lives here and not in upload_server.py, which only runs the hook:
+# a src module must not import the cli package (LS-A-001), and this half needs
+# the daemon's own pid/heartbeat/renderer judgement, all of which live here.
+# DESIGN.md section 2 "The attention daemon is supervised by serve".
+
+# Minimum seconds between two revive attempts. It must outlast the launcher's
+# registration window (procs.REGISTRATION_TIMEOUT_S, pinned by test): the `-d`
+# launcher holds the attention lock only until its child registers or that
+# window runs out, and a second launcher started beside a child that is merely
+# slow would end as two daemons.
+ATTENTION_RESPAWN_COOLDOWN_S = 60.0
+
+
+def attention_supervision_enabled() -> bool:
+    """Whether MAGENT_ATTENTION_SUPERVISOR permits serve to keep the attention
+    daemon alive. A serve must never die of an environment variable it does not
+    use, so an env that no longer validates degrades to the default (supervise)
+    with a log line -- the same posture as ``upload_supervision_enabled``."""
+    from pydantic import ValidationError
+
+    from magent.env import get_env  # heavy subsystem: in-body per policy
+    from magent.log import get_logger  # heavy subsystem: in-body per policy
+
+    try:
+        return get_env().attention_supervisor
+    except ValidationError:
+        get_logger("attention").warning(
+            "attention supervisor: environment did not validate; supervising anyway"
+        )
+        return True
+
+
+def attention_daemon_argv(config_path: str | None) -> list[str]:
+    """The argv serve runs to revive the daemon: the SAME `attention -d` a
+    human types. Its lock and live-pid check are what guarantee there is never
+    a second daemon, and its renderer validation is the daemon's own."""
+    args = [sys.executable, "-m", "magent"]
+    if config_path:
+        args += ["--config", config_path]
+    return [*args, "attention", "-d"]
+
+
+class AttentionDaemonSupervisor:
+    """Revives an attention daemon that was running and is gone, at most once
+    per cooldown.
+
+    "Was running" is the heartbeat file. Every clean stop removes it (`attention
+    --stop`, `down --all`, Ctrl+C) and a crash, a kill or a restart leaves it --
+    the same marker `status` already reads to tell "crashed" from "off". So a
+    daemon the user never started, or stopped on purpose, is never started
+    behind their back; one that died, or that a reboot took down, is.
+    """
+
+    def __init__(
+        self,
+        config_path: str | None = None,
+        *,
+        cooldown_s: float = ATTENTION_RESPAWN_COOLDOWN_S,
+        now: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._config_path = config_path
+        self._cooldown = cooldown_s
+        self._now = now
+        self._last_spawn: float | None = None
+        self._said_no_work = False
+
+    @property
+    def cooldown_s(self) -> float:
+        return self._cooldown
+
+    def _has_work(self) -> bool:
+        """Whether `attention -d` would start at all under the current config.
+
+        Asked on every revive, not once: the config can change under a serve
+        that runs for weeks. A config it cannot read, or one whose every
+        renderer is off or unsupported, is a daemon that would exit 1 -- and
+        spawning that once a cooldown forever is a respawn loop that can only
+        fail. Said once in the log, not once a tick."""
+        from pydantic import ValidationError
+
+        from magent.config import load_config  # heavy subsystem: in-body per policy
+        from magent.env import get_env  # heavy subsystem: in-body per policy
+        from magent.log import get_logger  # heavy subsystem: in-body per policy
+        from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+        try:
+            cfg = load_config(str(find_config(self._config_path)))
+        except (ValueError, OSError) as e:
+            reason = f"config unreadable ({e})"
+        else:
+            try:
+                topic = get_env().ntfy_topic
+            except ValidationError:
+                topic = None
+            renderers, _warnings = _plan_renderers(
+                cfg.settings.attention,
+                get_platform(),
+                engine_from_config(cfg),
+                str(topic) if topic else None,
+            )
+            if renderers:
+                self._said_no_work = False
+                return True
+            reason = _NOTHING_TO_DO
+        if not self._said_no_work:
+            get_logger("attention").warning(
+                "attention supervisor: not restarting the daemon: %s", reason
+            )
+            self._said_no_work = True
+        return False
+
+    def tick(self) -> bool:
+        """One check. True when a revive was issued."""
+        from magent.launch import spawn_detached  # heavy subsystem: in-body per policy
+        from magent.log import (  # heavy subsystem: in-body per policy
+            get_logger,
+            heartbeat_age,
+        )
+
+        if daemon_pid() is not None:
+            return False
+        age = heartbeat_age(HEARTBEAT_NAME)
+        if age is None:
+            return False  # never started, or stopped cleanly
+        now = self._now()
+        if self._last_spawn is not None and (now - self._last_spawn) < self._cooldown:
+            return False
+        if not self._has_work():
+            return False
+        self._last_spawn = now
+        why = (
+            "not running since the last restart"
+            if predates_boot(time.time() - age)
+            else "the daemon died without stopping cleanly"
+        )
+        # ASCII only: this line goes to a rotating logfile that gets read back
+        # through whatever the host console's code page happens to be.
+        get_logger("attention").warning(
+            "attention supervisor: %s; starting magent attention -d", why
+        )
+        spawn_detached(attention_daemon_argv(self._config_path))
+        return True
+
+
+def attention_watchdog(config_path: str | None) -> Callable[[], None] | None:
+    """The per-interval hook ``magent serve`` runs, or None when serve must not
+    supervise the attention daemon.
+
+    Two gates. ``MAGENT_ATTENTION_SUPERVISOR`` is the opt-out -- and the reason
+    a test that starts a real serve can be sure no real daemon starts behind
+    it. The logon-session disposition is the other: a serve in Windows logon
+    Session 0 (a foreground `magent serve` over ssh) would start a daemon that
+    badges a desktop nobody can see and holds the attention.pid the real
+    desktop's daemon needs, so it only supervises where a launch would "run".
+    """
+    from magent.launch import (  # heavy subsystem: in-body per policy
+        session0_disposition,
+    )
+    from magent.log import get_logger  # heavy subsystem: in-body per policy
+    from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+    log = get_logger("attention")
+    if not attention_supervision_enabled():
+        log.info("attention supervisor: disabled by MAGENT_ATTENTION_SUPERVISOR")
+        return None
+    if session0_disposition(get_platform()) != "run":
+        log.info("attention supervisor: off in a non-interactive logon session")
+        return None
+    supervisor = AttentionDaemonSupervisor(config_path)
+    log.info(
+        "attention supervisor: watching the daemon (revive cooldown %.0fs)",
+        supervisor.cooldown_s,
+    )
+
+    def _tick() -> None:
+        try:
+            supervisor.tick()
+        except Exception:
+            # Supervision must never be able to take down the server it rides
+            # on -- that is the thing actually serving uploads.
+            log.exception("attention supervisor: check failed")
+
+    return _tick
 
 
 @main.command("attention")

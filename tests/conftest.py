@@ -202,6 +202,13 @@ def _isolate_magent_home(request, tmp_path, monkeypatch):
     # the machine running the suite, on the config's port, with no pid for any
     # teardown to kill. Tests that are ABOUT the supervisor set it back to "1".
     monkeypatch.setenv("MAGENT_UPLOAD_SUPERVISOR", "0")
+    # ...and its mirror image: `magent serve` supervises the attention daemon.
+    # Any test that runs a real serve (unit `run_server`, every e2e/dist/soak
+    # serve fixture) would otherwise start a REAL detached `attention -d` behind
+    # it the moment the redirected home held an attention heartbeat -- a daemon
+    # that badges and flashes the developer's own windows and that no teardown
+    # knows the pid of. Tests that are ABOUT that supervisor set it back to "1".
+    monkeypatch.setenv("MAGENT_ATTENTION_SUPERVISOR", "0")
     # ...and a second, for the sharpest reason of the three. The psmux priority
     # sweep (psmux.boost_priority) is the ONE thing in this product that reaches
     # processes it did not spawn, by IMAGE NAME, and no HOME redirect can
