@@ -2065,6 +2065,26 @@ class TestUploadServerSupervisor:
 
         assert "recorded pid 4321 is alive" in caplog.text
 
+    def test_a_live_recorded_pid_never_stops_a_respawn(self, monkeypatch):
+        # The pid file is read for the LOG LINE only. A live pid on record --
+        # a wedged serve, or a number the OS handed out again after a restart --
+        # must not stand in for a server that does not answer.
+        spawned = self._wire(monkeypatch, alive=[False])
+        monkeypatch.setattr("magent.upload_server.server_pid", lambda _p: 4321)
+        monkeypatch.setattr(launch, "pid_alive", lambda _p: True)
+        sup = launch.UploadServerSupervisor(8099, now=_FakeClock())
+
+        assert sup.tick() is True
+        assert len(spawned) == 1
+
+    def test_an_answering_port_is_left_alone_with_no_pid_on_record(self, monkeypatch):
+        spawned = self._wire(monkeypatch, alive=[True])
+        monkeypatch.setattr("magent.upload_server.server_pid", lambda _p: None)
+        sup = launch.UploadServerSupervisor(8099, now=_FakeClock())
+
+        assert sup.tick() is False
+        assert spawned == []
+
     def test_no_pid_file_says_so(self, monkeypatch, caplog):
         self._wire(monkeypatch, alive=[False])
         monkeypatch.setattr("magent.upload_server.server_pid", lambda _p: None)

@@ -1390,6 +1390,59 @@ class TestStopServer:
         assert not pid_file.exists()
 
 
+class TestServerPidAcrossARestart:
+    """A restart leaves upload_server-<port>.pid behind and the OS reuses pid
+    numbers. server_pid is what `status` (DEAD vs off), `stop_server` (what to
+    taskkill) and the phone-URL port pick all read, so a recycled pid there was
+    a DEAD upload server after every reboot -- and a `down --all` that killed
+    whatever process now wore the old number."""
+
+    def _pre_boot(self, tmp_path, monkeypatch, *, boot=5000.0):
+        import os
+
+        import magent.upload_server as mod
+
+        pid_file = tmp_path / "upload_server-9999.pid"
+        pid_file.write_text("4321")
+        os.utime(pid_file, (1000.0, 1000.0))
+        monkeypatch.setattr(mod, "_pid_path", lambda port: pid_file)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: boot)
+        return mod, pid_file
+
+    def test_a_pid_file_from_before_the_boot_names_no_server(
+        self, tmp_path, monkeypatch
+    ):
+        mod, pid_file = self._pre_boot(tmp_path, monkeypatch)
+
+        assert mod.server_pid(9999) is None
+        assert not pid_file.exists()  # nothing of ours: cleared, like the others
+
+    def test_a_pid_file_written_since_the_boot_is_read_as_before(
+        self, tmp_path, monkeypatch
+    ):
+        mod, pid_file = self._pre_boot(tmp_path, monkeypatch, boot=500.0)
+
+        assert mod.server_pid(9999) == 4321
+        assert pid_file.exists()
+
+    def test_an_unknown_boot_time_changes_nothing(self, tmp_path, monkeypatch):
+        mod, _pid_file = self._pre_boot(tmp_path, monkeypatch)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: None)
+
+        assert mod.server_pid(9999) == 4321
+
+    def test_stop_never_kills_a_pid_recorded_before_the_boot(
+        self, tmp_path, monkeypatch
+    ):
+        mod, _pid_file = self._pre_boot(tmp_path, monkeypatch)
+        monkeypatch.setattr(mod.sys, "platform", "win32")
+        calls = []
+        monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: calls.append(a))
+
+        assert mod.stop_server(9999) is False
+        assert calls == []
+
+
 class TestBindAddresses:
     """R7: the upload server must never bind the LAN wildcard 0.0.0.0 --
     only loopback (so the cli.py liveness probe + localhost URL keep

@@ -27,6 +27,7 @@ from magent import psmux, tailnet
 from magent.icons import render_icon
 from magent.lockfile import LockHeld, exclusive_lock
 from magent.log import get_logger
+from magent.procs import predates_boot
 from magent.sessions import FLASH_MSG_MAX, FLASH_TINT_ERR, FLASH_TINT_OK
 
 
@@ -35,14 +36,28 @@ def _pid_path(port: int) -> Path:
 
 
 def server_pid(port: int) -> int | None:
-    """Return the PID of the upload server recorded for this port, if any."""
+    """Return the PID of the upload server recorded for this port, if any.
+
+    A pid file written before the last boot records no server of ours: a
+    restart kills serve without letting it remove the file, and the OS hands
+    pid numbers out again. It is cleared and reads as None, because every
+    reader acts on the number -- `status` (DEAD vs off), `stop_server` (what to
+    taskkill) and the phone-URL port pick. The attention watchdog reads it for
+    its log line only and decides on the port probe alone.
+    """
     p = _pid_path(port)
     if not p.exists():
         return None
     try:
-        return int(p.read_text().strip())
+        pid = int(p.read_text().strip())
+        written = p.stat().st_mtime
     except (ValueError, OSError):
         return None
+    if predates_boot(written):
+        with contextlib.suppress(OSError):
+            p.unlink()
+        return None
+    return pid
 
 
 def stop_server(port: int) -> bool:

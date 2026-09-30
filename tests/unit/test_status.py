@@ -353,6 +353,43 @@ class TestDeadUploadServerWithNoWatchdog:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="hotkey is Windows-only")
+class TestUploadServerAfterARestart:
+    """The server's pid file outlives a restart too. Read through the REAL
+    ``server_pid``, a recycled pid with nothing on the port was a DEAD upload
+    server -- red, exit 3 -- about a server the restart simply stopped."""
+
+    def test_a_recycled_pid_is_off_not_dead(self, monkeypatch, tmp_path):
+        import os
+
+        import magent.upload_server as up
+
+        pid_file = tmp_path / "upload_server-8033.pid"
+        pid_file.write_text("4321")
+        os.utime(pid_file, (1000.0, 1000.0))
+        monkeypatch.setattr(up, "_pid_path", lambda port: pid_file)
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 5000.0)
+        monkeypatch.setattr("magent.cli.status._health_check", lambda port: False)
+        monkeypatch.setattr("magent.cli.status._probe_port", lambda port: False)
+        monkeypatch.setattr("magent.cli.status.pid_alive", lambda pid: pid == 4321)
+
+        assert status_mod._upload_state(8033) == "off"
+
+    def test_the_phone_url_port_pick_skips_it(self, monkeypatch):
+        import os
+
+        from magent.cli import background
+
+        d = Path.home() / ".magent"  # conftest points home at tmp
+        d.mkdir(parents=True, exist_ok=True)
+        pid_file = d / "upload_server-8033.pid"
+        pid_file.write_text("4321")
+        os.utime(pid_file, (1000.0, 1000.0))
+        monkeypatch.setattr("magent.procs.boot_time", lambda: 5000.0)
+        monkeypatch.setattr(background, "pid_alive", lambda pid: pid == 4321)
+
+        assert background._running_upload_port() is None
+
+
 class TestListenerStateMachine:
     """The listener's four states, driven directly.
 
