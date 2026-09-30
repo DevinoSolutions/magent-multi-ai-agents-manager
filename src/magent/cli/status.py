@@ -421,12 +421,30 @@ def _render_status(config_file: Path) -> StatusReport:
         for r in _psmux_sessions(up, projects, staleness_from_config(cfg))
     }
     listed: list[dict[str, object]] = []
+    # Node sessions (PR-D): read from the sync daemon's last pull, never over
+    # ssh -- a stale row is a node this PC has not heard from, not a dead one.
+    # heavy subsystem: in-body per policy
+    from magent import node_sync, nodes
+
+    # G-MERGE: the map's error comes back for the pause line (round-2 ruling 3)
+    map_errors: list[OSError | ValueError] = []
+    node_rows = nodes.session_rows(
+        cfg, now=time.time(), on_unreadable=map_errors.append
+    )
+    # The headline counts where the agents run, not only this PC's psmux
+    # (psmux_status leaves node projects out). A stale row is neither: this
+    # PC has not heard whether it runs.
+    live_nodes = sum(1 for r in node_rows if r["state"] == "live")
+    stopped = [
+        *(_as_str(d.get("session")) or _as_str(d.get("name")) for d in down),
+        *(str(r["name"]) for r in node_rows if r["state"] == "dead"),
+    ]
 
     _banner()
     click.echo(
         f"  {style('Status', bold=True)}   "
-        f"{style(str(len(up)), fg='green', bold=True)} running  {style('/', dim=True)}  "
-        f"{style(str(len(down)), fg='yellow', bold=True)} stopped"
+        f"{style(str(len(up) + live_nodes), fg='green', bold=True)} running  {style('/', dim=True)}  "
+        f"{style(str(len(stopped)), fg='yellow', bold=True)} stopped"
     )
     _divider()
     if up:
@@ -441,29 +459,21 @@ def _render_status(config_file: Path) -> StatusReport:
                 )
                 listed.append(row)
                 _print_session_row(len(listed), row)
+    elif live_nodes:
+        click.echo(
+            f"  {style('No local sessions running; node sessions below.', dim=True)}"
+        )
     else:
         click.echo(
             f"  {style('No sessions running.', dim=True)}  "
             f"{style('Bring some up from the menu or `magent up`.', dim=True)}"
         )
-    if down:
-        preview = ", ".join(
-            _as_str(d.get("session")) or _as_str(d.get("name")) for d in down[:6]
-        ) + ("..." if len(down) > 6 else "")
+    if stopped:
+        preview = ", ".join(stopped[:6]) + ("..." if len(stopped) > 6 else "")
         click.echo(
-            f"\n  {style(str(len(down)), fg='yellow', bold=True)} not running  {style('(' + preview + ')', dim=True)}"
+            f"\n  {style(str(len(stopped)), fg='yellow', bold=True)} not running  {style('(' + preview + ')', dim=True)}"
         )
     status = _gather_status(cfg)
-    # Node sessions (PR-D): read from the sync daemon's last pull, never over
-    # ssh -- a stale row is a node this PC has not heard from, not a dead one.
-    # heavy subsystem: in-body per policy
-    from magent import node_sync, nodes
-
-    # G-MERGE: the map's error comes back for the pause line (round-2 ruling 3)
-    map_errors: list[OSError | ValueError] = []
-    node_rows = nodes.session_rows(
-        cfg, now=time.time(), on_unreadable=map_errors.append
-    )
     # The daemon behind those rows: stale freezes every one of them, which is
     # why it degrades, as a paused sync does (_node_sync_state). Named
     # even with no rows -- a node-pinned IDE project has none, yet serve still

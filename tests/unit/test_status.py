@@ -1861,6 +1861,51 @@ class TestStatusShowsNodeSessions:
         assert "@second" in result.stdout
         assert "live" in result.stdout
 
+    def test_the_headline_counts_a_live_node_session_as_running(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        # Field report: "0 running / N stopped" above a Nodes section listing
+        # a live session. The headline counts where the agents run, not only
+        # this PC's psmux.
+        _no_psmux(monkeypatch)
+        _both_off(monkeypatch)
+        self._snapshot(monkeypatch, tmp_path, ts=time.time())
+        result = runner.invoke(
+            cli.main, ["--config", self._config(tmp_config, tmp_path), "status"]
+        )
+        assert "1 running  /  0 stopped" in result.stdout
+        assert "No sessions running." not in result.stdout
+
+    def test_a_stale_node_session_is_counted_neither_way(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        # Stale is "not heard from", not running and not stopped.
+        _no_psmux(monkeypatch)
+        _both_off(monkeypatch)
+        self._snapshot(monkeypatch, tmp_path, ts=0.0)
+        result = runner.invoke(
+            cli.main, ["--config", self._config(tmp_config, tmp_path), "status"]
+        )
+        assert "0 running  /  0 stopped" in result.stdout
+
+    def test_a_dead_node_project_is_counted_stopped(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        _no_psmux(monkeypatch)
+        _both_off(monkeypatch)
+        self._snapshot(monkeypatch, tmp_path, ts=time.time())
+        cfg = tmp_config(
+            {
+                "projects": [{"path": str(tmp_path), "title": "new", "node": "auto"}],
+                "settings": {
+                    "nodes": {"second": {"host": "devino-second", "user": "demo"}}
+                },
+            }
+        )
+        result = runner.invoke(cli.main, ["--config", cfg, "status"])
+        assert "0 running  /  1 stopped" in result.stdout
+        assert "1 not running  (new)" in result.stdout
+
     def test_a_stale_report_row_does_not_degrade_the_exit(
         self, runner, tmp_config, tmp_path, monkeypatch
     ):
