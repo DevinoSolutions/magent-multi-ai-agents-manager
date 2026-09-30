@@ -179,6 +179,51 @@ def session_id_of(pid: int) -> int | None:
     return int(sid.value) if ok else None
 
 
+def pid_gone(pid: int) -> bool:
+    """True only when ``pid`` names no process at all -- the one answer that
+    licenses deleting a pid file.
+
+    ``pid_alive`` needs a process HANDLE, so it answers False for a live
+    process this user cannot open -- and a daemon an ssh login started in
+    logon Session 0 is exactly that (Windows OpenSSH hands an admin a full
+    token). Deleting its pid file erased the only record of which process that
+    daemon is. ``session_id_of`` needs no handle, so a live-but-unopenable pid
+    still has a session; off Windows it is always None and this is plain
+    ``not pid_alive``.
+    """
+    return not pid_alive(pid) and session_id_of(pid) is None
+
+
+def session0_residents(pids: Iterable[int]) -> dict[int, str]:
+    """``{pid: image name}`` for those of ``pids`` alive in logon Session 0.
+
+    Asked only while a desktop exists: on a headless host (no console session)
+    Session 0 is where daemons are SUPPOSED to live
+    (``MAGENT_SESSION0_POLICY=allow``), so there is nothing they are missing
+    from. The console id answers that one question and never picks a session
+    -- see ``active_console_session_id``.
+
+    The image name rides along because a pid file outlives its process and
+    Session 0 is full of services a recycled pid could now name; the caller
+    decides which images are its own. Empty when the snapshot cannot be taken:
+    a diagnostic must never invent a problem.
+    """
+    wanted = set(pids)
+    if not wanted:
+        return {}
+    console = active_console_session_id()
+    if console is None or console in NO_CONSOLE_SESSION:
+        return {}
+    entries = snapshot_processes()
+    if entries is None:
+        return {}
+    return {
+        pid: name
+        for name, pid, _ppid in entries
+        if pid in wanted and session_id_of(pid) == 0
+    }
+
+
 def snapshot_processes() -> list[tuple[str, int, int]] | None:
     """``(image name, pid, parent pid)`` for every live process, or None when
     we could not look -- which is NOT the same as "nothing is running" and must

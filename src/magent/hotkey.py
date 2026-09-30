@@ -45,7 +45,7 @@ from magent.log import (
     get_logger,
     write_heartbeat,
 )
-from magent.procs import pid_alive
+from magent.procs import pid_alive, pid_gone
 from magent.sessions import (
     FLASH_TINT_ERR,
     build_code_open_command,
@@ -395,15 +395,20 @@ _MANIFEST_PATH = Path.home() / ".magent" / "hotkey.json"
 
 
 def listener_pid() -> int | None:
-    """PID of the running Alt+V listener, or None. Clears a stale pid file."""
+    """PID of the running Alt+V listener, or None. Clears a pid file whose
+    process is gone."""
     try:
         pid = int(_PID_PATH.read_text().strip())
     except (OSError, ValueError):
         return None
     if pid_alive(pid):
         return pid
-    with contextlib.suppress(OSError):
-        _PID_PATH.unlink()
+    # Alive but not openable (a Session-0 copy an ssh login started) is not
+    # ours to use -- and not stale either: the file is the only record that
+    # names it for `status`/`doctor`.
+    if pid_gone(pid):
+        with contextlib.suppress(OSError):
+            _PID_PATH.unlink()
     return None
 
 

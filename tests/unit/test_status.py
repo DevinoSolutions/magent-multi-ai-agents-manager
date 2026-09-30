@@ -29,6 +29,7 @@ def _no_psmux(monkeypatch):
     # live would make every status assertion depend on whether this developer
     # (or this runner) happens to have ssh'd in lately.
     monkeypatch.setattr("magent.cli.status.session0_server_pids", list)
+    monkeypatch.setattr("magent.cli.status.session0_daemons", list)
 
 
 def _both_off(monkeypatch):
@@ -85,6 +86,7 @@ def _fake_psmux(
     # The Session-0 scan reads the same (now fake) process snapshot and would
     # ask the real OS about each fake pid's logon session -- see `_no_psmux`.
     monkeypatch.setattr("magent.cli.status.session0_server_pids", list)
+    monkeypatch.setattr("magent.cli.status.session0_daemons", list)
     pane_pid = {
         str(u.get("session") or u.get("name")): 100 * (i + 1) for i, u in enumerate(up)
     }
@@ -503,6 +505,7 @@ class TestJson:
             "agents": [],
             "psmux_sessions": [],
             "psmux_session0": 0,
+            "daemons_session0": 0,
         }
 
     def test_degraded_emits_parseable_status_and_exit_3(
@@ -528,6 +531,7 @@ class TestJson:
             "agents": [],
             "psmux_sessions": [],
             "psmux_session0": 0,
+            "daemons_session0": 0,
         }
 
 
@@ -1585,3 +1589,56 @@ class TestSessionZeroServers:
         result = runner.invoke(cli.main, ["--config", cfgpath, "status", "--json"])
 
         assert json.loads(result.stdout)["psmux_session0"] == 3
+
+
+class TestSessionZeroDaemons:
+    """magent's own serve/listener/attention stranded in Session 0: invisible
+    here, unkillable from here, and a Session-0 serve holds the port this
+    desktop's Alt+V needs. Same surface and same posture as the psmux line."""
+
+    FOUND = (("upload server :8034", 70), ("attention daemon", 80))
+
+    def _world(self, monkeypatch, found):
+        _no_psmux(monkeypatch)
+        _both_off(monkeypatch)
+        monkeypatch.setattr("magent.cli.status.session0_daemons", lambda: list(found))
+
+    def test_a_clean_machine_says_nothing(self, runner, tmp_config, monkeypatch):
+        self._world(monkeypatch, [])
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert "Session 0" not in result.output
+
+    def test_stranded_daemons_are_reported_on_stderr(
+        self, runner, tmp_config, monkeypatch
+    ):
+        self._world(monkeypatch, self.FOUND)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert status_mod.session0_daemons_message(list(self.FOUND)) in result.stderr
+        assert "Session 0" not in result.stdout
+
+    def test_it_does_not_change_the_exit_contract(
+        self, runner, tmp_config, monkeypatch
+    ):
+        self._world(monkeypatch, self.FOUND)
+        monkeypatch.setattr("magent.cli.status._health_check", lambda port: True)
+        monkeypatch.setattr("magent.cli.status._listener_state", lambda up: "off")
+        monkeypatch.setattr("magent.cli.status._attention_state", lambda: "off")
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status"])
+
+        assert result.exit_code == 0
+
+    def test_the_json_count_is_additive(self, runner, tmp_config, monkeypatch):
+        self._world(monkeypatch, self.FOUND)
+        cfgpath = tmp_config({"projects": []})
+
+        result = runner.invoke(cli.main, ["--config", cfgpath, "status", "--json"])
+
+        assert json.loads(result.stdout)["daemons_session0"] == 2

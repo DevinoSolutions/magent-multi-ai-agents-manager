@@ -208,6 +208,27 @@ def _check_psmux_session0() -> CheckResult:
     return (WARN, psmux.session0_message(len(stranded)))
 
 
+def _check_daemons_session0() -> CheckResult:
+    """Is one of magent's OWN daemons stranded in Session 0?
+
+    The daemon spawn seams now refuse there, but an older magent -- or a
+    foreground `magent serve` typed over ssh -- may already have left a serve,
+    an Alt+V listener or an attention daemon behind. A Session-0 serve is the
+    sharp one: it holds the loopback port this desktop's Alt+V needs, so the
+    desktop's own serve dies of "port in use" while nothing it can see serves.
+
+    WARN, never FAIL, for the psmux-session0 reason: this desktop cannot stop
+    them, so they must not fail a doctor run. Asked only while a desktop
+    exists -- on a headless host Session 0 is where daemons belong.
+    """
+    from magent.cli.status import session0_daemons, session0_daemons_message
+
+    stranded = session0_daemons()
+    if not stranded:
+        return (OK, "no magent daemon runs in logon Session 0")
+    return (WARN, session0_daemons_message(stranded))
+
+
 def _check_monitors() -> CheckResult:
     from magent.platform import get_platform  # heavy subsystem: in-body per policy
 
@@ -445,6 +466,7 @@ def _run_checks(config_file: Path) -> list[dict[str, str]]:
         ("terminal", _check_terminal),
         ("psmux wedge", _check_psmux_wedge),
         ("psmux-session0", _check_psmux_session0),
+        ("daemons-session0", _check_daemons_session0),
         ("monitors", _check_monitors),
         ("hotkey", lambda: _check_hotkey(cfg)),
         ("wt-keys", _check_wt_keys),

@@ -18,7 +18,9 @@ by `_render_status`, published additively under `status --json`'s
 from __future__ import annotations
 
 import json
+import re
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -38,13 +40,11 @@ from magent.cli.ui import (
 )
 from magent.log import heartbeat_age, heartbeat_fresh
 from magent.paths import find_config
-from magent.procs import pid_alive
+from magent.procs import pid_alive, session0_residents
 from magent.psmux import session0_message, session0_server_pids
 from magent.style import style
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from magent.config import MagentConfig
 
 
@@ -155,6 +155,85 @@ def _attention_state() -> str:
     if daemon_pid():
         return "on" if heartbeat_fresh("attention") else "stale"
     return "crashed" if heartbeat_age("attention") is not None else "off"
+
+
+# The images magent's own daemons run under: ``sys.executable`` (python.exe /
+# pythonw.exe) or a console-script shim. A pid file outlives its process, and
+# Session 0 is full of services a recycled pid could now name.
+_DAEMON_IMAGE_PREFIXES = ("python", "magent")
+
+
+def _read_pid(path: Path) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _recorded_daemons() -> list[tuple[str, int]]:
+    """``(what, pid)`` for every magent daemon a pid file under ~/.magent names.
+
+    The pid files are the only record of WHICH process is which daemon: a
+    Session-0 process runs at a higher integrity level than this desktop's
+    shell, so its command line cannot be read from here.
+    """
+    from magent.cli.attention_cmd import _PID_PATH as attention_pid_path
+    from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+    recorded: list[tuple[str, int]] = []
+    for f in sorted((Path.home() / ".magent").glob("upload_server-*.pid")):
+        m = re.fullmatch(r"upload_server-(\d+)\.pid", f.name)
+        pid = _read_pid(f)
+        if m and pid:
+            recorded.append((f"upload server :{m.group(1)}", pid))
+    if get_platform().supports_hotkey():
+        from magent.hotkey import (
+            _PID_PATH as hotkey_pid_path,  # ImportError off-Windows; must stay lazy
+        )
+
+        pid = _read_pid(hotkey_pid_path)
+        if pid:
+            recorded.append(("Alt+V listener", pid))
+    pid = _read_pid(attention_pid_path)
+    if pid:
+        recorded.append(("attention daemon", pid))
+    return recorded
+
+
+def session0_daemons() -> list[tuple[str, int]]:
+    """magent's own daemons running in logon Session 0 while a desktop exists.
+
+    The diagnostic half of the daemon spawn seams' refusal, as
+    ``psmux.session0_server_pids`` is for psmux: the seams stop magent from
+    creating these, this finds the ones an older magent -- or a foreground
+    command typed over ssh -- already left there. A Session-0 upload server
+    holds the loopback port this desktop's Alt+V needs; none of them can be
+    seen or stopped from here.
+    """
+    recorded = _recorded_daemons()
+    residents = session0_residents(pid for _what, pid in recorded)
+    return [
+        (what, pid)
+        for what, pid in recorded
+        if residents.get(pid, "").casefold().startswith(_DAEMON_IMAGE_PREFIXES)
+    ]
+
+
+def session0_daemons_message(found: list[tuple[str, int]]) -> str:
+    """The one wording `doctor` and `status` both report stranded daemons in."""
+    named = ", ".join(f"{what} (pid {pid})" for what, pid in found)
+    pids = " ".join(f"/PID {pid}" for _what, pid in found)
+    restart = []
+    if any(not what.startswith("attention") for what, _pid in found):
+        restart.append("magent serve --ensure")  # its supervisor starts Alt+V
+    if any(what.startswith("attention") for what, _pid in found):
+        restart.append("magent attention -d")
+    return (
+        f"{named} run(s) in logon Session 0 (started over ssh?) — invisible to "
+        "this desktop, and a Session-0 upload server holds the port this "
+        f"desktop's Alt+V needs; stop them from an elevated shell (taskkill /F "
+        f"{pids}), then run {' and '.join(restart)} here"
+    )
 
 
 def _agents_snapshot(cfg: MagentConfig) -> list[dict[str, object]]:
@@ -419,6 +498,12 @@ def _render_status(config_file: Path) -> StatusReport:
             f"  {style('!', fg='yellow')} {session0_message(len(session0))}",
             err=True,
         )
+    stranded = session0_daemons()
+    if stranded:
+        click.echo(
+            f"  {style('!', fg='yellow')} {session0_daemons_message(stranded)}",
+            err=True,
+        )
 
     return StatusReport(_is_degraded(status), listed)
 
@@ -461,6 +546,7 @@ def status_cmd(ctx: click.Context, as_json: bool) -> None:
         # Session 0 is a fact about the machine, not about magent's daemons, so
         # it changes neither the envelope's shape nor the exit contract.
         payload["psmux_session0"] = len(session0_server_pids())
+        payload["daemons_session0"] = len(session0_daemons())
         click.echo(json.dumps(payload))
         sys.exit(3 if _is_degraded(status) else 0)
 

@@ -20,7 +20,7 @@ from magent.cli.app import main
 from magent.cli.config_io import _load_config_or_exit
 from magent.lockfile import LockHeld, exclusive_lock
 from magent.paths import find_config
-from magent.procs import await_registration, pid_alive
+from magent.procs import await_registration, pid_alive, pid_gone
 from magent.style import style
 from magent.titles import get_leaf_name
 
@@ -41,15 +41,20 @@ _NOTHING_TO_DO = (
 
 
 def daemon_pid() -> int | None:
-    """PID of the running attention daemon, or None. Clears a stale pid file."""
+    """PID of the running attention daemon, or None. Clears a pid file whose
+    process is gone."""
     try:
         pid = int(_PID_PATH.read_text().strip())
     except (OSError, ValueError):
         return None
     if pid_alive(pid):
         return pid
-    with contextlib.suppress(OSError):
-        _PID_PATH.unlink()
+    # Alive but not openable (a Session-0 copy an ssh login started) is not
+    # ours to use -- and not stale either: the file is the only record that
+    # names it for `status`/`doctor`.
+    if pid_gone(pid):
+        with contextlib.suppress(OSError):
+            _PID_PATH.unlink()
     return None
 
 

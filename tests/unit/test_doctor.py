@@ -527,6 +527,34 @@ class TestCheckPsmuxSessionZero:
         assert "elevated shell" in detail
 
 
+class TestCheckDaemonsSession0:
+    """magent's OWN daemons stranded in Session 0 -- a serve there holds the
+    loopback port this desktop's Alt+V needs. Same posture as psmux-session0:
+    WARN at worst, and the one wording `status` prints too."""
+
+    def _stranded(self, monkeypatch, found):
+        monkeypatch.setattr("magent.cli.status.session0_daemons", lambda: list(found))
+
+    def test_a_clean_machine_is_quiet(self, monkeypatch):
+        self._stranded(monkeypatch, [])
+
+        status, detail = doctor._check_daemons_session0()
+
+        assert status == OK
+        assert "Session 0" in detail
+
+    def test_stranded_daemons_warn_with_the_shared_wording(self, monkeypatch):
+        from magent.cli.status import session0_daemons_message
+
+        found = [("upload server :8034", 70)]
+        self._stranded(monkeypatch, found)
+
+        status, detail = doctor._check_daemons_session0()
+
+        assert status == WARN
+        assert detail == session0_daemons_message(found)
+
+
 class TestCheckPsmuxWedge:
     """The machine-wide psmux control-plane wedge (2026-08-18/19): every psmux
     command hangs forever from any console while ConPTY itself is healthy, and
@@ -816,6 +844,7 @@ class TestDoctorCli:
             "terminal",
             "psmux wedge",
             "psmux-session0",
+            "daemons-session0",
             "monitors",
             "hotkey",
             "wt-keys",
