@@ -595,9 +595,14 @@ def _append_sample(
     stamped between the window's start and now: a row from this PC's future
     carries a clock that was wrong, and is not history. Readers skip lines
     that are not rows, and an append after a torn last row starts a line of
-    its own."""
+    its own. ``claude_auth`` is written only when the node reported it: an
+    unknown reads back as unknown either way, and a row from an older node
+    script keeps the shape it always had."""
     path = nodes.load_path(nick)
-    row = json.dumps({**asdict(sample), "ts": at}, allow_nan=False)
+    fields = asdict(sample)
+    if fields["claude_auth"] is None:
+        del fields["claude_auth"]
+    row = json.dumps({**fields, "ts": at}, allow_nan=False)
     window = history_h * 3600
     cutoff = at - window
     slack = max(window * 0.1, interval_s)

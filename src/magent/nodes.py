@@ -157,6 +157,10 @@ class LoadSample:
     mem_total_mb: int
     mem_avail_mb: int
     my_sessions: int
+    # Whether the node user holds the Claude subscription token a session
+    # starts with (lib.sh's magent_claude_ready). None is unknown: a node
+    # script or a load.jsonl row from before the field existed.
+    claude_auth: bool | None = None
 
 
 # What provisioning never copies to a node, whatever this PC's settings say
@@ -3076,7 +3080,8 @@ SESSION_WEIGHT = 0.05
 class NodeScore:
     """One node's §11 score and the terms it is made of (``node plan`` prints
     every one of them). ``live`` marks a score taken from a live sample;
-    ``below_floor`` a node under ``MEM_HARD_FLOOR`` free memory."""
+    ``below_floor`` a node under ``MEM_HARD_FLOOR`` free memory; ``no_token``
+    a node whose newest sample says it has no Claude subscription token."""
 
     nick: str
     samples: int
@@ -3087,6 +3092,7 @@ class NodeScore:
     score: float
     live: bool = False
     below_floor: bool = False
+    no_token: bool = False
 
 
 def _finite(value: object) -> float:
@@ -3135,9 +3141,14 @@ def _load_sample(raw: object) -> LoadSample:
     when it is not one: a JSON list or string is a TypeError, and every field
     goes through ``_finite``/``_integral``, whose refusals (non-number, bool,
     string, NaN, infinity, fractional count, an integer too large for a
-    float) are those exceptions."""
+    float) are those exceptions.
+
+    ``claude_auth`` is the one lenient field: anything but a JSON bool --
+    absent included, which every older node script and load.jsonl row is --
+    reads as None (unknown), never as a refusal of the whole reading."""
     if not isinstance(raw, dict):
         raise TypeError(f"expected an object, got {type(raw).__name__}")
+    ready = raw.get("claude_auth")
     return LoadSample(
         ts=_finite(raw["ts"]),
         nproc=_integral(raw["nproc"]),
@@ -3147,6 +3158,7 @@ def _load_sample(raw: object) -> LoadSample:
         mem_total_mb=_integral(raw["mem_total_mb"]),
         mem_avail_mb=_integral(raw["mem_avail_mb"]),
         my_sessions=_integral(raw["my_sessions"]),
+        claude_auth=ready if isinstance(ready, bool) else None,
     )
 
 
@@ -3215,8 +3227,10 @@ def score_node(
     """Spec §11 over one node's window; None when there is nothing to score.
 
     Load is per core (``load1``, spec §11's ``u``), so a 32-core box at load 8
-    reads as quiet. Memory and my session count come from the NEWEST sample:
-    they are levels, not rates. Two samples sharing the newest ts resolve to
+    reads as quiet. Memory, my session count and the Claude token come from
+    the NEWEST sample: they are levels, not rates. Only a sample that SAYS
+    there is no token marks ``no_token``; unknown (an older node script) is
+    not held against a node. Two samples sharing the newest ts resolve to
     the worse one (less free memory, then more of my sessions), so the score
     never depends on the order they were read in. ``extra_sessions`` counts
     projects this same pass already put here.
@@ -3249,6 +3263,7 @@ def score_node(
         score=p75 + spike + mem + SESSION_WEIGHT * mine,
         live=live,
         below_floor=below_floor,
+        no_token=latest.claude_auth is False,
     )
 
 
@@ -3275,6 +3290,26 @@ class Placement:
     note: str | None = None
 
 
+# Why a scored node was not a candidate -- `magent node plan`'s chosen column.
+SKIP_NO_TOKEN = "no token"
+SKIP_FLOOR = "floor"
+
+
+def placement_skips(scores: Sequence[NodeScore]) -> dict[str, str]:
+    """Each scored node ``place`` would not pick from, and why: ``SKIP_NO_TOKEN``
+    while any node has its Claude subscription token, then ``SKIP_FLOOR``
+    under ``MEM_HARD_FLOOR`` while any remaining node is above it. A rule that
+    would skip every node skips none -- then the score alone decides. The one
+    rule ``place`` and ``node plan`` both read, so the table cannot disagree
+    with the choice."""
+    ready = [s for s in scores if not s.no_token]
+    skips = {s.nick: SKIP_NO_TOKEN for s in scores if ready and s.no_token}
+    pool = ready or list(scores)
+    if any(not s.below_floor for s in pool):
+        skips.update({s.nick: SKIP_FLOOR for s in pool if s.below_floor})
+    return skips
+
+
 def place(
     config: MagentConfig,
     samples: Mapping[str, Sequence[LoadSample]],
@@ -3285,9 +3320,13 @@ def place(
     live: frozenset[str] = frozenset(),
 ) -> Placement:
     """Spec §11: the lowest score over the last 30 minutes wins; ties go to
-    the node listed first in ``settings.nodes``. A node under
-    ``MEM_HARD_FLOOR`` free memory is not a candidate while any other scored
-    node is above it; when all are below, the score alone decides.
+    the node listed first in ``settings.nodes``. A node whose newest sample
+    says it has no Claude subscription token is not a candidate while any
+    scored node has one -- a session there would stop at Claude's login --
+    and when none has one the placement says so, naming ``magent node setup``.
+    Then a node under ``MEM_HARD_FLOOR`` free memory is not a candidate while
+    any other is above it; when all are below, the score alone decides
+    (``placement_skips``).
 
     Pure: it never talks to a node (``placement_samples`` owns the one live
     reading a sparse node gets). ``map_entry`` is the nick node-map.json already
@@ -3321,14 +3360,24 @@ def place(
     if not scored:
         return Placement(None, "no-data", scored, vanished)
     order = {nick: index for index, nick in enumerate(nicks)}
-    candidates = [s for s in scored if not s.below_floor] or list(scored)
+    skips = placement_skips(scored)
+    candidates = [s for s in scored if s.nick not in skips]
     # round(..., 9): scores equal up to float noise from summing the terms tie
     # exactly, so config order decides, not the last bit.
     best = min(candidates, key=lambda s: (round(s.score, 9), order[s.nick]))
-    if vanished is None:
-        return Placement(best.nick, "placed", scored)
+    notes = [] if vanished is None else [f"{vanished}; re-placed on {best.nick!r}"]
+    if best.no_token:
+        # Only reachable when no scored node has a token: place as before, but
+        # say what the session will meet and the one command that fixes it.
+        notes.append(
+            f"@{best.nick} has no Claude subscription token (no node has one)"
+            f" -- run: magent node setup {best.nick}"
+        )
     return Placement(
-        best.nick, "re-placed", scored, f"{vanished}; re-placed on {best.nick!r}"
+        best.nick,
+        "placed" if vanished is None else "re-placed",
+        scored,
+        "; ".join(notes) or None,
     )
 
 

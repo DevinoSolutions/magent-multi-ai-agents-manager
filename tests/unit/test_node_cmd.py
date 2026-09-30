@@ -1875,6 +1875,54 @@ class TestNodePlan:
         ]
         assert "floor = under 10% free memory" in result.stdout
 
+    @staticmethod
+    def _seed_token(nick: str, fixture: str, *, ready: bool) -> None:
+        """``fixture``'s history with every row saying whether the node user
+        has its Claude subscription token, as lib.sh's magent_sample does."""
+        path = seed_history(nick, fixture, now=time.time() + 30)
+        rows = [
+            json.dumps(json.loads(line) | {"claude_auth": ready})
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    def test_plan_marks_a_node_skipped_for_its_missing_claude_token(
+        self, runner, tmp_config, api_dir, no_states
+    ):
+        self._seed_token("second", "quiet", ready=False)
+        self._seed_token("third", "bursty", ready=True)
+        cfg = tmp_config(config_json(("second", "third"), [_project(api_dir, "auto")]))
+
+        result = runner.invoke(cli.main, ["--config", cfg, "node", "plan", "api"])
+
+        rows = _score_rows(result.stdout, "second", "third")
+        assert result.exit_code == 0
+        assert "auto -> @third" in result.stdout
+        # The quieter node: its score still shows, and why it was passed over.
+        assert rows["second"][-3:] == ["0.45", "no", "token"]
+        assert rows["third"][-1] == "*"
+        assert (
+            "no token = no Claude subscription token on the node"
+            " (run: magent node setup <nick>)"
+        ) in result.stdout
+        assert "floor =" not in result.stdout
+
+    def test_plan_names_the_fix_when_no_node_has_a_claude_token(
+        self, runner, tmp_config, api_dir, no_states
+    ):
+        self._seed_token("second", "quiet", ready=False)
+        self._seed_token("third", "bursty", ready=False)
+        cfg = tmp_config(config_json(("second", "third"), [_project(api_dir, "auto")]))
+
+        result = runner.invoke(cli.main, ["--config", cfg, "node", "plan", "api"])
+
+        rows = _score_rows(result.stdout, "second", "third")
+        assert "auto -> @second" in result.stdout
+        assert "run: magent node setup second" in result.stdout
+        # Nothing was skipped: every node lacks it, so the score decided.
+        assert len(rows["third"]) == 7
+        assert "no token =" not in result.stdout
+
     def test_plan_writes_nothing_not_even_the_node_map(
         self, runner, tmp_config, api_dir, no_states
     ):

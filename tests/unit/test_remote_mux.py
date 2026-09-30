@@ -3552,6 +3552,80 @@ def _refuses_in_raw_bytes(folder: str) -> str:
 _ONLY_MKDIR_PRIVATE = '[ "$1" = -m ] || exec "$real" "$@"\n'
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="nodes are Linux; /proc, stat -c")
+class TestSampleShOnARealShell:
+    """``magent_sample``'s claude_auth: the same three file checks doctor's
+    claude-auth makes, read by the one parse -- and the token never printed."""
+
+    TOKEN = "sk-ant-oat01-DECOY-" + "ab12_-" * 16
+
+    def _sample(self, tmp_path) -> tuple[bytes, LoadSample]:
+        bindir = tmp_path / "bin"
+        bindir.mkdir(exist_ok=True)
+        _exe(bindir / "tmux", "#!/bin/sh\nexit 1\n")
+        result = subprocess.run(
+            ["bash", "-s", "--", remote_mux.SOCKET],
+            input=node_scripts.script("sample").encode("utf-8"),
+            env={"HOME": str(tmp_path / "home"), "PATH": f"{bindir}:/usr/bin:/bin"},
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout, nodes._load_sample(json.loads(result.stdout))
+
+    def _token_file(self, tmp_path, text: str, mode: int = 0o600) -> Path:
+        path = tmp_path / "home" / ".magent" / "claude-oauth-token"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(mode)
+        return path
+
+    def test_no_token_file_says_false(self, tmp_path):
+        (tmp_path / "home").mkdir()
+
+        _, sample = self._sample(tmp_path)
+
+        assert sample.claude_auth is False
+
+    def test_an_owner_only_subscription_token_says_true_and_is_not_printed(
+        self, tmp_path
+    ):
+        self._token_file(tmp_path, self.TOKEN + "\n")
+
+        raw, sample = self._sample(tmp_path)
+
+        assert sample.claude_auth is True
+        assert b"sk-ant" not in raw
+
+    @pytest.mark.parametrize(
+        ("text", "mode"),
+        [
+            (TOKEN + "\n", 0o644),  # readable by others: doctor fails it too
+            ("sentinel-secret-9d2a\n", 0o600),  # not a subscription token
+            ("", 0o600),
+        ],
+    )
+    def test_a_token_doctor_would_fail_says_false(self, tmp_path, text, mode):
+        self._token_file(tmp_path, text, mode)
+
+        _, sample = self._sample(tmp_path)
+
+        assert sample.claude_auth is False
+
+    def test_a_link_to_a_good_token_says_false(self, tmp_path):
+        real = tmp_path / "elsewhere"
+        real.write_text(self.TOKEN + "\n", encoding="utf-8")
+        real.chmod(0o600)
+        link = tmp_path / "home" / ".magent" / "claude-oauth-token"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+
+        _, sample = self._sample(tmp_path)
+
+        assert sample.claude_auth is False
+
+
 @pytest.mark.skipif(
     sys.platform != "linux", reason="nodes are Linux; real bash/git/tar"
 )

@@ -1195,9 +1195,9 @@ def _print_scores(placement: Placement) -> None:
         "score",
         "chosen",
     ]
-    # The floor only skips a node while another is above it; when every node
-    # is under it, place() falls back to all of them and nothing was skipped.
-    floor_applied = any(not s.below_floor for s in placement.scores)
+    # place()'s own skip rule: a rule that would skip every node skips none,
+    # so a node is marked only when it really was passed over.
+    skips = nodes.placement_skips(placement.scores)
     rows = [
         [
             s.nick,
@@ -1207,9 +1207,7 @@ def _print_scores(placement: Placement) -> None:
             f"{s.mem:.2f}",
             str(s.my_sessions),
             f"{s.score:.2f}",
-            "*"
-            if s.nick == placement.nick
-            else ("floor" if floor_applied and s.below_floor else ""),
+            "*" if s.nick == placement.nick else skips.get(s.nick, ""),
         ]
         for s in placement.scores
     ]
@@ -1218,7 +1216,17 @@ def _print_scores(placement: Placement) -> None:
     click.echo("  " + style(_table_row(headers, widths), dim=True))
     for row in rows:
         click.echo("  " + _table_row(row, widths))
-    if floor_applied and any(s.below_floor for s in placement.scores):
+    if nodes.SKIP_NO_TOKEN in skips.values():
+        click.echo(
+            "  "
+            + style(
+                f"{nodes.SKIP_NO_TOKEN} = no Claude subscription token on the node"
+                " (run: magent node setup <nick>); skipped while another node"
+                " has one",
+                dim=True,
+            )
+        )
+    if nodes.SKIP_FLOOR in skips.values():
         floor = f"{nodes.MEM_HARD_FLOOR:.0%}"
         click.echo(
             "  "

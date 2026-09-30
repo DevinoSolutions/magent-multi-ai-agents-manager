@@ -8420,6 +8420,14 @@ def test_the_doctor_reads_the_file_node_apply_installs():
     assert f"^{node_auth.TOKEN_RE.pattern}$" in text
 
 
+def test_the_load_sample_grades_the_same_file_as_the_doctor():
+    # A fourth reader: placement skips a node whose sample says no token, so
+    # the sample must look at the doctor's file with the doctor's shape.
+    lib = node_scripts.script("lib")
+    assert f"$HOME/{node_apply.CLAUDE_TOKEN_FILE} " in lib
+    assert f"^{node_auth.TOKEN_RE.pattern}$" in lib
+
+
 def test_the_doctor_never_uses_ssh():
     # The github check is git's https credential: no key, no ssh, and no
     # known_hosts write (NODE_TOOLS carries no ssh, so a healthy row proves it).

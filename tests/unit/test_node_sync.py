@@ -2066,6 +2066,32 @@ class TestTheLoadFileIsAppendedTo:
         assert json.loads(lines[2])["ts"] == 1000.0
 
 
+class TestTheHistoryKeepsTheClaudeToken:
+    """Placement reads whether a node has its Claude token off the synced
+    history, so the row must carry it -- and only when the node said so."""
+
+    @pytest.mark.parametrize("ready", [True, False])
+    def test_a_known_token_is_written_and_read_back(self, ready):
+        sample = LoadSample(**SAMPLE, claude_auth=ready)
+
+        node_sync._append_sample(
+            "second", sample, at=1000.0, history_h=1, interval_s=60
+        )
+
+        (line,) = nodes.load_path("second").read_text(encoding="utf-8").splitlines()
+        assert json.loads(line)["claude_auth"] is ready
+        (read,) = nodes.read_load_history("second")
+        assert read.claude_auth is ready
+
+    def test_an_unknown_token_leaves_the_row_as_it_always_was(self):
+        node_sync._append_sample(
+            "second", LoadSample(**SAMPLE), at=1000.0, history_h=1, interval_s=60
+        )
+
+        (line,) = nodes.load_path("second").read_text(encoding="utf-8").splitlines()
+        assert json.loads(line) == {**SAMPLE, "ts": 1000.0}
+
+
 class TestATornLoadRowAcrossTicks:
     def test_a_tick_after_a_torn_row_appends_intact_and_the_trim_drops_the_fragment(
         self, placed

@@ -53,6 +53,7 @@ def _sample(
     total: int = 16000,
     avail: int = 8000,
     mine: int = 0,
+    ready: bool | None = None,
 ) -> LoadSample:
     # load5/load15 deliberately differ from load1: spec §11's u is load1 per
     # core, and a score reading either of the others must not pass unnoticed.
@@ -65,6 +66,7 @@ def _sample(
         mem_total_mb=total,
         mem_avail_mb=avail,
         my_sessions=mine,
+        claude_auth=ready,
     )
 
 
@@ -462,6 +464,155 @@ class TestTheHardMemoryFloor:
         )
 
         assert (placement.nick, placement.reason) == ("second", "kept")
+
+
+class TestANodeWithoutAClaudeTokenIsSkipped:
+    """Field report: ``auto`` placed a project on a node whose user had no
+    Claude subscription token, and the session stopped at Claude's login.
+    The sample says whether the token is there; placement reads it like the
+    memory floor -- skipped while another node has one, never a dead end."""
+
+    def test_the_quieter_node_loses_when_it_has_no_token(self):
+        samples = {
+            "second": [_sample(load1=0.4, ready=False)],
+            "third": [_sample(load1=4.0, ready=True)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third"), samples, now=NOW, map_entry=None
+        )
+
+        scores = {s.nick: s for s in placement.scores}
+        assert scores["second"].score < scores["third"].score
+        assert scores["second"].no_token and not scores["third"].no_token
+        assert (placement.nick, placement.reason, placement.note) == (
+            "third",
+            "placed",
+            None,
+        )
+
+    def test_an_unknown_token_is_not_held_against_a_node(self):
+        # None: a node script from before the field -- never read as "none".
+        samples = {
+            "second": [_sample(load1=0.4, ready=None)],
+            "third": [_sample(load1=4.0, ready=True)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third"), samples, now=NOW, map_entry=None
+        )
+
+        assert placement.nick == "second"
+        assert not any(s.no_token for s in placement.scores)
+
+    def test_with_no_token_anywhere_it_places_by_score_and_names_the_fix(self):
+        samples = {
+            "second": [_sample(load1=4.0, ready=False)],
+            "third": [_sample(load1=0.4, ready=False)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third"), samples, now=NOW, map_entry=None
+        )
+
+        assert (placement.nick, placement.reason) == ("third", "placed")
+        assert placement.note == (
+            "@third has no Claude subscription token (no node has one)"
+            " -- run: magent node setup third"
+        )
+        assert nodes.placement_skips(placement.scores) == {}
+
+    def test_the_token_outranks_the_memory_floor(self):
+        # A session on a roomy node with no token cannot start at all; one on
+        # a tight node with the token can.
+        samples = {
+            "second": [_sample(load1=0.4, avail=8000, ready=False)],
+            "third": [_sample(load1=4.0, avail=800, ready=True)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third"), samples, now=NOW, map_entry=None
+        )
+
+        assert placement.nick == "third"
+        assert placement.note is None
+
+    def test_the_floor_still_decides_among_the_nodes_with_a_token(self):
+        samples = {
+            "second": [_sample(load1=0.4, avail=800, ready=True)],
+            "third": [_sample(load1=4.0, ready=True)],
+            "fourth": [_sample(load1=0.1, ready=False)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third", "fourth"), samples, now=NOW, map_entry=None
+        )
+
+        assert placement.nick == "third"
+        assert nodes.placement_skips(placement.scores) == {
+            "second": nodes.SKIP_FLOOR,
+            "fourth": nodes.SKIP_NO_TOKEN,
+        }
+
+    def test_the_newest_sample_decides_like_memory_does(self):
+        # A token set up since the older samples counts at once.
+        samples = {
+            "second": [
+                _sample(NOW - 60, load1=0.4, ready=False),
+                _sample(NOW, load1=0.4, ready=True),
+            ],
+            "third": [_sample(load1=4.0, ready=True)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third"), samples, now=NOW, map_entry=None
+        )
+
+        assert placement.nick == "second"
+
+    def test_a_kept_placement_is_never_moved_by_the_token(self):
+        samples = {
+            "second": [_sample(load1=0.4, ready=False)],
+            "third": [_sample(load1=0.4, ready=True)],
+        }
+
+        placement = nodes.place(
+            pool("second", "third"), samples, now=NOW, map_entry="second"
+        )
+
+        assert (placement.nick, placement.reason) == ("second", "kept")
+
+    def test_a_re_placement_onto_a_node_with_no_token_says_both(self):
+        samples = {"second": [_sample(ready=False)]}
+
+        placement = nodes.place(pool("second"), samples, now=NOW, map_entry="gone")
+
+        assert placement.reason == "re-placed"
+        assert placement.note == (
+            "'gone' is no longer in settings.nodes; re-placed on 'second';"
+            " @second has no Claude subscription token (no node has one)"
+            " -- run: magent node setup second"
+        )
+
+
+class TestTheSampleCarriesTheToken:
+    @pytest.mark.parametrize(
+        ("value", "read"),
+        [(True, True), (False, False), (None, None), ("true", None), (1, None)],
+    )
+    def test_only_a_json_bool_is_read_and_nothing_else_refuses_the_row(
+        self, value, read
+    ):
+        row = json.loads(_GOOD_ROW) | {"claude_auth": value}
+
+        (sample,) = nodes.parse_load_lines([json.dumps(row)])
+
+        assert sample.claude_auth is read
+
+    def test_a_row_from_before_the_field_is_an_unknown_token(self):
+        (sample,) = nodes.parse_load_lines([_GOOD_ROW])
+
+        assert sample.claude_auth is None
 
 
 class TestStickiness:

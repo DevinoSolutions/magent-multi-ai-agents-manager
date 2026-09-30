@@ -33,10 +33,31 @@ magent_payload() {
   cat
 }
 
+# Whether this node user holds the Claude subscription token a session starts
+# with: prints true or false, for magent_sample's claude_auth. The same three
+# file checks as doctor.sh's check_claude_auth -- a regular file, not a link;
+# mode 600 and ours; one line shaped like a subscription token -- without its
+# `claude auth status` probe, which is far too slow for a sample. The path is
+# node_apply.CLAUDE_TOKEN_FILE's. The token is matched, never printed.
+magent_claude_ready() {
+  local file=$HOME/.magent/claude-oauth-token token=""
+  if [ -h "$file" ] || [ ! -f "$file" ] || [ ! -O "$file" ] ||
+    [ "$(stat -c %a -- "$file" 2>/dev/null)" != 600 ]; then
+    echo false
+    return 0
+  fi
+  IFS= read -r token 2>/dev/null <"$file" || true
+  if [[ $token =~ ^sk-ant-oat[A-Za-z0-9_-]{16,512}$ ]]; then
+    echo true
+  else
+    echo false
+  fi
+}
+
 # One JSON line describing this node's load right now (Linux /proc -- the
 # node pool is Linux). Field names are nodes.LoadSample's.
 magent_sample() {
-  local nproc load1 load5 load15 _rest mem_total_kb mem_avail_kb sessions ts
+  local nproc load1 load5 load15 _rest mem_total_kb mem_avail_kb sessions ts ready
   nproc=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)
   read -r load1 load5 load15 _rest < /proc/loadavg
   mem_total_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -49,8 +70,9 @@ magent_sample() {
   fi
   # No tmux server yet (or no tmux at all) is zero sessions, not a failure.
   sessions=$(tmux -L "$MAGENT_SOCKET" list-sessions 2>/dev/null | wc -l | tr -d ' ' || true)
+  ready=$(magent_claude_ready)
   ts=$(date +%s)
-  printf '{"ts": %s, "nproc": %s, "load1": %s, "load5": %s, "load15": %s, "mem_total_mb": %s, "mem_avail_mb": %s, "my_sessions": %s}\n' \
+  printf '{"ts": %s, "nproc": %s, "load1": %s, "load5": %s, "load15": %s, "mem_total_mb": %s, "mem_avail_mb": %s, "my_sessions": %s, "claude_auth": %s}\n' \
     "$ts" "$nproc" "$load1" "$load5" "$load15" \
-    "$((mem_total_kb / 1024))" "$((mem_avail_kb / 1024))" "${sessions:-0}"
+    "$((mem_total_kb / 1024))" "$((mem_avail_kb / 1024))" "${sessions:-0}" "$ready"
 }
