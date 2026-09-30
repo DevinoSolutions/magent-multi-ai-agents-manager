@@ -1111,6 +1111,44 @@ restart leaves the file behind and Windows hands pid numbers out again, and a
 recycled pid would read as a live daemon: `status` would report ON and serve
 would never revive the real one.
 
+The same hole existed for the other two pid files, and they are read by more
+than a status line.
+
+- **The listener's pid file.** `hotkey.listener_pid()` is the one reader behind
+  every listener decision. With a recycled pid, serve's supervisor kept it and
+  never started a listener, so Alt+V stayed dead after the reboot. `status` and
+  `doctor` called it STALE and blamed a wedged message loop.
+- **The upload server's pid file.** `upload_server.server_pid()` feeds three
+  decisions: `status` choosing between DEAD and off, `stop_server` choosing what
+  to taskkill, and the phone-URL port pick.
+
+Both readers now clear a pre-boot pid file and read None, so a `down --all`
+after a reboot can no longer kill an unrelated process that was handed the old
+number. The attention watchdog's own read of the serve pid stays log-only, and
+a test pins that. It decides on the port probe alone, so a live pid on record
+never stands in for a server that does not answer.
+
+"Before the boot" allows 30s of slack (`procs.BOOT_CLOCK_SLACK_S`), because the
+boot time is derived rather than recorded. Windows computes it as "now minus
+uptime", so a clock correction after the boot moves it, and Linux's btime is
+rounded. The two errors are not the same size. A live listener's pid file read
+as pre-boot would be discarded, and serve would start a second listener beside
+it: two keyboard hooks, and every Alt+V pasted twice. A heartbeat from just
+before a very fast restart that reads as newer than the boot only gets the old
+wording.
+
+*The teardown order follows the supervision edges.* `down --all` used to stop
+serve, then the listener, then the attention daemon, so for a moment the daemon
+outlived the serve it supervises. It could start a new serve in that moment,
+and that serve would then restart the listener. The order is now supervisor
+first, all the way down: the attention daemon, then serve, then the listener.
+The one edge that points back up is serve reviving attention, and it fires only
+while the daemon's heartbeat lingers. `stop_daemon` withdraws the heartbeat
+BEFORE the kill (and again after), so a deliberate stop is never mistaken for a
+crash in the gap between the kill and the cleanup. `magent down --server`
+without `--all` still leaves a running daemon, which brings serve back within
+its cooldown, as it has since the upload-server supervisor landed.
+
 *Known gap.* Windows Fast Startup ("Shut down" with hybrid boot) resumes a
 hibernated kernel, so the uptime counter does not reset and the boot time is
 the last cold boot. A daemon killed by a Fast-Startup shutdown still reads

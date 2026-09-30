@@ -29,6 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `magent doctor` has a new `attention` check that uses the same states. It
   warns at worst.
 
+- **Alt+V comes back after a restart even when Windows reuses the old
+  listener's process id.** A reboot leaves the listener's pid file behind.
+  When Windows handed that pid to an unrelated process, magent read it as a
+  running listener: the upload server never started a real one, `status`
+  said STALE, and `magent doctor` reported a wedged listener. The same
+  leftover file for the upload server made `status` report it DEAD. magent
+  now ignores a pid file written before the last boot. So `status` reads
+  off, the upload server starts a fresh listener, and `magent down --all`
+  never kills an unrelated process that happens to have the old pid.
+
+- **`magent down --all` stops the attention daemon first.** It used to stop
+  the upload server first, and the attention daemon, which restarts the
+  upload server, could bring it back (and with it the Alt+V listener) before
+  it was stopped itself. The daemon now goes first, then the upload server,
+  then the listener.
+
 ## [3.19.4] - 2026-09-29
 
 ### Fixed
