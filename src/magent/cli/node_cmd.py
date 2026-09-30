@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 
 import click
 
-from magent import env, log
+from magent import env, log, node_auth
 from magent.cli.app import main
 from magent.cli.config_io import _load_config_or_exit
 from magent.cli.fleet_cmd import _stdout_safe
@@ -692,8 +692,8 @@ def doctor_report(cfg: MagentConfig, nicks: list[str]) -> dict[str, list[ScriptL
 @click.option("--json", "as_json", is_flag=True, help="Print the rows as JSON")
 @click.pass_context
 def node_doctor_cmd(ctx: click.Context, nick: str | None, as_json: bool) -> None:
-    """Check a node, or every node: tools, the Claude login, the node's GitHub
-    key, locale, disk, and this PC's sync daemon and snapshot.
+    """Check a node, or every node: tools, the Claude subscription token, git's
+    GitHub access, locale, disk, and this PC's sync daemon and snapshot.
 
     Exit 0 when nothing failed (warnings allowed), 1 when a check failed,
     2 when NICK is not in settings.nodes.
@@ -896,6 +896,64 @@ def _root_hop(node: Node, names: list[str], pubkey: str) -> ProvisionReport:
         sys.exit(1)
 
 
+# The stdin claude setup-token reads (its paste-code fallback): None is this
+# terminal's. A test seam: tests aim it at DEVNULL.
+_MINT_STDIN: int | None = None
+
+
+def _can_approve() -> bool:
+    """A human is at this terminal to approve a mint in the browser."""
+    return sys.stdin.isatty()
+
+
+def _say_approve() -> None:
+    """The ONE prompt a mint shows, printed just before setup-token opens the
+    browser (node_auth.ensure_token's ``before_mint``)."""
+    click.echo(
+        f"    {style('!', fg='yellow', bold=True)} Claude: approve in the browser "
+        "that just opened -- one time: the subscription token is kept on this PC "
+        "for every node (never an API key)"
+    )
+
+
+def _mint_output(text: str) -> None:
+    # setup-token's own UI, cut before the token (node_auth._Forwarder).
+    click.echo(text, nl=False)
+
+
+def _claude_token_row(*, force: bool = False) -> ScriptLine:
+    """This PC's Claude subscription token as one ``claude-auth`` row: reused
+    when there is one, minted (one browser approval) when there is none, it
+    is near its year's end, or ``force`` -- and never shown."""
+    # heavy subsystem: in-body per policy (remote_mux: ssh/tar; --help never pays)
+    from magent.remote_mux import ScriptLine
+
+    got = node_auth.ensure_token(
+        interactive=_can_approve(),
+        out=_mint_output,
+        stdin=_MINT_STDIN,
+        force=force,
+        before_mint=_say_approve,
+    )
+    if got.token is None:
+        return ScriptLine("warn", "claude-auth", got.reason)
+    until = _day(got.token.expires_at)
+    if got.minted:
+        return ScriptLine(
+            "did", "claude-auth", f"subscription token minted (valid until {until})"
+        )
+    if got.reason:
+        # A forced or renewing mint that failed: the old token still ships.
+        return ScriptLine("warn", "claude-auth", got.reason)
+    return ScriptLine(
+        "ok", "claude-auth", f"subscription token on this PC (valid until {until})"
+    )
+
+
+def _day(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+
+
 @node_group.command("setup")
 @click.argument("nick")
 @click.option(
@@ -918,11 +976,14 @@ def node_setup_cmd(
     ctx: click.Context, nick: str, users: tuple[str, ...], key_file: Path | None
 ) -> None:
     """Prepare a machine once: packages, a per-person user, your key, Claude
-    Code and the node's own GitHub key, then the user scope and a check.
+    Code, the Claude subscription token and GitHub access, then the user
+    scope and a check.
 
     Logs in as root@<host> for this one hop. Idempotent: every step prints
-    ok/did/skip. The Claude login is NOT copied: run `ssh <user>@<host> claude`
-    once. Exit 0 when nothing failed but that login, 1 when a step failed, 2
+    ok/did/skip. The first setup mints this PC's Claude subscription token
+    (`claude setup-token`: one browser approval) and every later one reuses
+    it; the Claude login itself is never copied. Git reaches GitHub over https
+    with your gh login. Exit 0 when nothing failed, 1 when a step failed, 2
     when nothing was sent (unknown nick, bad user name, no public key).
     """
     # heavy subsystem: in-body per policy (remote_mux: ssh/tar; --help never pays)
@@ -964,7 +1025,15 @@ def node_setup_cmd(
         _print_rows(github)
     rows += github
 
-    no_login: list[str] = []
+    if ready:
+        # Before the first provision, which ships it: a mint here is the one
+        # prompt setup ever shows (a browser approval), and only the first time.
+        click.echo()
+        click.echo(f"  {style('Claude', bold=True)}")
+        claude = [_claude_token_row()]
+        _print_rows(claude)
+        rows += claude
+
     for name in ready:
         user_node = dataclasses.replace(node, user=name)
         click.echo()
@@ -972,22 +1041,65 @@ def node_setup_cmd(
         checked = _provision_and_check(user_node, cfg)
         _print_rows(checked)
         rows += checked
-        if any(r.item == "claude-login" and r.status != "ok" for r in checked):
-            no_login.append(user_node.target)
 
-    # The Claude login is manual by design (D5): its row is the one fail that
-    # is a step still to take, not a step that broke.
-    failed = [r for r in rows if r.status == "fail" and r.item != "claude-login"]
+    failed = [r for r in rows if r.status == "fail"]
     click.echo()
-    for target in no_login:
-        click.echo(
-            f"  {style('!', fg='yellow', bold=True)} last step, by hand, once: "
-            f"ssh {target} claude  {style('(log in; magent never copies it)', dim=True)}"
-        )
     if failed:
         click.echo(f"  {style(f'{len(failed)} step(s) failed.', fg='red', bold=True)}")
         sys.exit(1)
     click.echo(f"  {style('Ready.', fg='green', bold=True)}")
+
+
+@node_group.group("auth")
+def node_auth_group() -> None:
+    """The Claude subscription token node sessions sign in with."""
+
+
+@node_auth_group.command("refresh")
+def node_auth_refresh_cmd() -> None:
+    """Mint a new Claude subscription token on this PC (`claude setup-token`:
+    one browser approval) and keep it for every node.
+
+    Run it when `magent node doctor` says Anthropic rejected a node's token.
+    The new token reaches a node at its next bring-up or `magent node setup`,
+    and a session there picks it up when it next starts. Exit 0 when a token
+    was minted, 1 when none was, 2 without a terminal to approve it in.
+    """
+    if not _can_approve():
+        _refuse("run this in a terminal: a new token needs a browser approval")
+    click.echo(f"  {style('magent node auth refresh', bold=True)}")
+    row = _claude_token_row(force=True)
+    _print_rows([row])
+    if row.status != "did":
+        sys.exit(1)
+    click.echo(
+        f"  {style('Done.', fg='green', bold=True)} It reaches each node at its "
+        "next bring-up, or now with: magent node setup <nick>"
+    )
+
+
+@node_auth_group.command("status")
+def node_auth_status_cmd() -> None:
+    """Show whether this PC holds a Claude subscription token, and until when.
+    Never shows the token. Exit 0 for a usable token, 1 otherwise."""
+    fix = node_auth.REFRESH_COMMAND
+    try:
+        stored = node_auth.read_token()
+    except node_auth.TokenFileError as exc:
+        click.echo(f"  claude-auth: cannot be trusted ({exc}) -- run: {fix}")
+        sys.exit(1)
+    if stored is None:
+        click.echo(
+            "  claude-auth: no subscription token on this PC yet -- "
+            "the next magent node setup mints one"
+        )
+        sys.exit(1)
+    if time.time() >= stored.expires_at:
+        click.echo(f"  claude-auth: expired {_day(stored.expires_at)} -- run: {fix}")
+        sys.exit(1)
+    click.echo(
+        f"  claude-auth: subscription token, valid until {_day(stored.expires_at)}"
+    )
 
 
 # Exit codes:

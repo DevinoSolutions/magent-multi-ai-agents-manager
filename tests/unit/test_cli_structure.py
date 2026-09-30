@@ -158,15 +158,29 @@ HELP_SNAPSHOTS = {
     ): "Usage: main config path [OPTIONS]\n\n  Print the config file path.\n\nOptions:\n  --help  Show this message and exit.\n",
     (
         "node",
-    ): "Usage: main node [OPTIONS] COMMAND [ARGS]...\n\n  Run projects on a pool of Linux machines over ssh.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  doctor  Check a node, or every node: tools, the Claude login, the node's...\n  plan    Show where a node project would run and what it would ship.\n  push    Re-ship a project's non-git files (.env* etc.) to its node.\n  recall  Bring a node session home, or move it to another node.\n  setup   Prepare a machine once: packages, a per-person user, your key,...\n  sync    Mirror every node's sessions, load and agent state onto this PC.\n",
+    ): "Usage: main node [OPTIONS] COMMAND [ARGS]...\n\n  Run projects on a pool of Linux machines over ssh.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  auth    The Claude subscription token node sessions sign in with.\n  doctor  Check a node, or every node: tools, the Claude subscription...\n  plan    Show where a node project would run and what it would ship.\n  push    Re-ship a project's non-git files (.env* etc.) to its node.\n  recall  Bring a node session home, or move it to another node.\n  setup   Prepare a machine once: packages, a per-person user, your key,...\n  sync    Mirror every node's sessions, load and agent state onto this PC.\n",
     (
         "node",
         "doctor",
-    ): "Usage: main node doctor [OPTIONS] [NICK]\n\n  Check a node, or every node: tools, the Claude login, the node's GitHub key,\n  locale, disk, and this PC's sync daemon and snapshot.\n\n  Exit 0 when nothing failed (warnings allowed), 1 when a check failed, 2 when\n  NICK is not in settings.nodes.\n\nOptions:\n  --json  Print the rows as JSON\n  --help  Show this message and exit.\n",
+    ): "Usage: main node doctor [OPTIONS] [NICK]\n\n  Check a node, or every node: tools, the Claude subscription token, git's\n  GitHub access, locale, disk, and this PC's sync daemon and snapshot.\n\n  Exit 0 when nothing failed (warnings allowed), 1 when a check failed, 2 when\n  NICK is not in settings.nodes.\n\nOptions:\n  --json  Print the rows as JSON\n  --help  Show this message and exit.\n",
+    (
+        "node",
+        "auth",
+    ): "Usage: main node auth [OPTIONS] COMMAND [ARGS]...\n\n  The Claude subscription token node sessions sign in with.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  refresh  Mint a new Claude subscription token on this PC (`claude...\n  status   Show whether this PC holds a Claude subscription token, and...\n",
+    (
+        "node",
+        "auth",
+        "refresh",
+    ): "Usage: main node auth refresh [OPTIONS]\n\n  Mint a new Claude subscription token on this PC (`claude setup-token`: one\n  browser approval) and keep it for every node.\n\n  Run it when `magent node doctor` says Anthropic rejected a node's token. The\n  new token reaches a node at its next bring-up or `magent node setup`, and a\n  session there picks it up when it next starts. Exit 0 when a token was minted,\n  1 when none was, 2 without a terminal to approve it in.\n\nOptions:\n  --help  Show this message and exit.\n",
+    (
+        "node",
+        "auth",
+        "status",
+    ): "Usage: main node auth status [OPTIONS]\n\n  Show whether this PC holds a Claude subscription token, and until when. Never\n  shows the token. Exit 0 for a usable token, 1 otherwise.\n\nOptions:\n  --help  Show this message and exit.\n",
     (
         "node",
         "setup",
-    ): "Usage: main node setup [OPTIONS] NICK\n\n  Prepare a machine once: packages, a per-person user, your key, Claude Code and\n  the node's own GitHub key, then the user scope and a check.\n\n  Logs in as root@<host> for this one hop. Idempotent: every step prints\n  ok/did/skip. The Claude login is NOT copied: run `ssh <user>@<host> claude`\n  once. Exit 0 when nothing failed but that login, 1 when a step failed, 2 when\n  nothing was sent (unknown nick, bad user name, no public key).\n\nOptions:\n  --user TEXT  A Unix user to create on the node (repeatable; default: the\n               node's user).\n  --key FILE   This PC's ssh PUBLIC key to authorize (default:\n               ~/.ssh/id_ed25519.pub, then id_ecdsa, id_rsa).\n  --help       Show this message and exit.\n",
+    ): "Usage: main node setup [OPTIONS] NICK\n\n  Prepare a machine once: packages, a per-person user, your key, Claude Code,\n  the Claude subscription token and GitHub access, then the user scope and a\n  check.\n\n  Logs in as root@<host> for this one hop. Idempotent: every step prints\n  ok/did/skip. The first setup mints this PC's Claude subscription token\n  (`claude setup-token`: one browser approval) and every later one reuses it;\n  the Claude login itself is never copied. Git reaches GitHub over https with\n  your gh login. Exit 0 when nothing failed, 1 when a step failed, 2 when\n  nothing was sent (unknown nick, bad user name, no public key).\n\nOptions:\n  --user TEXT  A Unix user to create on the node (repeatable; default: the\n               node's user).\n  --key FILE   This PC's ssh PUBLIC key to authorize (default:\n               ~/.ssh/id_ed25519.pub, then id_ecdsa, id_rsa).\n  --help       Show this message and exit.\n",
     (
         "node",
         "plan",
@@ -208,7 +222,7 @@ TOP_LEVEL_COMMANDS = [
     "watch",
 ]
 TERMINAL_SUBCOMMANDS = ["install", "status"]
-NODE_SUBCOMMANDS = ["doctor", "plan", "push", "recall", "setup", "sync"]
+NODE_SUBCOMMANDS = ["auth", "doctor", "plan", "push", "recall", "setup", "sync"]
 CONFIG_SUBCOMMANDS = [
     "add",
     "base-dir",

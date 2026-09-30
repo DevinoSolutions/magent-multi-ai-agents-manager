@@ -28,7 +28,9 @@ from tests.unit._node_fixtures import (
     seed_history,
 )
 
-HEALTHY = "ok\ttmux\ttmux 3.4\nok\tclaude-login\tlogged in\n"
+HEALTHY = (
+    "ok\ttmux\ttmux 3.4\nok\tclaude-auth\tsubscription token accepted by Anthropic\n"
+)
 NODE_PROJECT = {"path": "api", "node": "second"}
 
 
@@ -138,13 +140,13 @@ class TestNodeDoctor:
         fake_ssh.set_reply(
             "bash -s",
             stdout=(
-                "fail\tclaude-login\tClaude Code is not logged in here -- "
-                "run once: ssh demo@devino-second claude\n"
+                "fail\tclaude-auth\tAnthropic rejected this node's Claude token -- "
+                "on the PC run: magent node auth refresh\n"
             ),
         )
         result = _doctor(runner, _pool_file(tmp_config))
         assert result.exit_code == 1
-        assert "run once: ssh demo@devino-second claude" in result.stdout
+        assert "on the PC run: magent node auth refresh" in result.stdout
 
     def test_warnings_alone_exit_zero(self, runner, tmp_config, fake_ssh):
         fake_ssh.set_reply("bash -s", stdout="warn\tlocale\tcharmap is POSIX\n")
@@ -225,7 +227,7 @@ class TestNodeDoctor:
         assert rows[0] == {"status": "ok", "item": "tmux", "detail": "tmux 3.4"}
         assert [r["item"] for r in rows] == [
             "tmux",
-            "claude-login",
+            "claude-auth",
             "sync-daemon",
             "snapshot",
         ]
@@ -691,10 +693,31 @@ class TestTheSnapshotRow:
 
 
 PC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEPCKEY me@pc"
-NOT_LOGGED_IN = (
-    "fail\tclaude-login\tClaude Code is not logged in here -- "
-    "run once: ssh demo@devino-second claude\n"
+TOKEN_ACCEPTED = "ok\tclaude-auth\tsubscription token accepted by Anthropic\n"
+TOKEN_REJECTED = (
+    "fail\tclaude-auth\tAnthropic rejected this node's Claude token -- "
+    "on the PC run: magent node auth refresh\n"
 )
+# A decoy subscription token (gitleaks allowlists the word under tests/).
+CLAUDE_TOKEN = "sk-ant-oat01-DECOY-" + "ab12_-" * 16
+
+
+def _setup_token_ui(token: str = CLAUDE_TOKEN) -> str:
+    """What `claude setup-token` prints on success, reduced to its words."""
+    return (
+        "Opening browser to sign in...\n"
+        "Long-lived authentication token created successfully!\n\n"
+        f"Your OAuth token (valid for 1 year):\n\n{token}\n\n"
+        "Store this token securely. You won't be able to see it again.\n"
+    )
+
+
+@pytest.fixture
+def at_a_terminal(monkeypatch):
+    """A human at this terminal: setup may mint (setup-token's stdin is
+    DEVNULL, never the test runner's)."""
+    monkeypatch.setattr(node_cmd, "_can_approve", lambda: True)
+    monkeypatch.setattr(node_cmd, "_MINT_STDIN", subprocess.DEVNULL)
 
 
 def _pc_key(name: str = "id_ed25519.pub", text: str = PC_KEY + "\n") -> Path:
@@ -705,7 +728,7 @@ def _pc_key(name: str = "id_ed25519.pub", text: str = PC_KEY + "\n") -> Path:
 
 
 def _node_answers(
-    fake_ssh, *, users=("demo",), setup_extra="", doctor=NOT_LOGGED_IN
+    fake_ssh, *, users=("demo",), setup_extra="", doctor=TOKEN_ACCEPTED
 ) -> None:
     """The fake node: root's setup call reports a key per user; provision
     (`--force`) installs the hook; doctor (`--target`) answers ``doctor``."""
@@ -787,27 +810,25 @@ class TestNodeSetup:
         result = _setup(runner, _pool_file(tmp_config), "second")
         assert "AAAADEMO" not in result.output
 
-    def test_a_missing_claude_login_is_the_one_fail_that_does_not_fail_setup(
+    def test_a_node_whose_token_is_rejected_fails_setup_naming_the_refresh(
         self, runner, tmp_config, fake_ssh, fake_gh
     ):
+        _pc_key()
+        _node_answers(fake_ssh, doctor=TOKEN_REJECTED)
+        _gh_can_add_keys(fake_gh)
+        result = _setup(runner, _pool_file(tmp_config), "second")
+        assert result.exit_code == 1
+        assert "magent node auth refresh" in result.stdout
+        # No step for the user to take by hand any more.
+        assert "by hand" not in result.stdout
+        assert "ssh demo@devino-second claude" not in result.stdout
+
+    def test_a_healthy_node_is_ready(self, runner, tmp_config, fake_ssh, fake_gh):
         _pc_key()
         _node_answers(fake_ssh)
         _gh_can_add_keys(fake_gh)
         result = _setup(runner, _pool_file(tmp_config), "second")
         assert result.exit_code == 0, result.output
-        assert (
-            "last step, by hand, once: ssh demo@devino-second claude" in result.stdout
-        )
-
-    def test_a_logged_in_node_gets_no_reminder(
-        self, runner, tmp_config, fake_ssh, fake_gh
-    ):
-        _pc_key()
-        _node_answers(fake_ssh, doctor="ok\tclaude-login\tlogged in\n")
-        _gh_can_add_keys(fake_gh)
-        result = _setup(runner, _pool_file(tmp_config), "second")
-        assert result.exit_code == 0, result.output
-        assert "last step" not in result.stdout
         assert "Ready." in result.stdout
 
     def test_any_other_failed_step_exits_one(
@@ -823,14 +844,28 @@ class TestNodeSetup:
         assert "1 step(s) failed." in result.stdout
         assert "Ready." not in result.stdout
 
-    def test_no_gh_login_fails_the_github_row_and_setup(
+    def test_no_gh_login_skips_the_optional_key_and_setup_still_succeeds(
         self, runner, tmp_config, fake_ssh
     ):
+        # git reaches GitHub over https with the gh login, so the node key
+        # is optional: its absence is a skip, never a failed setup.
         _pc_key()
         _node_answers(fake_ssh)
         result = _setup(runner, _pool_file(tmp_config), "second")
-        assert result.exit_code == 1
-        assert "gh is not logged in on this PC: gh auth login" in result.stdout
+        assert result.exit_code == 0, result.output
+        assert "not needed: git uses the gh login" in result.stdout
+
+    def test_a_login_without_the_key_scope_never_asks_for_a_refresh(
+        self, runner, tmp_config, fake_ssh, fake_gh
+    ):
+        _pc_key()
+        _node_answers(fake_ssh)
+        fake_gh.set_reply("auth status", stdout=gh_auth_status("demo", "repo"))
+        result = _setup(runner, _pool_file(tmp_config), "second")
+        assert result.exit_code == 0, result.output
+        assert "not needed: git uses the gh login" in result.stdout
+        assert "gh auth refresh" not in result.output
+        assert not [c for c in fake_gh.calls() if c.argv[:2] == ["ssh-key", "add"]]
 
     def test_each_user_is_created_and_then_provisioned_as_itself(
         self, runner, tmp_config, fake_ssh, fake_gh
@@ -940,6 +975,145 @@ class TestNodeSetup:
             runner, _pool_file(tmp_config), "second", "--user", "demo", "--user", "bob"
         )
         assert budgets == [remote_mux.SETUP_TIMEOUT_S + 2 * remote_mux.SETUP_PER_USER_S]
+
+
+class TestNodeSetupMintsTheClaudeTokenOnce:
+    def test_the_first_setup_mints_once_and_later_ones_reuse_it(
+        self, runner, tmp_config, fake_ssh, fake_claude, at_a_terminal
+    ):
+        _pc_key()
+        _node_answers(fake_ssh)
+        fake_claude.set_reply("setup-token", stdout=_setup_token_ui())
+        cfg = _pool_file(tmp_config)
+        first = _setup(runner, cfg, "second")
+        second = _setup(runner, cfg, "second")
+        assert [c.argv for c in fake_claude.calls()] == [["setup-token"]]
+        assert "subscription token minted" in first.stdout
+        assert "subscription token on this PC" in second.stdout
+
+    def test_the_one_prompt_is_shown_only_when_it_mints(
+        self, runner, tmp_config, fake_ssh, fake_claude, at_a_terminal
+    ):
+        _pc_key()
+        _node_answers(fake_ssh)
+        fake_claude.set_reply("setup-token", stdout=_setup_token_ui())
+        cfg = _pool_file(tmp_config)
+        first = _setup(runner, cfg, "second")
+        second = _setup(runner, cfg, "second")
+        prompt = "approve in the browser that just opened"
+        assert first.stdout.count(prompt) == 1
+        assert prompt not in second.stdout
+
+    def test_the_token_never_reaches_the_screen_an_argv_or_a_log(
+        self, runner, tmp_config, fake_ssh, fake_claude, at_a_terminal
+    ):
+        _pc_key()
+        _node_answers(fake_ssh)
+        fake_claude.set_reply("setup-token", stdout=_setup_token_ui())
+        result = _setup(runner, _pool_file(tmp_config), "second")
+        assert "Your OAuth token" in result.stdout  # setup-token's UI, up to it
+        assert CLAUDE_TOKEN[:12] not in result.output
+        for call in [*fake_ssh.calls(), *fake_claude.calls()]:
+            assert not any(CLAUDE_TOKEN[:12] in a for a in call.argv)
+        logs = log.LOG_DIR if log.LOG_DIR.exists() else None
+        if logs is not None:
+            for f in logs.rglob("*.log*"):
+                assert CLAUDE_TOKEN[:12] not in f.read_text("utf-8", "replace")
+
+    def test_the_token_minted_is_the_one_the_provision_ships(
+        self, runner, tmp_config, fake_ssh, fake_claude, at_a_terminal, monkeypatch
+    ):
+        shipped: list[str | None] = []
+        real = remote_mux.build_payload
+
+        def spy(scope, **kwargs):
+            shipped.append(kwargs.get("claude_token"))
+            return real(scope, **kwargs)
+
+        monkeypatch.setattr(remote_mux, "build_payload", spy)
+        _pc_key()
+        _node_answers(fake_ssh)
+        fake_claude.set_reply("setup-token", stdout=_setup_token_ui())
+        _setup(runner, _pool_file(tmp_config), "second")
+        assert shipped == [CLAUDE_TOKEN]
+
+    def test_no_terminal_means_no_mint_and_a_warning_naming_the_refresh(
+        self, runner, tmp_config, fake_ssh, fake_claude
+    ):
+        _pc_key()
+        _node_answers(fake_ssh)
+        result = _setup(runner, _pool_file(tmp_config), "second")
+        assert fake_claude.calls() == []
+        (row,) = [ln for ln in result.stdout.splitlines() if "claude-auth" in ln][:1]
+        assert "magent node auth refresh" in row
+
+    def test_a_setup_that_never_reached_a_user_never_mints(
+        self, runner, tmp_config, fake_ssh, fake_claude, at_a_terminal
+    ):
+        # The root hop made no user: no provision will ship a token, so no
+        # browser opens for one.
+        _pc_key()
+        fake_ssh.set_reply("root@devino-second", stdout="fail\tuser:demo\tnope\n")
+        _setup(runner, _pool_file(tmp_config), "second")
+        assert fake_claude.calls() == []
+
+
+def _auth(runner, *args: str):
+    return runner.invoke(cli.main, ["node", "auth", *args])
+
+
+class TestNodeAuth:
+    def test_refresh_mints_even_over_a_token_inside_its_year(
+        self, runner, fake_claude, at_a_terminal
+    ):
+        from magent import node_auth
+
+        node_auth.write_token("sk-ant-oat01-DECOY-" + "cd34-_" * 16)
+        fake_claude.set_reply("setup-token", stdout=_setup_token_ui())
+        result = _auth(runner, "refresh")
+        assert result.exit_code == 0, result.output
+        stored = node_auth.read_token()
+        assert stored is not None
+        assert stored.token == CLAUDE_TOKEN
+        assert "approve in the browser that just opened" in result.stdout
+        assert "magent node setup <nick>" in result.stdout
+        assert CLAUDE_TOKEN[:12] not in result.output
+
+    def test_a_refresh_that_fails_exits_one(self, runner, fake_claude, at_a_terminal):
+        fake_claude.set_reply("setup-token", stdout="nope\n", rc=1)
+        result = _auth(runner, "refresh")
+        assert result.exit_code == 1
+        assert "exited 1" in result.stdout
+
+    def test_refresh_without_a_terminal_refuses_before_any_mint(
+        self, runner, fake_claude
+    ):
+        result = _auth(runner, "refresh")
+        assert result.exit_code == 2
+        assert fake_claude.calls() == []
+
+    def test_status_names_no_token_yet(self, runner):
+        result = _auth(runner, "status")
+        assert result.exit_code == 1
+        assert "no subscription token on this PC yet" in result.stdout
+
+    def test_status_shows_until_when_and_never_the_token(self, runner):
+        from magent import node_auth
+
+        node_auth.write_token(CLAUDE_TOKEN)
+        result = _auth(runner, "status")
+        assert result.exit_code == 0
+        assert "valid until" in result.stdout
+        assert CLAUDE_TOKEN[:12] not in result.output
+
+    def test_status_says_an_expired_token_is_expired(self, runner):
+        from magent import node_auth
+
+        node_auth.write_token(CLAUDE_TOKEN, now=0.0)
+        result = _auth(runner, "status")
+        assert result.exit_code == 1
+        assert "expired" in result.stdout
+        assert node_auth.REFRESH_COMMAND in result.stdout
 
 
 class TestNodeSetupRefusesBeforeAnySsh:

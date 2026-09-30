@@ -344,6 +344,24 @@ class TestEnsure:
         assert first.token.token == TOKEN
         assert len(fake_claude.calls()) == 1
 
+    def test_the_prompt_runs_before_a_mint_and_only_then(self, tmp_path, fake_claude):
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        said: list[int] = []
+
+        def ensure():
+            return node_auth.ensure_token(
+                interactive=True,
+                out=lambda _s: None,
+                home=tmp_path,
+                stdin=subprocess.DEVNULL,
+                before_mint=lambda: said.append(len(fake_claude.calls())),
+            )
+
+        assert ensure().minted
+        assert not ensure().minted
+        # Once, and before setup-token started.
+        assert said == [0]
+
     def test_no_terminal_means_no_mint_and_a_repair(self, tmp_path, fake_claude):
         got = self._ensure(tmp_path, interactive=False)
         assert got.token is None

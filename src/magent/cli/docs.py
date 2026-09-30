@@ -489,18 +489,31 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
         "magent node setup <nick> [--user U]... [--key F]",
         (
             "Prepare a machine once: root is used for this one hop only, to install "
-            "packages, create a per-person user and authorize your key; the node's "
-            "own GitHub key is generated there and never leaves it. Idempotent -- "
-            "every step prints ok/did/skip. The Claude login is NOT done for you: "
-            "run `ssh <user>@<host> claude` once."
+            "packages, create a per-person user and authorize your key. Then, as "
+            "that user: your gh login, with git reaching GitHub over https through "
+            "it (a GitHub ssh key is optional, added only when gh already may), "
+            "and your Claude SUBSCRIPTION token -- minted on this PC by `claude "
+            "setup-token` the first time (one browser approval), reused after. "
+            "Node sessions start with it as CLAUDE_CODE_OAUTH_TOKEN and never with "
+            "an API key. Idempotent -- every step prints ok/did/skip."
         ),
     ),
     (
         "magent node doctor [<nick>]",
         (
-            "Check a node: tmux/git/claude/gh on PATH, the Claude login, the "
-            "node's GitHub key, locale, free disk, and the sync daemon's heartbeat "
-            "and snapshot age."
+            "Check a node: tmux/git/claude/gh on PATH, the Claude subscription "
+            "token (owner-only, the credential Claude Code would use, and a "
+            "non-billing check that Anthropic accepts it), git's GitHub login, "
+            "locale, free disk, and the sync daemon's heartbeat and snapshot age."
+        ),
+    ),
+    (
+        "magent node auth refresh | status",
+        (
+            "`refresh` mints a new Claude subscription token on this PC (one "
+            "browser approval) -- the repair when the doctor says Anthropic "
+            "rejected it; nodes get it at their next bring-up or setup. `status` "
+            "says whether there is one and until when, never the token."
         ),
     ),
     (

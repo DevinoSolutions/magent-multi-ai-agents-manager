@@ -614,12 +614,15 @@ def ensure_token(
     now: float | None = None,
     stdin: int | None = None,
     force: bool = False,
+    before_mint: Callable[[], None] | None = None,
 ) -> Ensured:
     """The stored token, minted first when there is none -- or it is due for
     renewal, or its file cannot be trusted, or ``force`` (``magent node auth
     refresh``: Anthropic rejected it) -- and a human is there to approve it
     (``interactive``). Never mints twice for one call; never raises. A mint
-    that fails keeps the stored token, and says so in ``reason``."""
+    that fails keeps the stored token, and says so in ``reason``.
+    ``before_mint`` runs just before setup-token starts, and only then: the
+    caller's one prompt ("approve in the browser that just opened")."""
     now = time.time() if now is None else now
     why = ""
     try:
@@ -641,6 +644,8 @@ def ensure_token(
                 f"approve one -- run: {REFRESH_COMMAND}"
             ),
         )
+    if before_mint is not None:
+        before_mint()
     try:
         token = mint_token(out=out, stdin=stdin)
         return Ensured(write_token(token, home=home, now=now), minted=True)
