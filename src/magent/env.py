@@ -470,6 +470,27 @@ def spawn_child_env() -> dict[str, str]:
     }
 
 
+# Every credential that would stand in for, or outrank, a Claude SUBSCRIPTION
+# login: an API key, a gateway's bearer token, and an OAuth token already in
+# the environment. A node never runs on any of them but its own subscription
+# token (node_auth.py), so none of them may reach the one child that mints it.
+CLAUDE_CREDENTIAL_VARS = frozenset(
+    {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
+)
+
+
+def claude_mint_env() -> dict[str, str]:
+    """``spawn_child_env()`` minus ``CLAUDE_CREDENTIAL_VARS``: THE seam for
+    ``claude setup-token`` on this PC (``node_auth.mint_token``). A key in the
+    launching shell would make setup-token warn that another credential is in
+    use -- and must never be what a node ends up signed in with."""
+    return {
+        key: value
+        for key, value in spawn_child_env().items()
+        if key.upper() not in CLAUDE_CREDENTIAL_VARS
+    }
+
+
 def _has_agent_session_marker() -> bool:
     """True when this process was spawned by an agent harness's tool shell."""
     return any(key.upper() in _AGENT_SESSION_VARS for key in os.environ)

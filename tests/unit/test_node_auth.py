@@ -1,0 +1,418 @@
+"""node_auth: the Claude subscription token, minted once on this PC.
+
+Every claude here is the one fake (tests/unit/_fake_ssh.py) under the name
+``claude``; conftest's autouse ``_no_real_claude`` makes a test that installed
+none see "not installed", so nothing here can mint on a real subscription.
+The token is a DECOY: gitleaks allowlists the word under tests/.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+
+from magent import env, node_auth
+from tests.unit._fake_ssh import env_sha256
+
+# 19 + 96 characters: long enough that the Ink UI wraps it at 80 columns.
+TOKEN = "sk-ant-oat01-DECOY-" + "ab12_-" * 16
+OTHER = "sk-ant-oat01-DECOY-" + "cd34-_" * 16
+API_KEY = "sk-ant-api03-DECOY-" + "ef56" * 20
+POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+WINDOWS = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACLs")
+
+
+def _ink(token: str = TOKEN, width: int = 80) -> str:
+    """What setup-token prints on success (Claude Code 2.1.284's strings),
+    as Ink draws it on a pipe: coloured, cursor-hidden, the token wrapped at
+    ``width`` with each piece its own coloured line."""
+    pieces = [token[i : i + width] for i in range(0, len(token), width)]
+    body = "\n".join(f"\x1b[33m{p}\x1b[39m" for p in pieces)
+    return (
+        "\x1b[?25l\x1b[2K\x1b[1A\x1b[2K\x1b[G"
+        "\x1b[32m✓ Long-lived authentication token created successfully!\x1b[39m\n"
+        "\n"
+        "Your OAuth token (valid for 1 year):\n"
+        "\n"
+        f"{body}\n"
+        "\n"
+        "\x1b[2mStore this token securely. You won't be able to see it again.\x1b[22m\n"
+        "\n"
+        "Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>\n"
+        "\x1b[?25h"
+    )
+
+
+class TestExtractToken:
+    def test_the_wrapped_token_is_joined_whole(self):
+        assert node_auth.extract_token(_ink()) == TOKEN
+
+    def test_a_token_on_one_line_is_read_too(self):
+        assert node_auth.extract_token(_ink(width=500)) == TOKEN
+
+    def test_the_usage_placeholder_is_never_a_token(self):
+        text = "Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>\n"
+        assert node_auth.extract_token(text) is None
+
+    def test_an_api_key_is_never_taken(self):
+        assert node_auth.extract_token(f"key: {API_KEY}\n") is None
+
+    def test_the_line_after_the_token_is_not_part_of_it(self):
+        text = f"{TOKEN}\nStore this token securely.\n"
+        assert node_auth.extract_token(text) == TOKEN
+
+    def test_the_last_frame_wins(self):
+        # A re-rendered frame repeats the token; a later one is the answer.
+        assert node_auth.extract_token(_ink(OTHER) + _ink(TOKEN)) == TOKEN
+
+    def test_nothing_is_none(self):
+        assert node_auth.extract_token("Opening browser to sign in...\n") is None
+
+    def test_a_carriage_return_frame_is_read(self):
+        assert node_auth.extract_token(f"waiting...\r{TOKEN}\r\n") == TOKEN
+
+
+class TestForwarder:
+    """The terminal gets setup-token's UI up to the token -- whatever the
+    chunk boundaries -- and nothing after."""
+
+    def _run(self, chunks: list[str]) -> str:
+        fwd = node_auth._Forwarder()
+        shown = "".join(fwd.feed(c) for c in chunks)
+        return shown + fwd.flush()
+
+    def test_everything_before_the_token_is_shown(self):
+        text = _ink()
+        shown = self._run([text])
+        assert shown == text[: text.index("sk-ant-")]
+        assert "created successfully" in shown
+
+    @pytest.mark.parametrize("size", [1, 2, 3, 5, 7, 64])
+    def test_no_split_can_leak_a_token_character(self, size):
+        text = _ink()
+        chunks = [text[i : i + size] for i in range(0, len(text), size)]
+        shown = self._run(chunks)
+        assert shown == text[: text.index("sk-ant-")]
+        assert "sk-ant" not in shown
+        assert "DECOY" not in shown
+        assert "Store this token" not in shown
+
+    def test_a_marker_prefix_that_never_completes_is_shown(self):
+        assert self._run(["costs sk-an", "d more"]) == "costs sk-and more"
+        assert self._run(["ends in sk-"]) == "ends in sk-"
+
+
+class TestTheTokenFile:
+    def test_it_lives_under_the_magent_home_at_call_time(self, tmp_path):
+        assert (
+            node_auth.token_path(tmp_path)
+            == tmp_path / ".magent" / "claude-oauth-token"
+        )
+        # conftest redirects the whole home family: never the real ~/.magent.
+        assert (
+            node_auth.token_path()
+            == node_auth.Path.home() / ".magent" / "claude-oauth-token"
+        )
+
+    def test_a_round_trip_keeps_the_token_and_its_mint_time(self, tmp_path):
+        node_auth.write_token(TOKEN, home=tmp_path, now=1000.0)
+        stored = node_auth.read_token(tmp_path)
+        assert stored is not None
+        assert (stored.token, stored.minted_at) == (TOKEN, 1000.0)
+
+    def test_absent_is_none(self, tmp_path):
+        assert node_auth.read_token(tmp_path) is None
+
+    def test_repr_never_shows_the_token(self, tmp_path):
+        stored = node_auth.write_token(TOKEN, home=tmp_path)
+        assert TOKEN not in repr(stored)
+        assert "DECOY" not in repr(stored)
+
+    @pytest.mark.parametrize("value", [API_KEY, "", "sk-ant-oat01-short", TOKEN + "\n"])
+    def test_only_a_subscription_token_is_stored(self, tmp_path, value):
+        with pytest.raises(ValueError) as exc:
+            node_auth.write_token(value, home=tmp_path)
+        assert "DECOY" not in str(exc.value)
+        assert not node_auth.token_path(tmp_path).exists()
+
+    def test_a_rewrite_replaces_the_old_token(self, tmp_path):
+        node_auth.write_token(OTHER, home=tmp_path, now=1.0)
+        node_auth.write_token(TOKEN, home=tmp_path, now=2.0)
+        stored = node_auth.read_token(tmp_path)
+        assert stored is not None
+        assert (stored.token, stored.minted_at) == (TOKEN, 2.0)
+        # No temp file is left beside it.
+        assert sorted(p.name for p in (tmp_path / ".magent").iterdir()) == [
+            "claude-oauth-token"
+        ]
+
+    def test_garbage_is_refused_without_quoting_it(self, tmp_path):
+        path = node_auth.token_path(tmp_path)
+        node_auth.write_token(TOKEN, home=tmp_path)
+        # Keep the private permissions, change the content.
+        with open(path, "r+b") as fh:
+            fh.truncate(0)
+            fh.write(f"export X={TOKEN}\n".encode())
+        with pytest.raises(node_auth.TokenFileError) as exc:
+            node_auth.read_token(tmp_path)
+        assert "DECOY" not in str(exc.value)
+
+    def test_an_api_key_in_the_file_is_refused(self, tmp_path):
+        path = node_auth.token_path(tmp_path)
+        node_auth.write_token(TOKEN, home=tmp_path)
+        body = json.dumps({"version": 1, "token": API_KEY, "minted_at": 1.0})
+        with open(path, "r+b") as fh:
+            fh.truncate(0)
+            fh.write(body.encode())
+        with pytest.raises(node_auth.TokenFileError):
+            node_auth.read_token(tmp_path)
+
+    @POSIX
+    def test_it_is_0600_and_this_users(self, tmp_path):
+        node_auth.write_token(TOKEN, home=tmp_path)
+        st = os.lstat(node_auth.token_path(tmp_path))
+        assert stat.S_IMODE(st.st_mode) == 0o600
+        assert st.st_uid == os.getuid()
+
+    @POSIX
+    def test_it_is_0600_whatever_the_umask(self, tmp_path):
+        old = os.umask(0)
+        try:
+            node_auth.write_token(TOKEN, home=tmp_path)
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE(os.lstat(node_auth.token_path(tmp_path)).st_mode) == 0o600
+
+    @POSIX
+    @pytest.mark.parametrize("mode", [0o640, 0o604, 0o644])
+    def test_a_file_others_can_read_is_refused(self, tmp_path, mode):
+        node_auth.write_token(TOKEN, home=tmp_path)
+        node_auth.token_path(tmp_path).chmod(mode)
+        with pytest.raises(node_auth.TokenFileError) as exc:
+            node_auth.read_token(tmp_path)
+        assert f"{mode:o}" in str(exc.value)
+
+    @POSIX
+    def test_a_link_is_refused_and_a_write_replaces_it(self, tmp_path):
+        real = tmp_path / "elsewhere"
+        real.write_text("untouched\n", encoding="utf-8")
+        real.chmod(0o600)
+        path = node_auth.token_path(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.symlink_to(real)
+        with pytest.raises(node_auth.TokenFileError):
+            node_auth.read_token(tmp_path)
+        node_auth.write_token(TOKEN, home=tmp_path)
+        assert not path.is_symlink()
+        assert real.read_text(encoding="utf-8") == "untouched\n"
+
+    @WINDOWS
+    def test_its_dacl_names_this_user_alone_and_inherits_nothing(self, tmp_path):
+        node_auth.write_token(TOKEN, home=tmp_path)
+        sddl = node_auth._win_dacl(node_auth.token_path(tmp_path))
+        sid = node_auth._win_user_sid()
+        assert sddl.startswith("D:P"), sddl
+        assert sddl.endswith(f"(A;;FA;;;{sid})"), sddl
+        assert sddl.count("(") == 1, sddl
+
+    @WINDOWS
+    def test_a_file_with_inherited_access_is_refused(self, tmp_path):
+        # Written the ordinary way, it inherits its folder's ACEs (SYSTEM,
+        # Administrators): readable by more than this user.
+        path = node_auth.token_path(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"version": 1, "token": TOKEN, "minted_at": 1.0}),
+            encoding="utf-8",
+        )
+        with pytest.raises(node_auth.TokenFileError) as exc:
+            node_auth.read_token(tmp_path)
+        assert "more than this user" in str(exc.value)
+
+    @WINDOWS
+    def test_a_widened_acl_is_refused(self, tmp_path):
+        node_auth.write_token(TOKEN, home=tmp_path)
+        path = node_auth.token_path(tmp_path)
+        # Add Everyone:R with the system's own tool.
+        done = subprocess.run(
+            ["icacls", str(path), "/grant", "*S-1-1-0:R"],
+            capture_output=True,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout
+        with pytest.raises(node_auth.TokenFileError):
+            node_auth.read_token(tmp_path)
+
+
+class TestMint:
+    def test_it_returns_the_token_and_shows_only_what_came_before(self, fake_claude):
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        shown = io.StringIO()
+        token = node_auth.mint_token(out=shown.write, stdin=subprocess.DEVNULL)
+        assert token == TOKEN
+        text = shown.getvalue()
+        assert "created successfully" in text
+        assert "sk-ant" not in text
+        assert "DECOY" not in text
+        assert "Store this token" not in text
+
+    def test_the_token_never_crosses_an_argv(self, fake_claude):
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+        (call,) = fake_claude.calls()
+        assert call.argv == ["setup-token"]
+
+    def test_no_api_key_or_older_token_reaches_setup_token(
+        self, fake_claude, monkeypatch
+    ):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", API_KEY)
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sentinel-secret-9d2a")
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OTHER)
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+        (call,) = fake_claude.calls()
+        assert call.env == dict.fromkeys(
+            ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+        )
+
+    def test_a_failing_setup_token_is_a_mint_error(self, fake_claude):
+        fake_claude.set_reply("setup-token", stdout="Account on hold\n", rc=1)
+        with pytest.raises(node_auth.MintError, match="exited 1"):
+            node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+
+    def test_success_without_a_token_is_a_mint_error(self, fake_claude):
+        fake_claude.set_reply("setup-token", stdout="Done.\n")
+        with pytest.raises(node_auth.MintError, match="without printing a token"):
+            node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+
+    def test_an_api_key_printed_is_not_a_token(self, fake_claude):
+        fake_claude.set_reply("setup-token", stdout=f"{API_KEY}\n")
+        with pytest.raises(node_auth.MintError) as exc:
+            node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+        assert "DECOY" not in str(exc.value)
+
+    def test_no_claude_is_a_mint_error_naming_the_install(self):
+        with pytest.raises(node_auth.MintError, match="claude is not installed"):
+            node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+
+    def test_a_setup_token_that_never_finishes_is_stopped(self, fake_claude):
+        fake_claude.set_reply("setup-token", stdout=_ink(), hang_s=5)
+        start = time.monotonic()
+        with pytest.raises(node_auth.MintError, match="did not finish"):
+            node_auth.mint_token(
+                out=lambda _s: None, stdin=subprocess.DEVNULL, timeout_s=0.5
+            )
+        assert time.monotonic() - start < 4
+
+    def test_nothing_it_logs_holds_the_token(self, fake_claude, caplog):
+        caplog.set_level(logging.DEBUG)
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+        assert "DECOY" not in caplog.text
+
+
+class TestEnsure:
+    def _ensure(self, tmp_path, *, interactive=True, now=None):
+        return node_auth.ensure_token(
+            interactive=interactive,
+            out=lambda _s: None,
+            home=tmp_path,
+            now=now,
+            stdin=subprocess.DEVNULL,
+        )
+
+    def test_the_first_need_mints_and_every_later_one_reuses(
+        self, tmp_path, fake_claude
+    ):
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        first = self._ensure(tmp_path)
+        second = self._ensure(tmp_path)
+        third = self._ensure(tmp_path, interactive=False)
+        assert first.minted
+        assert not second.minted
+        assert not third.minted
+        assert first.token == second.token == third.token
+        assert first.token is not None
+        assert first.token.token == TOKEN
+        assert len(fake_claude.calls()) == 1
+
+    def test_no_terminal_means_no_mint_and_a_repair(self, tmp_path, fake_claude):
+        got = self._ensure(tmp_path, interactive=False)
+        assert got.token is None
+        assert "magent node auth refresh" in got.reason
+        assert fake_claude.calls() == []
+
+    def test_a_token_near_its_year_end_is_renewed(self, tmp_path, fake_claude):
+        node_auth.write_token(OTHER, home=tmp_path, now=0.0)
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        late = node_auth.TOKEN_LIFETIME_S - node_auth.RENEW_BEFORE_S + 1
+        got = self._ensure(tmp_path, now=late)
+        assert got.minted
+        assert got.token is not None
+        assert got.token.token == TOKEN
+
+    def test_a_token_near_its_end_is_still_shipped_without_a_terminal(
+        self, tmp_path, fake_claude
+    ):
+        node_auth.write_token(OTHER, home=tmp_path, now=0.0)
+        got = self._ensure(tmp_path, interactive=False, now=node_auth.TOKEN_LIFETIME_S)
+        assert got.token is not None
+        assert got.token.token == OTHER
+        assert fake_claude.calls() == []
+
+    def test_a_failed_mint_says_why_without_the_token(self, tmp_path, fake_claude):
+        fake_claude.set_reply("setup-token", stdout="nope\n", rc=1)
+        got = self._ensure(tmp_path)
+        assert got.token is None
+        assert "exited 1" in got.reason
+        assert "magent node auth refresh" in got.reason
+
+    def test_an_untrusted_file_is_replaced_by_a_fresh_mint(self, tmp_path, fake_claude):
+        path = node_auth.token_path(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text("not json", encoding="utf-8")
+        fake_claude.set_reply("setup-token", stdout=_ink())
+        got = self._ensure(tmp_path)
+        assert got.minted
+        stored = node_auth.read_token(tmp_path)
+        assert stored is not None
+        assert stored.token == TOKEN
+
+    def test_an_untrusted_file_without_a_terminal_names_the_repair(self, tmp_path):
+        path = node_auth.token_path(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text("not json", encoding="utf-8")
+        got = self._ensure(tmp_path, interactive=False)
+        assert got.token is None
+        assert "magent node auth refresh" in got.reason
+
+
+def test_the_mint_env_drops_every_claude_credential(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", API_KEY)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sentinel-secret-9d2a")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OTHER)
+    monkeypatch.setenv("MAGENT_KEEP_ME", "1")
+    got = env.claude_mint_env()
+    assert not {k.upper() for k in got} & env.CLAUDE_CREDENTIAL_VARS
+    assert got["MAGENT_KEEP_ME"] == "1"
+
+
+def test_env_sha256_is_what_the_fake_records(fake_claude, monkeypatch):
+    # The pin above trusts FakeCall.env: prove it records a SET variable too.
+    monkeypatch.setattr(
+        node_auth.env,
+        "claude_mint_env",
+        lambda: {**os.environ, "CLAUDE_CODE_OAUTH_TOKEN": TOKEN},
+    )
+    fake_claude.set_reply("setup-token", stdout=_ink())
+    node_auth.mint_token(out=lambda _s: None, stdin=subprocess.DEVNULL)
+    (call,) = fake_claude.calls()
+    assert call.env["CLAUDE_CODE_OAUTH_TOKEN"] == env_sha256(TOKEN)

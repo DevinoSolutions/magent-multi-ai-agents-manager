@@ -21,10 +21,11 @@ such an argument would need an .exe launcher rather than a .cmd.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ import hashlib, json, os, signal, sys, time
 from pathlib import Path
 
 BASE = Path(r"<<BASE>>")
+WATCHED_ENV = <<WATCHED_ENV>>
 args = sys.argv[1:]
 data = b"" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
 
@@ -53,6 +55,17 @@ stem = str(time.time_ns()) + "-" + str(os.getpid())
         "argv": args,
         "stdin_sha256": hashlib.sha256(data).hexdigest(),
         "stdin_len": len(data),
+        # The credential variables it was spawned with, each by its sha256
+        # (None: unset) -- enough to prove which secret crossed, never the
+        # secret itself on disk.
+        "env": {
+            name: (
+                None
+                if os.environ.get(name) is None
+                else hashlib.sha256(os.environ[name].encode("utf-8")).hexdigest()
+            )
+            for name in WATCHED_ENV
+        },
     }),
     encoding="utf-8",
 )
@@ -107,6 +120,20 @@ sys.exit(0)
 """
 
 
+# The credential variables every fake records (by hash) for each call: the
+# ones a node session must be started with, or never started with.
+WATCHED_ENV = (
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+)
+
+
+def env_sha256(value: str) -> str:
+    """How ``FakeCall.env`` records a watched variable's value."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class FakeCall:
     """One recorded invocation: the launcher path it was spawned as
@@ -116,6 +143,9 @@ class FakeCall:
     program: str
     argv: list[str]
     stdin: bytes
+    # ``WATCHED_ENV`` name -> sha256 of the value it was spawned with, or None
+    # when unset (``env_sha256`` hashes a value the same way).
+    env: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -180,6 +210,7 @@ class FakeSsh:
                     program=record["program"],
                     argv=record["argv"],
                     stdin=p.with_suffix(".stdin").read_bytes(),
+                    env=record.get("env", {}),
                 )
             )
         return out
@@ -224,7 +255,12 @@ def make_fake_ssh(tmp_path: Path, *, name: str = "ssh") -> FakeSsh:
     base = tmp_path / f"fake{name}"
     base.mkdir(parents=True, exist_ok=True)
     recorder = base / "recorder.py"
-    recorder.write_text(_RECORDER.replace("<<BASE>>", str(base)), encoding="utf-8")
+    recorder.write_text(
+        _RECORDER.replace("<<BASE>>", str(base)).replace(
+            "<<WATCHED_ENV>>", repr(WATCHED_ENV)
+        ),
+        encoding="utf-8",
+    )
     # Each launcher hands the recorder its OWN path (%~f0 / $0) so a call
     # records the argv[0] it was actually spawned as.
     if sys.platform == "win32":

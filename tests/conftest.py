@@ -286,6 +286,24 @@ def _no_real_gh(monkeypatch):
     monkeypatch.setattr("magent.remote_mux.find_gh", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_claude(monkeypatch):
+    """No test resolves the REAL ``claude`` for ``node_auth``: ``claude
+    setup-token`` mints a year-long credential on the developer's Claude
+    subscription and opens their browser to do it. Same device as
+    ``_no_real_gh``; the ``fake_claude`` fixture wins over it."""
+    monkeypatch.setattr("magent.node_auth.find_claude", lambda: None)
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    """A fake ``claude`` (the one fake, tests/unit/_fake_ssh.py, under another
+    name) wired in as node_auth's local claude."""
+    fake = make_fake_ssh(tmp_path, name="claude")
+    monkeypatch.setattr("magent.node_auth.find_claude", lambda: fake.path)
+    return fake
+
+
 @pytest.fixture
 def fake_ssh(tmp_path, monkeypatch):
     """A real on-disk fake ``ssh`` wired in as remote_mux's client (THE fake:
