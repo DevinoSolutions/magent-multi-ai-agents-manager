@@ -352,7 +352,6 @@ class TestDeadUploadServerWithNoWatchdog:
         assert status_mod.UPLOAD_WATCHDOG_HINT not in result.output
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="hotkey is Windows-only")
 class TestUploadServerAfterARestart:
     """The server's pid file outlives a restart too. Read through the REAL
     ``server_pid``, a recycled pid with nothing on the port was a DEAD upload
@@ -390,6 +389,7 @@ class TestUploadServerAfterARestart:
         assert background._running_upload_port() is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="hotkey is Windows-only")
 class TestListenerStateMachine:
     """The listener's four states, driven directly.
 
