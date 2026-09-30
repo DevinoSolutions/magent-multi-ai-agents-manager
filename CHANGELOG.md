@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [3.20.0] - UNRELEASED
 
+### Changed
+
+- **`magent node setup` hands a node Claude and GitHub access by itself.**
+  The last manual step (`ssh <user>@<host> claude`, once per node) is gone.
+  The first setup runs `claude setup-token` on this PC: one browser
+  approval mints a year-long Claude SUBSCRIPTION token, kept owner-only in
+  `~/.magent/claude-oauth-token` and reused for every node and later setup.
+  Node sessions start with it as `CLAUDE_CODE_OAUTH_TOKEN`, and
+  `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` are dropped, so a stray key can
+  never bill instead. The Claude login and ccswap slots are still never
+  copied, because their refresh token rotates. With the token in place, the
+  node's first-run onboarding is marked done. git on the node now reaches
+  GitHub over https through the shared gh login (`gh auth setup-git`, plus
+  `insteadOf` rewrites for `git@github.com:` and `ssh://git@github.com/`). The
+  node's GitHub ssh key becomes optional: it is added only when this PC's gh
+  already has `admin:public_key`, and otherwise the step is a skip, never a
+  failure or a `gh auth refresh` request.
+- **`magent node doctor`** replaces `claude-login` with `claude-auth`. It
+  checks that the token file is owner-only and holds a subscription token,
+  that Claude Code would use it rather than an API key, and that Anthropic
+  still accepts it (a `count_tokens` call, which bills nothing). It also
+  replaces `github-key` with `github`: git's own github.com credential plus
+  both rewrites, checked against GitHub's API. The doctor writes nothing any
+  more, not even known_hosts.
+
+### Added
+
+- **`magent node auth refresh`** mints a new subscription token (the
+  doctor's repair when Anthropic rejects one). **`magent node auth status`**
+  says whether this PC has a token and until when; it never prints the
+  token.
+
 ## [3.20.0rc2] - 2026-09-29
 
 ### Added

@@ -2285,9 +2285,123 @@ folder and pick the conversation from the list; with no id it prints plain
 `claude`. `recall --to` starts the moved session on the new node with
 `claude --resume <id>`, or fresh when no conversation was pulled.
 
+### A node signs in on the subscription, and git on the gh login (2026-09-30)
+
+The nodes design shipped the user scope but not the Claude login: "auth
+transfer minus Claude login", with a manual `ssh <user>@<host> claude` as the
+last step of every `node setup`, and a per-node GitHub ssh key that needed an
+extra `gh` scope (`admin:public_key`) before it could be registered. Both were
+manual steps per node. This replaces that decision: `magent node setup` hands a
+node working Claude and GitHub access by itself, and the only thing a human
+ever does is one browser approval, once per PC per year.
+
+**Claude runs on the subscription, from a token minted once.** `claude
+setup-token` is Claude Code's own "long-lived authentication token (requires
+Claude subscription)". After one browser approval it prints an OAuth token
+(`sk-ant-oat...`, one year) that bills to the Pro/Max subscription. It is not an
+API key. `node_auth.ensure_token` runs it the first time a setup needs a token,
+and at no other time. It keeps the token in `~/.magent/claude-oauth-token`
+(0600 and this user's on POSIX; a protected single-ACE DACL set at CreateFile
+time on Windows) and reuses it for every node and every later setup. It
+re-mints only when the token is within `RENEW_BEFORE_S` of its year, when its
+file cannot be trusted, or on `magent node auth refresh`, which is the repair
+the doctor names when Anthropic rejects the token.
+
+**Why not copy the login.** `~/.claude/.credentials.json` and every ccswap
+slot hold a REFRESH token, and a refresh token rotates. The first machine to
+refresh it invalidates the copy on every other machine, so a node refreshing a
+copied chain would sign this PC out, along with every live session on it. A
+setup-token token has no refresh chain to share, so one token can sit on any
+number of nodes at once.
+
+**Why never an API key.** An API key bills per token, not to the
+subscription. Claude Code ranks an API key (or an `apiKeyHelper`) ABOVE an
+OAuth token, so a stray `ANTHROPIC_API_KEY` in a node's login environment would
+silently win. So setup-token runs under `env.claude_mint_env()` (no
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or older `CLAUDE_CODE_OAUTH_TOKEN`),
+the payload refuses anything that is not an `sk-ant-oat` token, and node
+sessions drop both key variables before the agent starts.
+
+**The token reaches a session through ONE seam.** `remote_mux._login_argv`
+builds every node pane's command, the resume and the fresh fallback alike. It
+now runs `SESSION_AUTH_PRELUDE` first: unset `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`, then have the shell read
+`~/.magent/claude-oauth-token` into `CLAUDE_CODE_OAUTH_TOKEN` and export it.
+The shell reads the file, so the token is never in an argv, the tmux command
+line or a log. The file gets there as the payload's owner-only
+`claude-oauth-token` member; the manifest carries its digest, never the token.
+`node_apply`'s `claude_auth` step installs it 0600 and masks it out of every
+row, as it does the gh token. The node's own `~/.claude/.credentials.json` is
+never touched. Nobody logs in on a node any more, so nobody clicks through
+Claude Code's first-run screen there either. With a token in place,
+`claude_onboarding` sets `hasCompletedOnboarding` in the node's
+`~/.claude.json`; that is the only key it changes.
+
+**The token never reaches a screen.** setup-token's stdout is read through a
+pipe. `node_auth._Forwarder` passes its UI to the terminal only up to the first
+`sk-ant-` and nothing after it, so the user sees the browser prompt and the
+success line but never the secret. Errors and log lines quote lengths and exit
+codes, never output. Tests pin that no token substring reaches captured
+output, a log, a fake's argv or a doctor row. The fakes record credential
+environment variables by sha256 only.
+
+**GitHub needs no key and no new scope.** A node already gets this PC's gh
+login. `node_apply`'s `git` step makes it git's `github.com` credential helper
+(`gh auth setup-git`, put back if it went missing). It also adds
+`url.https://github.com/.insteadOf` for `git@github.com:` and
+`ssh://git@github.com/` to the node user's global git config, so an ssh remote
+is fetched and pushed over https through gh. The per-node ssh key becomes
+optional. `register_ssh_key` tries it only when this PC's gh already holds
+`admin:public_key`. Every other case is a `skip` ("not needed: git uses the gh
+login"), never a failure, and setup never asks for `gh auth refresh`.
+
+**The doctor proves both, and names the repair.**
+
+- `claude-auth`: the token file is a plain, owner-only file holding a
+  subscription token. `claude auth status --json`, run with the token
+  exported and the key variables dropped, reports `authMethod` `oauth_token`;
+  an `apiKeySource` or `api_key*` method is a fail, because that key would
+  win. Then a `count_tokens` call with the token on curl's stdin checks that
+  Anthropic still accepts it. No model runs, so nothing is billed. A 401, or a
+  403 that says "revoked", fails with `magent node auth refresh`.
+- `github`: `git credential fill` for `github.com`, asked exactly as a clone
+  would ask. Both rewrites must be present. Then GitHub's `/user`, with the
+  credential on curl's stdin, must answer 200.
+
+No ssh to github.com is involved any more, so the doctor writes nothing, not
+even known_hosts.
+
+**What was verified, and what is assumed.** Verified on Claude Code 2.1.284:
+`setup-token`'s help text; `auth status --json` reports `oauth_token` for a
+`CLAUDE_CODE_OAUTH_TOKEN`, `none` without one, and `api_key` with
+`apiKeySource` when `ANTHROPIC_API_KEY` is also set (checked with decoy values
+under a throwaway home). Assumed: that `count_tokens` accepts a setup-token
+bearer with the `oauth-2025-04-20` beta and bills nothing, and that
+`hasCompletedOnboarding` is the only first-run gate on a headless node. The
+live `magent node setup` is where both are first proven.
+
+Pins: `tests/unit/test_node_auth.py` (mint once, reuse, renewal, force,
+forwarder, file modes and DACL), `tests/unit/test_node_apply.py`
+(`TestTheClaudeSubscriptionToken`, `TestNoFirstRunScreenStandsBeforeTheToken`,
+`TestGitUsesTheGhLogin`), `tests/unit/test_remote_mux.py`
+(`TestANodeSessionStartsOnTheSubscription`, run under real bash),
+`tests/unit/test_node_provision.py` (the doctor's two checks under real bash,
+the optional key, the PC's token shipping) and `tests/unit/test_node_cmd.py`
+(`TestNodeSetupMintsTheClaudeTokenOnce`, `TestNodeAuth`).
+
 ## 3. Known debt
 
 Ordered roughly by how likely a future change is to collide with it.
+
+**A node session keeps the token it started with (2026-09-30):** the
+session prelude reads `~/.magent/claude-oauth-token` once, when the pane
+starts. After `magent node auth refresh` the next bring-up ships the new token,
+but a session that was already running keeps the old one in its environment
+until it restarts. A shell a human opens by hand on the node (a new tmux
+window, a plain ssh login) gets no token at all; a `claude` started there uses
+the node's own login, if it has one. Both are left as they are: re-exporting
+into live agents would mean typing into them, and the fleet's panes are the
+only place magent starts claude.
 
 **`node setup` keeps one node-key edge (2026-09-27; a second, the dangling
 `.pub`, closed 2026-09-28):** `setup.sh`'s `user_node_key` refuses a symlinked
