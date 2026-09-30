@@ -473,6 +473,24 @@ class TestListenerManifest:
         assert not hotkey._PID_PATH.exists()
 
 
+def _pump_idle() -> bool:
+    """Wait for the shared flash pump to finish everything it was handed.
+
+    A condition, not a guess at how long a delivery takes on a loaded box:
+    bounded only by the pump's own worst case, every flash still pending
+    running to its full ``FLASH_HTTP_TIMEOUT_S``.
+    """
+    from magent import altv
+
+    pending = max(altv._flash_queue.unfinished_tasks, 1)
+    deadline = time.monotonic() + pending * altv.FLASH_HTTP_TIMEOUT_S + 5.0
+    while altv._flash_queue.unfinished_tasks:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
 class _OpenCodeHarness:
     """Shared fake for the F2 handler's two round trips (see `_patch`)."""
 
@@ -631,7 +649,11 @@ class TestDoOpenCode(_OpenCodeHarness):
 
         from magent import hotkey
 
-        monkeypatch.setattr(hotkey.shutil, "which", lambda _n: "code")
+        # The harness, for its recorded flashes: left real, this test's two
+        # flashes went to the process-wide pump addressed to host `x` -- a real
+        # DNS lookup each, ~2.7s on Windows, still in flight when later tests
+        # ran and holding the pump the flash-URL pin below waits on.
+        self._patch(monkeypatch)
 
         def _down(url, timeout=None):
             raise URLError("connection refused")
@@ -640,6 +662,7 @@ class TestDoOpenCode(_OpenCodeHarness):
         with caplog.at_level("ERROR", logger="magent.hotkey"):
             hotkey._do_open_code("http://x:8034", "caly", None)  # must not raise
         assert "F2: open project=caly failed" in caplog.text
+        assert self.flashed[-1] == "F2: failed - see hotkey.log"
 
 
 class TestDoOpenCodeFeedback(_OpenCodeHarness):
@@ -712,7 +735,7 @@ class TestDoOpenCodeFeedback(_OpenCodeHarness):
         import contextlib
         import io
 
-        from magent import hotkey
+        from magent import altv, hotkey
 
         spawned: list[list[str]] = []
         monkeypatch.setattr(hotkey.shutil, "which", lambda _n: "code")
@@ -731,12 +754,19 @@ class TestDoOpenCodeFeedback(_OpenCodeHarness):
         monkeypatch.setattr(hotkey, "urlopen", _sessions_only)
         hotkey._do_open_code("http://127.0.0.1:1", "caly", None)
         assert spawned == [["code", "/base/caly"]]
+        # ...and the chain really ran to the end, inside this test: both refused
+        # deliveries finished (a refused connect is ~2s on Windows, so returning
+        # without this left them in flight for whichever test ran next), and
+        # the pump that failed them is still there for the next flash.
+        assert _pump_idle(), "the pump never finished the two refused flashes"
+        assert altv._pump is not None
+        assert altv._pump.is_alive()
 
     def test_flash_url_is_the_shared_builder_shape(self, monkeypatch):
         # Pin the client/server contract: the listener must hit the same route
         # upload_server serves, with the project it was invoked for. The flash
-        # leaves on the pump thread now, so this waits for it rather than
-        # assuming it already happened.
+        # leaves on the pump thread, so this waits for the pump to finish it
+        # rather than assuming it already happened.
         from magent import altv, hotkey
 
         seen: list[str] = []
@@ -747,16 +777,19 @@ class TestDoOpenCodeFeedback(_OpenCodeHarness):
 
         monkeypatch.setattr(hotkey.shutil, "which", lambda _n: None)
         monkeypatch.setattr(altv, "urlopen", _capture)
+        # The pump is one process-wide queue: a flash another test left in it
+        # would be delivered through _capture too, or hold the pump while this
+        # test waits. That is a leak in THAT test, and it fails here by name.
+        assert _pump_idle(), (
+            f"{altv._flash_queue.unfinished_tasks} flash(es) from an earlier"
+            " test still queued or in flight on the shared pump"
+        )
         hotkey._do_open_code("http://127.0.0.1:8033", "caly", None)
+        assert _pump_idle()
 
         def _ours() -> list[str]:
-            # The pump is one process-wide queue, so a flash another test left
-            # in it can be delivered here too; match on this call's own server.
             return [u for u in seen if u.startswith("http://127.0.0.1:8033/")]
 
-        deadline = time.time() + 5
-        while not _ours() and time.time() < deadline:
-            time.sleep(0.01)
         assert _ours()[0].startswith("http://127.0.0.1:8033/api/flash?")
         assert parse_qs(urlparse(_ours()[0]).query)["project"] == ["caly"]
 
