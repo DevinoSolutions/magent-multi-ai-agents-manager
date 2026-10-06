@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`magent new <name>` and `magent remove <name>`.** `new` makes `<baseDir>/<name>`,
+  adds the project to the config (same options as `config add`: `-g`, `-t`, `-c`,
+  `--title`; `--in <dir>` for a different parent), `git init`s the folder
+  (`--no-git` skips) and, at a terminal, offers to open just that project
+  (`--open`/`--no-open`; no fleet re-tile). An unset `baseDir` is asked once at a
+  terminal and saved; without one it refuses naming `--in <dir>`. Bad names,
+  duplicates and non-empty folders are refused before anything is written.
+  `remove` never deletes a file: it stops the project's running session first
+  (asked, or `--stop`; refused with neither) so `down --all` is not left with an
+  orphan, and refuses a node-placed project with a pointer to `magent down`.
+  Both take `--json`, and the menu gains **New project** (`n`) and **Remove a
+  project** (`r`).
+
+### Changed
+
+- **`magent config remove` now shares `magent remove`'s implementation**, so it
+  also stops a running session first (asked at a terminal, or `--stop`) and
+  refuses to orphan one when it cannot ask. It still matches exactly, never fuzzily.
+
 ### Fixed
 
 - **`magent watch` no longer crashes on a digit press when macOS cannot list
