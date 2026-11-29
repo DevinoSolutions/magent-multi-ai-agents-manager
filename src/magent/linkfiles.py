@@ -268,10 +268,12 @@ def save_link(link: LinkFile, path: Path | None = None) -> None:
 
 def delete_link(path: Path | None = None, state_path: Path | None = None) -> None:
     """Forget the link: both files, missing ones included, under link_lock
-    (``lockfile.LockHeld`` when it stays taken: nothing is deleted)."""
+    (``lockfile.LockHeld`` when it stays taken: nothing is deleted). Each
+    delete waits out a reader: a running link reads both files without the
+    lock, and on Windows an open file cannot be deleted."""
     with link_lock(path):
-        _link_path(path).unlink(missing_ok=True)
-        _state_path(state_path).unlink(missing_ok=True)
+        fsutil.unlink_retrying(_link_path(path))
+        fsutil.unlink_retrying(_state_path(state_path))
 
 
 def load_state(path: Path | None = None) -> LinkState:
