@@ -473,7 +473,7 @@ wheels = [
 
 [[package]]
 name = "magent-multi-ai-agents-manager"
-version = "3.21.4"
+version = "3.21.5"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
