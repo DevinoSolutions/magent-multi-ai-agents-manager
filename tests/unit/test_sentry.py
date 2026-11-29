@@ -113,6 +113,9 @@ class TestCapturabilityContract:
         assert call["dsn"] == _FAKE_DSN
         assert call["traces_sample_rate"] == 0
         assert call["send_default_pii"] is False
+        # Left on, the SDK imports every framework installed beside it to see
+        # whether to hook it: measured at 1.7s of every command's startup.
+        assert call["auto_enabling_integrations"] is False
 
         # sentry-sdk 2.x defaults this to True, and its scrubber redacts by key
         # NAME only: a local called `stdin`/`input_bytes` holding a node

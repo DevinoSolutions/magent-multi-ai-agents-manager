@@ -40,18 +40,46 @@ REFRESH_S = 30.0
 # the one place the vocabulary is stated. Several events need a payload-aware
 # branch on top of their entry, so they never reach the table lookup itself --
 # SessionEnd clears instead of writing, PostToolUse throttles, Notification
-# drops the idle nag, and Stop degrades to WORKING while background_tasks
-# still lists live work.
+# writes only for a blocking type, and Stop degrades to WORKING while
+# background_tasks still lists live work.
 _CLAUDE_EVENT_STATES = {
     "UserPromptSubmit": agent_state.WORKING,
     "Stop": agent_state.DONE,
+    "StopFailure": agent_state.ERROR,
     "Notification": agent_state.NEEDS_INPUT,
     "SessionStart": agent_state.IDLE,
 }
 
+# Notification types that mean "blocked on you". Claude Code also notifies
+# about things that block nothing (a sign-in that worked, a background agent
+# finishing, quota notices, the idle nag); those leave the state alone.
+_BLOCKING_NOTIFICATIONS = frozenset(
+    {
+        "permission_prompt",
+        "elicitation_dialog",
+        "elicitation_url_dialog",
+        "agent_needs_input",
+    }
+)
 
-def _refresh_due(cwd: str, now: float | None = None) -> bool:
-    rec = agent_state.state_for(cwd)
+# What a hook fired from INSIDE a subagent may do: keep the session reading as
+# alive, or flag a prompt. A subagent never ends, starts or clears the session.
+_SUBAGENT_EVENTS = frozenset({"PostToolUse", "Notification"})
+
+
+def multiplexer_session() -> str | None:
+    """The psmux session this hook runs in, or None outside one.
+
+    psmux exports ``PSMUX_SESSION`` into every pane and a hook inherits it
+    from the agent, wherever that agent (or its subagent) has since moved its
+    working directory. magent runs one session per socket, named after the
+    project, so this is the name every session listing already uses."""
+    name = os.environ.get("PSMUX_SESSION")  # noqa: TID251  # reason: per-event hook subprocess, stdlib-only by contract -- magent.env would import pydantic on every tool call
+    return name or None
+
+
+def _refresh_due(cwd: str, session: str | None, now: float | None = None) -> bool:
+    rec = agent_state.state_for(cwd, session=session)
     if rec is None or rec.get("state") != agent_state.WORKING:
         return True
     ts = rec.get("ts", 0)
@@ -97,6 +125,15 @@ def handle_claude(payload: dict[str, object]) -> None:
     mapped to needs-input: it fires ~60s after a turn ends, when the store
     already says ``done`` -- overwriting that would repaint a finished session
     red. Only real blockers (permission prompts, questions) flip the state.
+
+    ``StopFailure`` is the turn ending on an API error (rate limit, auth,
+    server error). Claude Code fires it INSTEAD of ``Stop``, so without it a
+    failed turn read ``working`` until it aged out. A user interrupt fires
+    neither: that one is settled by the readers, against the agent's own
+    live status (``fleetview.session_states``).
+
+    Every write also goes to the multiplexer session's own record when the
+    hook runs inside one (``multiplexer_session``).
     """
     event = payload.get("hook_event_name")
     cwd = payload.get("cwd")
@@ -104,22 +141,36 @@ def handle_claude(payload: dict[str, object]) -> None:
         return
     sid_raw = payload.get("session_id")
     sid = sid_raw if isinstance(sid_raw, str) else None
+    session = multiplexer_session()
+    if payload.get("agent_id") and event not in _SUBAGENT_EVENTS:
+        return
     if event == "SessionEnd":
-        agent_state.clear_state(cwd)
+        agent_state.clear_state(cwd, session)
     elif event == "PostToolUse":
-        if _refresh_due(cwd):
-            agent_state.write_state(cwd, agent_state.WORKING, sid)
+        if _refresh_due(cwd, session):
+            agent_state.write_state(cwd, agent_state.WORKING, sid, session)
     elif event == "Notification":
-        msg = payload.get("message")
-        if isinstance(msg, str) and "waiting for your input" in msg.lower():
+        if not _notification_blocks(payload):
             return
-        agent_state.write_state(cwd, agent_state.NEEDS_INPUT, sid)
+        agent_state.write_state(cwd, agent_state.NEEDS_INPUT, sid, session)
     elif event == "Stop":
         done = not _has_live_background_work(payload)
         state = agent_state.DONE if done else agent_state.WORKING
-        agent_state.write_state(cwd, state, sid)
+        agent_state.write_state(cwd, state, sid, session)
     elif event in _CLAUDE_EVENT_STATES:
-        agent_state.write_state(cwd, _CLAUDE_EVENT_STATES[event], sid)
+        agent_state.write_state(cwd, _CLAUDE_EVENT_STATES[event], sid, session)
+
+
+def _notification_blocks(payload: dict[str, object]) -> bool:
+    """Is this Notification the agent waiting on the user?
+
+    A payload that names its ``notification_type`` is judged by it. One that
+    does not (older Claude Code) is a blocker unless it is the idle nag."""
+    kind = payload.get("notification_type")
+    if isinstance(kind, str) and kind:
+        return kind in _BLOCKING_NOTIFICATIONS
+    msg = payload.get("message")
+    return not (isinstance(msg, str) and "waiting for your input" in msg.lower())
 
 
 def handle_codex(raw: str) -> None:
@@ -141,7 +192,7 @@ def handle_codex(raw: str) -> None:
     cwd = cwd_raw if isinstance(cwd_raw, str) and cwd_raw else os.getcwd()
     sid_raw = payload.get("turn-id")
     sid = sid_raw if isinstance(sid_raw, str) else None
-    agent_state.write_state(cwd, agent_state.DONE, sid)
+    agent_state.write_state(cwd, agent_state.DONE, sid, multiplexer_session())
 
 
 def main(argv: list[str] | None = None) -> int:

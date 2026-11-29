@@ -88,6 +88,80 @@ def _session_statuses(
     }
 
 
+# How long one liveness sweep answers for the picker. The sweep is a psmux
+# client per configured session (about a second for 80 of them), and the picker
+# repaints every time an attach returns -- so hopping between sessions paid it
+# on every hop. Within this window the last sweep stands; a target is probed
+# on its own before the attach, so a session that died meanwhile is noticed.
+_LIVE_CACHE_TTL_S = 45.0
+
+
+def _live_cache_file() -> Path:
+    return Path.home() / ".magent" / "picker-live.json"
+
+
+def _read_live_cache(candidates: list[str]) -> tuple[list[str], float] | None:
+    """The last sweep's ``(live sessions, age in seconds)`` -- None when there
+    is none, it cannot be read, or it swept a different set of sessions."""
+    import json
+
+    try:
+        raw = json.loads(_live_cache_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("candidates") != candidates:
+        return None
+    live, ts = raw.get("live"), raw.get("ts")
+    if not isinstance(live, list) or not all(isinstance(n, str) for n in live):
+        return None
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    return [n for n in live if isinstance(n, str)], time.time() - ts
+
+
+def _write_live_cache(candidates: list[str], live: list[str]) -> None:
+    import json
+
+    path = _live_cache_file()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"ts": time.time(), "candidates": candidates, "live": live}),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+
+
+def _drop_live_cache() -> None:
+    with contextlib.suppress(OSError):
+        _live_cache_file().unlink()
+
+
+def _live_sessions(candidates: list[str], psmux_bin: str) -> tuple[list[str], bool]:
+    """The picker's view of ``psmux.live_sessions`` as ``(live, cached)``.
+
+    A sweep younger than ``_LIVE_CACHE_TTL_S`` that found something is reused.
+    Otherwise the fleet is swept again, and only the misses that the last
+    sweep saw LIVE are re-probed: the retry exists because a probe can flap
+    and hide a running session, and a session that was already down last time
+    is not hidden by staying down. With no earlier sweep every miss is
+    re-probed, as ``live_sessions`` does by default."""
+    from magent import psmux as psmux_mod  # heavy subsystem: in-body per policy
+
+    cached = _read_live_cache(candidates)
+    if cached is not None and cached[0] and 0 <= cached[1] <= _LIVE_CACHE_TTL_S:
+        return cached[0], True
+    known = None if cached is None else set(cached[0])
+    live = set(psmux_mod.live_sessions(candidates, psmux=psmux_bin, retries=0))
+    misses = [n for n in candidates if n not in live and (known is None or n in known)]
+    if misses:
+        live |= set(psmux_mod.live_sessions(misses, psmux=psmux_bin, retries=0))
+    ordered = [n for n in candidates if n in live]
+    _write_live_cache(candidates, ordered)
+    return ordered, False
+
+
 _FOCUS_TARGET_FILE = Path.home() / ".magent" / "focus-target"
 
 
@@ -277,13 +351,15 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
     upload_url = f"http://{_tailnet_host()}:{port}/" if port else None
 
     while True:
-        # Fresh sweep every redraw: sessions created or killed while the
-        # picker was attached elsewhere show up without restarting it. The
-        # sweep is `psmux.live_sessions` -- the SAME call `status` and `down`
-        # make, so the picker can no longer be the only surface that sees a
-        # session (this module used to own the only retrying probe in the
-        # product, which is why `down` skipped what the picker was showing).
-        sessions = psmux_mod.live_sessions(candidates, psmux=psmux_bin)
+        # A sweep every redraw, reused for `_LIVE_CACHE_TTL_S`: sessions
+        # created or killed while the picker was attached elsewhere show up
+        # without restarting it, and hopping between sessions does not pay
+        # for the fleet's probes on every hop. The sweep is
+        # `psmux.live_sessions` -- the SAME call `status` and `down` make, so
+        # the picker can no longer be the only surface that sees a session
+        # (this module used to own the only retrying probe in the product,
+        # which is why `down` skipped what the picker was showing).
+        sessions, from_cache = _live_sessions(candidates, psmux_bin)
         if not sessions:
             click.echo(f"  {style('x', fg='red')} No active psmux sessions.")
             click.echo(
@@ -316,6 +392,14 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
                 target = matches[0]
 
         if target:
+            # A reused sweep may list a session that has since stopped: ask
+            # this one before attaching, and sweep again if it is gone.
+            if from_cache and not psmux_mod.has_session(target, psmux=psmux_bin):
+                _drop_live_cache()
+                click.echo(
+                    f"  {style('!', fg='yellow')} {target} is no longer running."
+                )
+                continue
             _attach(target)
         else:
             click.echo(f"  {style('x', fg='red')} Invalid choice.")

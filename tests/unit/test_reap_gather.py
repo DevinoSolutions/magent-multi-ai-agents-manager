@@ -113,7 +113,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(
         agent_state,
         "read_record",
-        lambda cwd: (
+        lambda cwd, session=None: (
             {"state": "done", "ts": 2000.0, "cwd": cwd, "session_id": _SID},
             False,
         ),
@@ -163,7 +163,7 @@ def test_the_pane_is_not_captured_before_r9_passes(world, monkeypatch):
     monkeypatch.setattr(
         agent_state,
         "read_record",
-        lambda cwd: (
+        lambda cwd, session=None: (
             {"state": "working", "ts": 2000.0, "cwd": cwd, "session_id": _SID},
             False,
         ),
@@ -800,7 +800,7 @@ class TestTheOneSessionReRead:
     def test_an_unknown_or_partial_record(self, world, monkeypatch, record, reason):
         _counter, resolved = world
         read = record if isinstance(record, tuple) else (record, False)
-        monkeypatch.setattr(agent_state, "read_record", lambda cwd: read)
+        monkeypatch.setattr(agent_state, "read_record", lambda cwd, session=None: read)
         row = _read_one(_registry({1000: _live(resolved)}, 2000.0))
         assert row is not None
         assert row.reason == reason

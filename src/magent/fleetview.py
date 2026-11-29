@@ -203,27 +203,128 @@ def session_cwds(
     return cwds
 
 
+class AgentStatus(NamedTuple):
+    """What the agent in a session says about itself, right now: ``status``
+    in its own words (claude: ``busy``/``idle``/``waiting``) and when it last
+    changed (epoch seconds)."""
+
+    status: str
+    ts: float
+
+
+# The agent's own words, strongest first: with several agents in one session
+# (a lead and its teammates) the session is as busy as its busiest one.
+_AGENT_STATUS_RANK = ("busy", "waiting", "idle")
+
+# A hook record this much newer than the agent's `idle` is a turn that has
+# just begun (the hook fires before the agent updates its own status).
+_HOOK_LEAD_S = 2.0
+
+
+def live_agent_statuses() -> dict[str, AgentStatus]:
+    """Each multiplexer session's live agent status, read from the agent's
+    OWN session registry (claude: ``~/.claude/sessions/<pid>.json``, through
+    ``sessions.claude.read_session_files`` -- pid and creation time verified,
+    so a file a killed agent left behind is never read as live).
+
+    Files only, no subprocess. A session with no verified live agent, or one
+    whose agent names no multiplexer session, is simply absent: unknown, and
+    the hook record stands on its own."""
+    from magent.sessions.claude import default_config_dir, read_session_files
+
+    scan = read_session_files(default_config_dir())
+    if scan is None:
+        return {}
+    out: dict[str, AgentStatus] = {}
+    for live in scan.sessions.values():
+        name = live.mux_session
+        if not name or live.kind != "interactive":
+            continue
+        if live.status not in _AGENT_STATUS_RANK:
+            continue  # a word this build does not know says nothing
+        mine = AgentStatus(live.status, live.status_ts)
+        held = out.get(name)
+        if held is None:
+            out[name] = mine
+            continue
+        a = _AGENT_STATUS_RANK.index(mine.status)
+        b = _AGENT_STATUS_RANK.index(held.status)
+        if a < b or (a == b and mine.ts > held.ts):
+            out[name] = mine
+    return out
+
+
+def settle(
+    state: str | None, ts: float | None, agent: AgentStatus | None
+) -> tuple[str | None, float | None, bool]:
+    """One session's hook state settled against its live agent, as ``(state,
+    ts, proven)``. ``proven`` means the agent itself vouches for the state
+    right now, so it does not age out.
+
+    Hooks report EVENTS and some endings fire none: an interrupted turn has
+    no ``Stop``, so its record says ``working`` for as long as it is believed.
+    The agent's own status is the tie-breaker:
+
+    * ``busy`` -- it is working, whatever the last event said. A newer
+      ``needs-input`` stands: a subagent's prompt blocks a busy session.
+    * ``waiting`` -- it is blocked on the user.
+    * ``idle`` -- the turn is over. A ``working``/``needs-input`` record that
+      is not newer than that is a turn that ended without saying so: done.
+
+    No live agent (None): the record is all there is."""
+    if agent is None:
+        return state, ts, False
+    if agent.status == "busy":
+        if state == agent_state.NEEDS_INPUT and ts is not None and ts >= agent.ts:
+            return state, ts, True
+        if state == agent_state.WORKING and ts is not None:
+            return state, ts, True
+        return agent_state.WORKING, agent.ts, True
+    if agent.status == "waiting":
+        if state == agent_state.NEEDS_INPUT and ts is not None:
+            return state, ts, True
+        return agent_state.NEEDS_INPUT, agent.ts, True
+    if state in (agent_state.WORKING, agent_state.NEEDS_INPUT) and (
+        ts is None or ts <= agent.ts + _HOOK_LEAD_S
+    ):
+        return agent_state.DONE, agent.ts, True
+    return state, ts, False
+
+
 def session_states(
-    cwds: dict[str, str], staleness: dict[str, float] | None = None
+    cwds: dict[str, str],
+    staleness: dict[str, float] | None = None,
+    agents: dict[str, AgentStatus] | None = None,
 ) -> dict[str, tuple[str | None, float | None]]:
-    """Each session's ``(state, age_s)`` from the agent-state store, a stale
-    ``working``/``needs-input`` reported as None (the picker's and
-    ``status``'s column semantics). ``None`` staleness = the shipped windows."""
+    """Each session's ``(state, age_s)``: its record in the agent-state store
+    (the session's own, else its folder's), settled against the live agent's
+    own status (``settle``). A ``working``/``needs-input`` nobody vouches for
+    ages out past its window (the picker's and ``status``'s column semantics):
+    to ``done`` when the agent is there and idle, to None when there is no
+    agent to ask. ``None`` staleness = the shipped windows; ``None`` agents =
+    read them now (``live_agent_statuses``)."""
     stale = attention.STALENESS_S if staleness is None else staleness
+    live = live_agent_statuses() if agents is None else agents
+    now = time.time()
     out: dict[str, tuple[str | None, float | None]] = {}
     for sock, cwd in cwds.items():
-        rec = agent_state.state_for(cwd) if cwd else None
+        rec = agent_state.state_for(cwd, session=sock) if cwd else None
         raw_state = rec.get("state") if rec else None
         state = raw_state if isinstance(raw_state, str) else None
-        age_s: float | None = None
+        ts_num: float | None = None
         if rec is not None and state is not None:
             ts = rec.get("ts", 0)
             ts_num = (
                 ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) else 0
             )
-            age_s = time.time() - ts_num
-            if state in stale and age_s > stale[state]:
-                state = None
+        agent = live.get(sock)
+        state, ts_num, proven = settle(state, ts_num, agent)
+        age_s = None if ts_num is None or state is None else now - ts_num
+        if not proven and state in stale and age_s is not None and age_s > stale[state]:
+            # Past its window nobody believes the record. An agent that is
+            # there and idle says what happened instead: the turn is over.
+            idle = agent is not None and agent.status == "idle"
+            state = agent_state.DONE if idle else None
         out[sock] = (state, age_s)
     return out
 
