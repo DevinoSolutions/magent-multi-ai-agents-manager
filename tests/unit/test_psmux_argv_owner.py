@@ -120,7 +120,9 @@ class TestPickerAttachKeepsItsArgv:
 
         calls: list[list[str]] = []
         monkeypatch.setattr(
-            session_picker.subprocess, "call", lambda cmd: calls.append(list(cmd)) or 0
+            session_picker.subprocess,
+            "call",
+            lambda cmd, env=None: calls.append(list(cmd)) or 0,
         )
         session_picker._attach_session("P", "sess", lambda: None)
         assert calls == [["P", "-L", "sess", "attach"]]

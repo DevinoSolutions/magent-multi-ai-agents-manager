@@ -203,13 +203,14 @@ class TestPickerStalenessComesFromConfig:
 
 
 class TestAttachSession:
-    def _run(self, monkeypatch, rcs):
+    def _run(self, monkeypatch, rcs, envs=None):
         seq = iter(rcs)
         calls: list[list[str]] = []
+        seen = [] if envs is None else envs
         monkeypatch.setattr(
             session_picker.subprocess,
             "call",
-            lambda cmd: (calls.append(cmd), next(seq))[1],
+            lambda cmd, env=None: (calls.append(cmd), seen.append(env), next(seq))[2],
         )
         monkeypatch.setattr(session_picker.time, "sleep", lambda s: None)
         resets: list[bool] = []
@@ -233,6 +234,45 @@ class TestAttachSession:
         assert len(calls) == 2
         out = capsys.readouterr().out
         assert "failed twice" in out and "overloaded" in out
+
+
+class TestAttachSessionOverSsh:
+    """An attach from an SSH login pins psmux's mouse reporting off.
+
+    psmux's SSH input route splits SGR mouse reports at its 50 ms escape wait
+    and types their tails (``5;73;39M``) into the pane, plus a bare Escape that
+    interrupts the agent. ``PSMUX_FORCE_MOUSE=0`` is psmux's own off switch.
+    """
+
+    _SSH_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+
+    def _attach(self, monkeypatch, *, ssh: bool, force: str | None = None):
+        for name in self._SSH_VARS:
+            monkeypatch.delenv(name, raising=False)
+        if ssh:
+            monkeypatch.setenv("SSH_CONNECTION", "10.0.0.2 50000 10.0.0.1 22")
+        if force is None:
+            monkeypatch.delenv("PSMUX_FORCE_MOUSE", raising=False)
+        else:
+            monkeypatch.setenv("PSMUX_FORCE_MOUSE", force)
+        envs: list[dict[str, str] | None] = []
+        TestAttachSession()._run(monkeypatch, [1, 0], envs)
+        return envs
+
+    def test_an_ssh_login_attaches_with_mouse_off_on_every_try(self, monkeypatch):
+        envs = self._attach(monkeypatch, ssh=True)
+        assert len(envs) == 2
+        for env in envs:
+            assert env is not None
+            assert env["PSMUX_FORCE_MOUSE"] == "0"
+            # Everything else is still inherited: only the one switch is added.
+            assert env["SSH_CONNECTION"] == "10.0.0.2 50000 10.0.0.1 22"
+
+    def test_a_local_terminal_keeps_the_plain_environment(self, monkeypatch):
+        assert self._attach(monkeypatch, ssh=False) == [None, None]
+
+    def test_a_value_the_human_exported_wins(self, monkeypatch):
+        assert self._attach(monkeypatch, ssh=True, force="1") == [None, None]
 
 
 @pytest.fixture
