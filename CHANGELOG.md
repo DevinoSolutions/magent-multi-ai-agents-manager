@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.5] - 2026-11-29
+
 ### Fixed
 
 - **Moving the mouse no longer types `5;73;39M`-style junk into an agent when
@@ -2181,6 +2183,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.21.5]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.4...v3.21.5
 [3.21.4]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.3...v3.21.4
 [3.21.3]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.2...v3.21.3
 [3.21.2]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.1...v3.21.2
