@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -105,6 +106,54 @@ class TestTheRename:
             with pytest.raises(FileExistsError):
                 fsutil.write_private(path, b"secret")
         assert list(tmp_path.iterdir()) == []
+
+
+class TestTheDelete:
+    """unlink_retrying: replace_retrying's contract, for a delete."""
+
+    def _held(self, monkeypatch, refusals: list[OSError]) -> list[float]:
+        real_unlink = Path.unlink
+        sleeps: list[float] = []
+
+        def held(self, missing_ok=False):
+            if refusals:
+                raise refusals.pop()
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", held)
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        return sleeps
+
+    def test_a_held_file_is_waited_out(self, tmp_path, monkeypatch):
+        path = tmp_path / "link.json"
+        path.write_bytes(b"x")
+        with monkeypatch.context() as m:
+            sleeps = self._held(m, [PermissionError("held"), PermissionError("held")])
+            fsutil.unlink_retrying(path)
+        assert not path.exists()
+        assert sleeps == [fsutil.REPLACE_SLEEP_S] * 2
+
+    def test_a_file_held_past_every_retry_is_the_error(self, tmp_path, monkeypatch):
+        path = tmp_path / "link.json"
+        path.write_bytes(b"x")
+        with monkeypatch.context() as m:
+            sleeps = self._held(m, [PermissionError("held")] * 4)
+            with pytest.raises(PermissionError):
+                fsutil.unlink_retrying(path, retries=3)
+        assert path.exists()
+        assert len(sleeps) == 3
+
+    def test_any_other_error_is_not_retried(self, tmp_path, monkeypatch):
+        path = tmp_path / "link.json"
+        path.write_bytes(b"x")
+        with monkeypatch.context() as m:
+            sleeps = self._held(m, [OSError("disk gone")])
+            with pytest.raises(OSError, match="disk gone"):
+                fsutil.unlink_retrying(path)
+        assert sleeps == []
+
+    def test_a_missing_file_is_not_an_error(self, tmp_path):
+        fsutil.unlink_retrying(tmp_path / "never-there.json")
 
 
 class TestWriteAtomic:

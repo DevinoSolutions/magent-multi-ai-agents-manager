@@ -7,6 +7,7 @@ import logging
 import os
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -397,3 +398,22 @@ def test_delete_removes_both_files(tmp_path):
     linkfiles.delete_link(link_path, state_path)
     assert not link_path.exists() and not state_path.exists()
     linkfiles.delete_link(link_path, state_path)  # already gone: no error
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="an open file blocks a delete")
+def test_delete_waits_out_a_reader_holding_link_json(tmp_path):
+    # A running link reads link.json without the mutation lock, and Python
+    # opens without FILE_SHARE_DELETE: `magent unlink` landing inside that
+    # read failed with WinError 32 (the TestUnlinkWhileRunning flake).
+    link_path, state_path = tmp_path / "link.json", tmp_path / "s.json"
+    linkfiles.save_link(LINK, link_path)
+    linkfiles.save_state(LinkState(cursor=1), state_path)
+    reader = link_path.open("rb")  # closed by the timer below
+    closer = threading.Timer(0.1, reader.close)
+    closer.start()
+    try:
+        linkfiles.delete_link(link_path, state_path)
+    finally:
+        closer.join()
+        reader.close()
+    assert not link_path.exists() and not state_path.exists()

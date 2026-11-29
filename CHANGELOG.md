@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   harness markers that local agent windows drop; `LANG`, `LC_*` and
   `COLORTERM` still cross, and a `NO_COLOR` in the node user's own profile
   still wins.
+- **`magent unlink` on Windows no longer fails with `WinError 32` while
+  something else is reading the link files.** Windows refuses to delete a file
+  another process has open, and `link.json` is read by the running link (when
+  it reconnects or refreshes its trusted devices) and by `magent status`, so an
+  unlink that landed inside one of those reads stopped with a traceback and
+  left the link in place. Deleting `link.json` and `link-state.json` now waits
+  out the reader (about half a second per file at most), as the atomic writes
+  beside them already did.
 
 ## [3.21.5] - 2026-11-29
 

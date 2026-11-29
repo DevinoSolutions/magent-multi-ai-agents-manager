@@ -62,6 +62,28 @@ def replace_retrying(
             return
 
 
+def unlink_retrying(
+    path: Path,
+    *,
+    retries: int = REPLACE_RETRIES,
+    sleep_s: float = REPLACE_SLEEP_S,
+) -> None:
+    """``path.unlink(missing_ok=True)``, retried like ``replace_retrying``:
+    a Windows reader holding ``path`` open (Python opens without
+    ``FILE_SHARE_DELETE``) makes the delete fail with ``PermissionError``
+    for as long as it reads. Any other error, and a refusal that outlasts
+    every retry, propagate."""
+    for attempt in range(retries + 1):
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            if attempt == retries:
+                raise
+            time.sleep(sleep_s)
+        else:
+            return
+
+
 def _temp_sibling(path: Path) -> Path:
     # pid + thread: two writers of the same file in one process (the link
     # thread and a CLI call in tests) must never share a temp name.
