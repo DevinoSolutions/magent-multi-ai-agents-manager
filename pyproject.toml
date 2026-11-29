@@ -4,6 +4,7 @@ version = "3.21.5"
 description = "Launch each project's AI coding agent in its own terminal, auto-tiled across every monitor"
 readme = "README.md"
 license = "AGPL-3.0"
+maintainers = [{ name = "magent maintainers", email = "magent-security@devino.ca" }]
 requires-python = ">=3.10"
 # sentry-sdk is a base dep on purpose: error reporting is env-gated (off until
 # MAGENT_SENTRY_DSN is set), but when the DSN IS set the SDK must exist —
