@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agents on a node keep their colours when you launch from a shell with
+  `NO_COLOR` set.** Debian's openssh 1:10.0p1-1, which Ubuntu 26.04 and
+  Debian 13 ship, forwards `COLORTERM` and `NO_COLOR` over ssh by default
+  (`SendEnv`/`AcceptEnv`). magent's ssh calls to a node inherited the
+  launching shell's environment, so a `NO_COLOR` there (an agent harness sets
+  one) reached the node's tmux server and every agent it started rendered
+  monochrome. Node ssh calls now drop the same colour overrides and agent
+  harness markers that local agent windows drop; `LANG`, `LC_*` and
+  `COLORTERM` still cross, and a `NO_COLOR` in the node user's own profile
+  still wins.
+
 ## [3.21.5] - 2026-11-29
 
 ### Fixed
