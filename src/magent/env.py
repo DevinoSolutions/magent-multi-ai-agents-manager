@@ -493,7 +493,9 @@ def spawn_child_env() -> dict[str, str]:
     nesting markers, the agent-harness session markers, and the presentation
     overrides. Every spawn that can end up hosting an agent routes through here
     -- psmux ``new-session`` (via ``psmux.child_env``), the launch-path terminal
-    spawns, and the IDE launches -- so the list lives in exactly one place.
+    spawns, the IDE launches, and every node ssh call (``remote_mux.run``,
+    whose client forwards ``NO_COLOR`` under Debian's default ``SendEnv``) --
+    so the list lives in exactly one place.
 
     On the psmux/tmux half: magent's sessions are SIBLINGS by construction --
     one session per socket, never a session inside a session -- but a magent
