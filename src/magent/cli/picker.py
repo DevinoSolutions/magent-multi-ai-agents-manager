@@ -37,13 +37,25 @@ Rendering is a full repaint per keystroke (``click.clear`` + rows), not a
 cursor-arithmetic patch: ConPTY and every POSIX terminal agree on what a
 repaint means, and the result stays plain text once ANSI is stripped -- which
 is exactly what the real-PTY tier asserts against.
+
+**The raw-key frame always fits.** A list taller than the terminal scrolls
+inside a viewport that keeps the highlighted row on screen, with ``^ N more`` /
+``v N more`` where rows are cut off, so a long session list never needs the
+terminal zoomed out. A list that fits paints exactly as it always has. PgUp,
+PgDn, Home and End move by page or to the ends; Tab and Shift+Tab jump between
+the list's sections (its ``gap_before`` groups). The viewport helpers (``Line``,
+``scroll_top``, ``hidden_rows``) are the same ones the ``--go`` checklist
+scrolls with. The line-input path (``show``) is never cut: off a raw terminal
+the user scrolls their own scrollback.
 """
 
 from __future__ import annotations
 
 import contextlib
 import importlib.util
+import io
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -56,6 +68,11 @@ from magent.style import style
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
+
+# What a viewport falls back to when the terminal cannot say how big it is.
+_DEFAULT_SIZE = (80, 24)
+# The fewest list lines a cramped terminal still shows.
+_MIN_BODY = 3
 
 # -- ranking ------------------------------------------------------------------
 
@@ -432,6 +449,11 @@ class PickerState:
     # row" while the query is still empty, without disturbing the bare-Enter
     # default nobody has touched the highlight for.
     moved: bool = False
+    # First visible LINE of the raw-key viewport and how many rows PgUp/PgDn
+    # move. `paint` sets both from the terminal's size; the defaults are only
+    # what a unit test sees.
+    top: int = 0
+    page: int = 10
 
     @property
     def filtering(self) -> bool:
@@ -460,6 +482,36 @@ class PickerState:
         self.query = query
         self.highlight = 0
         self.moved = False
+        self.top = 0
+
+    def section_starts(self) -> list[int]:
+        """Positions that begin a section: the first row and every row with a
+        ``gap_before``. Empty under a filter, whose ranked list has no
+        sections."""
+        if self.filtering or not self.items:
+            return []
+        return [0] + [
+            pos for pos, item in enumerate(self.items) if pos and item.gap_before
+        ]
+
+    def _move_to(self, pos: int) -> None:
+        count = len(self.visible())
+        if count:
+            self.highlight = max(0, min(pos, count - 1))
+            self.moved = True
+
+    def _jump_section(self, forward: bool) -> None:
+        starts = self.section_starts()
+        if len(starts) < 2:
+            return
+        at = min(self.highlight, len(self.items) - 1)
+        if forward:
+            later = [p for p in starts if p > at]
+            self.highlight = later[0] if later else starts[0]
+        else:
+            earlier = [p for p in starts if p < at]
+            self.highlight = earlier[-1] if earlier else starts[-1]
+        self.moved = True
 
     def press(self, key: str) -> PickerResult | None:
         """Apply one key. Returns a result when the picker is finished, else
@@ -484,9 +536,85 @@ class PickerState:
                 self.highlight = (min(self.highlight, len(vis) - 1) + step) % len(vis)
                 self.moved = True
             return None
+        if key in (PGUP, PGDN):
+            at = min(self.highlight, max(0, len(self.visible()) - 1))
+            self._move_to(at - self.page if key == PGUP else at + self.page)
+            return None
+        if key == HOME:
+            self._move_to(0)
+            return None
+        if key == END:
+            self._move_to(len(self.visible()) - 1)
+            return None
+        if key in (TAB, BTAB):
+            self._jump_section(key == TAB)
+            return None
         if len(key) == 1:
             self._retype(self.query + key)
         return None
+
+
+# -- viewport -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Line:
+    """One line of a scrolling list: the row at position ``pos`` of the
+    visible list, or a non-row line (``pos`` None) -- a section header or a
+    gap -- carrying ``text``."""
+
+    pos: int | None
+    text: str = ""
+
+
+def scroll_top(lines: Sequence[Line], cursor: int, height: int, top: int) -> int:
+    """The viewport's first line, moved as little as possible to keep the
+    cursor's row on screen. A section's first row also pulls the line above it
+    in (its header, or its gap), so a Tab jump lands under what it jumped to."""
+    at = next((n for n, line in enumerate(lines) if line.pos == cursor), 0)
+    want = at - 1 if at > 0 and lines[at - 1].pos is None else at
+    top = min(top, want)
+    if at >= top + height:
+        top = at - height + 1
+    return max(0, min(top, max(0, len(lines) - height)))
+
+
+def hidden_rows(lines: Sequence[Line], top: int, height: int) -> tuple[int, int]:
+    """Rows (not headers or gaps) scrolled off above and below the viewport."""
+    above = sum(1 for line in lines[:top] if line.pos is not None)
+    below = sum(1 for line in lines[top + height :] if line.pos is not None)
+    return above, below
+
+
+def terminal_size() -> tuple[int, int]:
+    """``(rows, columns)`` of the terminal right now."""
+    size = shutil.get_terminal_size(_DEFAULT_SIZE)
+    return size.lines, size.columns
+
+
+def printed_height(render: Callable[[], None], cols: int) -> int:
+    """How many terminal lines RENDER prints at ``cols`` wide, wrapping
+    included -- measured by running it into a buffer, so a caller's header
+    needs no second description of itself to be budgeted for."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        render()
+    lines = click.unstyle(buf.getvalue()).split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    width = max(1, cols)
+    return sum(max(1, -(-len(line) // width)) for line in lines)
+
+
+def list_lines(state: PickerState) -> list[Line]:
+    """The visible rows as lines, with a gap line before every
+    ``gap_before`` row of the unfiltered view (a filtered list is compact)."""
+    lines: list[Line] = []
+    for pos, idx in enumerate(state.visible()):
+        if state.items[idx].gap_before and not state.filtering:
+            lines.append(Line(None))
+        lines.append(Line(pos))
+    return lines
 
 
 # -- rendering ----------------------------------------------------------------
@@ -503,18 +631,40 @@ def paint(
     *,
     hint: str = "",
     prompt: str = "",
+    size: tuple[int, int] | None = None,
 ) -> None:
     """Repaint the whole list. Unhighlighted rows go through ``ui._menu_item``,
     the renderer today's menus already use, so the unfiltered first paint is
-    the one users have always seen."""
+    the one users have always seen.
+
+    ``size`` is the terminal's ``(rows, columns)``: given one, a list taller
+    than what the header and footer leave scrolls in a viewport (see
+    ``scroll_top``); without one -- the line-input path -- every row prints."""
     click.clear()
     render_header()
     visible = state.visible()
     marked = state.highlighted() if (state.filtering or state.moved) else None
-    for idx in visible:
-        item = state.items[idx]
-        if item.gap_before and not state.filtering:
+    lines = list_lines(state)
+    top, height, below = 0, len(lines), 0
+    if size is not None and visible:
+        rows, cols = size
+        # Under the list: the blank line, the hint, and the prompt's line
+        # (which ends without a newline, so the frame never scrolls).
+        tail = 1 + (1 if hint else 0) + 1
+        room = rows - 1 - printed_height(render_header, cols) - tail
+        if len(lines) > room:
+            height = max(_MIN_BODY, room - 2)  # two lines for the counters
+            state.page = max(1, height - 1)
+            cursor = min(state.highlight, len(visible) - 1)
+            state.top = top = scroll_top(lines, cursor, height, state.top)
+            above, below = hidden_rows(lines, top, height)
+            click.echo(f"  {style(f'^ {above} more', dim=True)}" if above else "")
+    for line in lines[top : top + height]:
+        if line.pos is None:
             click.echo()
+            continue
+        idx = visible[line.pos]
+        item = state.items[idx]
         if idx == marked:
             click.echo(
                 f" {style('>', fg='green', bold=True)} "
@@ -523,6 +673,8 @@ def paint(
             )
         else:
             _menu_item(item.key, item.label, key_fg=item.key_fg, extra=item.extra)
+    if height < len(lines):
+        click.echo(f"  {style(f'v {below} more', dim=True)}" if below else "")
     if not visible:
         click.echo(
             f"   {style('no match for', dim=True)} {style(state.query, bold=True)}"
@@ -555,7 +707,8 @@ def pick(
     # keystroke sent the moment that frame is visible has nowhere to be lost.
     with key_session():
         while True:
-            paint(state, render_header, hint=hint, prompt=prompt)
+            size = terminal_size()
+            paint(state, render_header, hint=hint, prompt=prompt, size=size)
             result = state.press(read_key())
             if result is not None:
                 click.echo()

@@ -421,6 +421,8 @@ A fleet grows, and most launches want four of its fourteen windows. So `magent -
 
 The list always fits the terminal: the title, filter and footer stay pinned, the cursor row stays on screen, and `^ N more` / `v N more` say how many rows are scrolled out of view. Projects are grouped by their `group` field; ungrouped ones sit last under `other`.
 
+The session picker (`magent sessions`, and the menu's session list) and the menu itself scroll the same way: a list taller than the terminal keeps the highlighted row on screen with `^ N more` / `v N more` counters, **PgUp** / **PgDn** / **Home** / **End** move by page or to the ends, and **Tab** / **Shift+Tab** jump between the list's sections. Type to filter works there as it always has; a list that fits looks exactly as before.
+
 Off a terminal — a script, cron, CI, anything piped — there is **no prompt at all** and every enabled project launches, exactly as before. `--all` (`-a`) is the same escape hatch when you *are* on a terminal. `-g <group>` narrows the checklist to that group, and `--retile-all` never asks, since it launches nothing.
 
 ### Driving a session from another shell
