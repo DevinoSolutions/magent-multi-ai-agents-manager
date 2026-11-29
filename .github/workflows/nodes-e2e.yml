@@ -56,9 +56,23 @@ jobs:
           sudo systemctl reload ssh || sudo kill -HUP "$(cat /run/sshd.pid)"
           # The node's `claude`: the only substitution on the node side.
           sudo install -m 755 tests/e2e/_claude_stub.sh /usr/local/bin/claude
+          # The runner image writes XDG_CONFIG_HOME=/home/runner/.config into
+          # /etc/environment, and sshd's pam_env hands it to EVERY login -- the
+          # node user's too. /home/runner is 0750 on ubuntu-26.04, so the node
+          # user's tmux (3.6 there) gets EACCES on that config path, reports it
+          # in a view-mode screen over the pane, and the attach tier (D12)
+          # never sees the agent's text. A real node's login environment is its
+          # owner's; this one is the runner's, so drop the line for node logins.
+          # The runner's own steps keep the variable: they take their env from
+          # the runner, not from PAM.
+          sudo sed -i '/^XDG_CONFIG_HOME=/d' /etc/environment
           # Fatal smokes: the root hop, and the tools a node user's login sees.
           ssh -o BatchMode=yes root@mdssh true
           ssh -o BatchMode=yes root@mdssh 'tmux -V && git --version && python3 --version && claude --version'
+          # ...and a node login no longer points at the runner's config home.
+          if ssh -o BatchMode=yes root@mdssh 'env' | grep -q '^XDG_CONFIG_HOME=/home/runner'; then
+            echo "::error::a node login still inherits the runner's XDG_CONFIG_HOME"; exit 1
+          fi
       # An X screen for the launch preview (D6): run_magent plans the monitor
       # grid before it reads any project, so a headless runner stops at "No
       # monitors detected" before the node rows.
