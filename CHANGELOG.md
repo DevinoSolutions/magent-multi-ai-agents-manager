@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Moving the mouse no longer types `5;73;39M`-style junk into an agent when
+  you pick a session over SSH.** In an SSH login, the session picker (`magent`,
+  then a session) hands its terminal to `psmux attach`, and psmux's SSH input route
+  turns on any-motion mouse reporting but waits only 50 ms after an `ESC` for
+  the rest of a sequence. Over a real network a mouse report arrives split
+  across that window, so psmux sent a bare Escape (interrupting the agent's
+  turn) and typed the rest of the report into the pane, once per mouse
+  movement. The picker now attaches with psmux's own off switch,
+  `PSMUX_FORCE_MOUSE=0`, when it runs in an SSH login; local windows keep the
+  mouse, and a `PSMUX_FORCE_MOUSE` you exported yourself still wins. Windows
+  opened by `magent attach` from another PC are not changed yet: their direct
+  `psmux attach` runs through the host's login shell, and no wrapper that sets
+  the variable survived every shell; they reach this fix only when they fall
+  back to the picker.
+
 ## [3.21.4] - 2026-11-27
 
 ### Fixed

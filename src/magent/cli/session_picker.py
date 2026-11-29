@@ -137,12 +137,20 @@ def _attach_session(psmux_bin: str, target: str, reset: Callable[[], None]) -> N
     The old flow cleared the screen the moment the attach client returned, so
     a failure (e.g. the client losing a resource race on an overloaded host)
     was invisible -- the picker appeared to 'process' the choice and silently
-    bounce back to the menu."""
+    bounce back to the menu.
+
+    The client gets ``env.in_terminal_attach_env()``: over an SSH login that
+    turns psmux's mouse reporting off, because psmux splits mouse reports on
+    its SSH input route and types their tails into the pane."""
+    # heavy subsystem: in-body per policy (magent.env pulls pydantic in).
+    from magent.env import in_terminal_attach_env
+
+    env = in_terminal_attach_env()
     rc = 0
     for attempt in (1, 2):
         _set_picker_attached(target)
         try:
-            rc = subprocess.call(attach_argv(psmux_bin, target))
+            rc = subprocess.call(attach_argv(psmux_bin, target), env=env)
         finally:
             _set_picker_attached(None)
             reset()

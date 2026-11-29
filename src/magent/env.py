@@ -611,6 +611,41 @@ def attach_client_env() -> dict[str, str] | None:
     }
 
 
+# psmux's own switch for mouse reporting on its SSH input route (its
+# FORCE_MOUSE_ENV, src/ssh_input.rs): "0" pins it off, "1" forces it on, unset
+# keeps psmux's Windows-build check. It starts with the PSMUX nesting-marker
+# prefix, so ``spawn_child_env`` strips it: an attach that ever moves onto that
+# seam loses this fix silently. ``in_terminal_attach_env`` therefore builds
+# from the plain environment (pinned by test_env_schema.py).
+PSMUX_FORCE_MOUSE = "PSMUX_FORCE_MOUSE"
+
+
+def in_terminal_attach_env() -> dict[str, str] | None:
+    """The environment for a psmux attach client that runs IN this terminal.
+
+    The session picker (``magent`` -> pick a session) hands its own terminal to
+    ``psmux attach``. When that terminal is an incoming SSH login, the client
+    reads its keys on psmux's SSH input route, which turns on any-motion mouse
+    tracking (DECSET 1003) and then waits only 50 ms after an ``ESC`` for the
+    rest of a sequence. Over a real network an SGR mouse report regularly
+    arrives split across that window: psmux forwards a bare Escape (which
+    interrupts a running agent turn) and types the tail -- ``5;73;39M`` -- into
+    the pane as text, once per mouse movement. Measured 2026-11-28 against
+    psmux 3.3.8; master keeps the same 50 ms ceiling and lowers the default.
+
+    So an SSH login gets ``PSMUX_FORCE_MOUSE=0``: no mouse reporting over SSH,
+    the keyboard untouched, and local windows (not an SSH login) unchanged.
+    A value the human already exported wins, ``1`` included, so mouse over
+    SSH stays one ``export`` away for whoever wants it with the risk.
+
+    ``None`` means "spawn with the plain inherited environment", the same
+    contract as ``attach_client_env``.
+    """
+    if not is_ssh_login() or os.environ.get(PSMUX_FORCE_MOUSE):
+        return None
+    return {**os.environ, PSMUX_FORCE_MOUSE: "0"}
+
+
 # Git's repo-LOCATING variables: exactly what `git rev-parse --local-env-vars`
 # prints (git 2.52; pinned against the installed git by test_env_schema.py).
 # A git hook exports GIT_DIR -- an ABSOLUTE path inside a worktree -- and every
