@@ -27,11 +27,12 @@ import os
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from magent.config import load_config
+from magent.config import SCHEMA_VERSION, load_config, migrate_config_text
 from magent.fsutil import REPLACE_RETRIES as REPLACE_RETRIES
 from magent.fsutil import REPLACE_SLEEP_S as REPLACE_SLEEP_S
 from magent.fsutil import replace_retrying
@@ -184,6 +185,87 @@ def save(
     if keep_backup:
         backup(path)
     write_atomic(path, data)
+
+
+@dataclass(frozen=True)
+class Migrated:
+    """What ``auto_migrate`` did: the schema versions it moved the file
+    between, and where the untouched pre-migration copy was kept."""
+
+    from_version: int
+    to_version: int
+    backup: Path
+
+
+def premigrate_prefix(path: Path, version: int) -> str:
+    """``premigrate-<hash8>-v<N>-``: the name of a pre-migration copy. Not a
+    ``config-<hash8>-`` name on purpose, so ``backup``'s keep-the-newest-20
+    rotation never evicts it: it is the one copy an older magent can read."""
+    return f"premigrate-{backup_prefix(path)[len('config-') :]}v{version}-"
+
+
+def _file_version(text: str) -> int | None:
+    """The ``version`` TEXT declares (absent means 0, as the loader reads
+    it), or None when TEXT is not a JSON object with an int version -- the
+    loader, not the migration, reports a file like that."""
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    version = raw.get("version", 0)
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None
+    return version
+
+
+def auto_migrate(path: Path) -> Migrated | None:
+    """Bring an old-schema config at PATH up to ``SCHEMA_VERSION`` the way
+    ``magent config migrate`` does (under the lock, validated, atomic),
+    first copying the file as it stands to ``backups/premigrate-...json``.
+    None when there is nothing to do: no file, a file already current (or
+    from a newer magent), or one the loader would have to report anyway.
+
+    Raises ``LockHeld`` when another writer keeps the config, ``ValueError``
+    (``ConfigError``/``ConfigWriteError``) when the migrated file still would
+    not load -- nothing is written then -- and ``OSError`` from the copy or
+    the write, after which the config is still the old file."""
+    if not path.exists():
+        return None
+    version = _file_version(path.read_text(encoding="utf-8"))
+    if version is None or version >= SCHEMA_VERSION:
+        return None
+    with locked():
+        content = path.read_bytes()
+        # Re-read under the lock: another magent may have migrated it while
+        # this one waited.
+        version = _file_version(content.decode("utf-8"))
+        if version is None or version >= SCHEMA_VERSION:
+            return None
+        raw, _changed = migrate_config_text(content.decode("utf-8"))
+        why = validate_text(json.dumps(raw))
+        if why is not None:
+            raise ConfigWriteError(why)
+        kept = _copy_exclusive(backups_dir(), premigrate_prefix(path, version), content)
+        save(path, raw, validate=False)
+    return Migrated(from_version=version, to_version=SCHEMA_VERSION, backup=kept)
+
+
+def _copy_exclusive(folder: Path, prefix: str, content: bytes) -> Path:
+    """Write CONTENT to a new ``FOLDER/<prefix><UTC stamp>Z.json``, never
+    over an existing file (stepping the stamp 1 µs on a clash)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    at = datetime.now(timezone.utc)
+    while True:
+        dest = folder / f"{prefix}{at.strftime(BACKUP_STAMP)}Z.json"
+        try:
+            with dest.open("xb") as fh:
+                fh.write(content)
+        except FileExistsError:
+            at += BACKUP_TICK
+        else:
+            return dest
 
 
 @contextlib.contextmanager

@@ -585,7 +585,7 @@ Start from the committed sample, [`magent.config.example.json`](magent.config.ex
 }
 ```
 
-Configs are versioned (`"version": 1`). A config without a current version still loads but prints a warning until you run `magent config migrate` — loading never rewrites your file; `migrate` is the only writer (it also persists auto-assigned project colors; those are derived deterministically from each project's title/path, so they stay the same every run even before you migrate).
+Configs are versioned (`"version": 1`). A config on an older schema is migrated automatically the next time you run any magent command (other than `magent config ...`): magent says so on stderr and keeps the file exactly as it was in `~/.magent/backups/premigrate-<hash>-v<old>-<time>.json`, a copy the newest-20 backup rotation never deletes, so an older magent can still be pointed at it. `magent config migrate` does the same on demand. The migration also persists auto-assigned project colors; those are derived deterministically from each project's title/path, so they stay the same every run either way. If the migration cannot run (another magent holds the config, or the migrated file would not load), the file is left alone and the old warning to run `magent config migrate` stays.
 
 ### Project fields
 

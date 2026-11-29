@@ -127,6 +127,32 @@ def _launch_flags(
     return flags
 
 
+def _auto_migrate_config(config_path: str | None) -> None:
+    """Upgrade an old-schema config in place, saying so once on stderr with
+    where the untouched copy went. Never stops the command: a config another
+    magent holds or a disk that refuses the write leaves the old file and the
+    loader's own "run: magent config migrate" warning, and a file the
+    migration cannot make loadable is left for the loader to report."""
+    from magent import config_io  # config write seam: in-body like the rest
+    from magent.lockfile import LockHeld
+
+    try:
+        done = config_io.auto_migrate(find_config(config_path))
+    except ValueError:
+        return
+    except (LockHeld, OSError) as e:
+        click.echo(
+            f"Warning: could not migrate the config automatically: {e}", err=True
+        )
+        return
+    if done is not None:
+        click.echo(
+            f"Migrated the config from schema v{done.from_version} to"
+            f" v{done.to_version}; the old file is kept at {done.backup}",
+            err=True,
+        )
+
+
 class _MagentGroup(click.Group):
     """The entry-point group: runs under ``pipeguard`` so a closed stdout/stderr
     pipe ends the process quietly instead of as a traceback (Sentry MAGENT-1).
@@ -248,6 +274,12 @@ def main(
         from magent.sentry import init_sentry  # heavy subsystem: in-body per policy
 
         init_sentry(str(env.sentry_dsn))
+
+    # `magent config ...` reads and writes the file itself (`config migrate`
+    # is the explicit form of this); every other entry point upgrades an
+    # old-schema config before anything loads it.
+    if ctx.invoked_subcommand != "config":
+        _auto_migrate_config(config_path)
 
     if ctx.invoked_subcommand is not None:
         return

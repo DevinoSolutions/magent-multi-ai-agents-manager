@@ -390,6 +390,17 @@ color every run (P3-07); `magent config migrate` (or a config-editor save)
 still persists it into the file so external readers see it and it becomes
 editable. This keeps `load_config` a pure read; run `migrate` once to pin.
 
+**Old schemas migrate at startup, outside the loader.** The group callback
+(`cli/app.py::_auto_migrate_config`) calls `config_io.auto_migrate` before any
+subcommand but `config` (which reads and writes the file itself, `config
+migrate` included). It is the `config migrate` write -- under the config lock,
+validated, atomic -- plus a `premigrate-<hash8>-v<N>-` copy of the untouched
+file, named outside the `config-<hash8>-` rotation so twenty later saves never
+evict the one copy an older magent can read. `load_config` stays pure: the
+write lives in the cli layer, and a migration that cannot run (lock held, disk
+error, a migrated file the loader would refuse) leaves the file and the
+loader's warning.
+
 **The dotenv file is `~/.magent/.env` (`env.ENV_FILE`) — never the
 CWD's `.env`.** magent is a launcher: it is run from arbitrary project
 directories, and nearly every real project directory carries a `.env` of its
