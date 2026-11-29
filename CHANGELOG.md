@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **An old-schema config is migrated automatically, with a copy of the old
+  file kept.** Any magent command other than `magent config ...` now upgrades a
+  config on an older schema the way `magent config migrate` does (under the
+  config lock, validated, written atomically) and says so once on stderr. The
+  file as it stood is kept in
+  `~/.magent/backups/premigrate-<hash>-v<old>-<time>.json`, outside the
+  newest-20 backup rotation, so it is never deleted by later edits. A config
+  another magent is holding, or one the migration cannot make loadable, is left
+  untouched with the usual warning.
+
 ## [3.21.6] - 2026-11-29
 
 ### Changed
