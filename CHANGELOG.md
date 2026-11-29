@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.6] - 2026-11-29
+
+### Changed
+
+- **The `magent --go` project checklist is searchable and fits your
+  terminal.** Type to filter the list with the same fuzzy match the session
+  picker uses (prefix, then word start, then substring, then subsequence);
+  your checks are kept per project, so they survive changing the filter. A
+  long list now scrolls inside a viewport sized to the window, with
+  `^ N more` / `v N more` markers, instead of running off the screen. Keys:
+  Space toggles, Enter launches the checked projects (or the highlighted one
+  when nothing is checked), Ctrl+A checks or clears the visible rows,
+  Tab/Shift+Tab jump between sections, PgUp/PgDn/Home/End move by page, and
+  Esc clears the filter or, on an empty filter, cancels. The old single-letter
+  commands are gone because letters now type into the filter, and the first
+  character you type clears the default "everything checked".
+
 ### Fixed
 
 - **Agents on a node keep their colours when you launch from a shell with
@@ -2204,6 +2221,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.21.6]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.5...v3.21.6
 [3.21.5]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.4...v3.21.5
 [3.21.4]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.3...v3.21.4
 [3.21.3]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.2...v3.21.3
