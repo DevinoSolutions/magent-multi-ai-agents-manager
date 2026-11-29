@@ -613,7 +613,10 @@ def attach_client_env() -> dict[str, str] | None:
 
 # psmux's own switch for mouse reporting on its SSH input route (its
 # FORCE_MOUSE_ENV, src/ssh_input.rs): "0" pins it off, "1" forces it on, unset
-# keeps psmux's Windows-build check.
+# keeps psmux's Windows-build check. It starts with the PSMUX nesting-marker
+# prefix, so ``spawn_child_env`` strips it: an attach that ever moves onto that
+# seam loses this fix silently. ``in_terminal_attach_env`` therefore builds
+# from the plain environment (pinned by test_env_schema.py).
 PSMUX_FORCE_MOUSE = "PSMUX_FORCE_MOUSE"
 
 

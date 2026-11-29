@@ -925,6 +925,20 @@ class TestInTerminalAttachEnv:
         monkeypatch.setenv("PSMUX_FORCE_MOUSE", value)
         assert env_module.in_terminal_attach_env() is None
 
+    def test_it_is_not_built_on_spawn_child_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # PSMUX_FORCE_MOUSE wears the psmux nesting-marker prefix, so the
+        # agent-spawn seam strips it. The attach env must keep building from
+        # the plain environment, or the fix vanishes without a test failing.
+        monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 1 5.6.7.8 22")
+        monkeypatch.setenv("PSMUX_SESSION", "outer")
+        assert env_module._is_mux_nesting_marker(env_module.PSMUX_FORCE_MOUSE)
+        child = env_module.in_terminal_attach_env()
+        assert child is not None
+        assert child["PSMUX_SESSION"] == "outer"
+        assert child[env_module.PSMUX_FORCE_MOUSE] == "0"
+
     def test_an_empty_export_does_not_count(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
