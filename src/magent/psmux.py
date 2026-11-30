@@ -2228,7 +2228,7 @@ def revive_sessions(
             )
             continue
         cwd = _field_str(p, "resolved")
-        rec = agent_state.state_for(cwd) if cwd else None
+        rec = agent_state.state_for(cwd, session=sid) if cwd else None
         if rec is not None and rec.get("state") == agent_state.PARKED:
             # A bulk revive resuming it would undo the memory the park freed,
             # on every up and every attach.
@@ -2251,7 +2251,8 @@ def revive_sessions(
             keys = f"cmd /c {resume}" if sys.platform == "win32" else resume
             if send_keys(sid, keys, "Enter", target=sid, psmux=binary):
                 revived.append(sid)
-                agent_state.clear_state(cwd)  # its SessionStart hook writes anew
+                # Its SessionStart hook writes anew.
+                agent_state.clear_state(cwd, sid)
             else:
                 why[sid] = "the resume could not be sent (see launch.log)"
             continue

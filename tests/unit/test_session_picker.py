@@ -38,7 +38,10 @@ class TestPickerSweepIsTheSharedSeam:
         )
         cfgpath = tmp_config({"projects": [{"path": "api"}, {"path": "web"}]})
         session_picker._run_sessions_picker(Path(cfgpath))
-        assert seen == [(["api", "web"], "psmux")]
+        # The sweep, then the picker's one retry of its misses (it asks for
+        # `retries=0` and re-probes only what an earlier sweep saw live; with
+        # no earlier sweep that is every miss) -- both through the seam.
+        assert seen == [(["api", "web"], "psmux"), (["api", "web"], "psmux")]
 
 
 class TestSessionCwds:
@@ -83,7 +86,7 @@ class TestSessionStatuses:
     def test_state_is_looked_up_by_the_config_resolved_path(self, monkeypatch):
         seen: list[str] = []
 
-        def _fake_state_for(cwd, max_age=None):
+        def _fake_state_for(cwd, max_age=None, session=None):
             seen.append(cwd)
             return {"state": "done", "ts": time.time()}
 
@@ -93,7 +96,7 @@ class TestSessionStatuses:
         assert "done" in statuses["api"]
 
     def test_empty_cwd_is_never_looked_up(self, monkeypatch):
-        def _boom(cwd, max_age=None):
+        def _boom(cwd, max_age=None, session=None):
             raise AssertionError(f"state_for called with {cwd!r}")
 
         monkeypatch.setattr("magent.agent_state.state_for", _boom)
@@ -115,7 +118,7 @@ class TestPickerStalenessComesFromConfig:
     def _working_record(self, monkeypatch, age_s: float) -> None:
         monkeypatch.setattr(
             "magent.agent_state.state_for",
-            lambda cwd, max_age=None: {
+            lambda cwd, max_age=None, session=None: {
                 "state": agent_state.WORKING,
                 "ts": time.time() - age_s,
             },

@@ -283,6 +283,11 @@ def init_sentry(dsn: str) -> None:
             # exactly the debugging context wanted, and the no-PII setting
             # below is the actual PII gate.
             traces_sample_rate=0,
+            # Off, or the SDK imports every framework it finds installed
+            # (django, fastapi, openai, ...) to see whether to hook it: ~1700
+            # modules and 1.7s on a machine with a busy site-packages, paid at
+            # the start of EVERY command. magent uses none of them.
+            auto_enabling_integrations=False,
             # ...and never a link credential (scrub_event above).
             before_send=scrub_event,
             integrations=[

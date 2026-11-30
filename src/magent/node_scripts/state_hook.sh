@@ -22,6 +22,7 @@ VALID = ("working", "done", "needs-input", "error", "idle")
 EVENT_STATES = {
     "UserPromptSubmit": "working",
     "Stop": "done",
+    "StopFailure": "error",
     "Notification": "needs-input",
     "SessionStart": "idle",
 }

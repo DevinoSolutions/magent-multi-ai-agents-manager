@@ -113,13 +113,14 @@ BRING_UP_TIMEOUT_S = 600.0
 PAYLOAD_SENTINEL = "__MAGENT_PAYLOAD__"
 
 # The Claude Code lifecycle events the node's state hook is wired into: the
-# same six `magent hooks install` wires on this PC. A src module may not import
+# same seven `magent hooks install` wires on this PC. A src module may not import
 # the cli package (LS-A-001), so this is a copy -- drift-pinned against
 # cli/hooks_cmd._EVENTS by tests/unit/test_node_provision.py.
 HOOK_EVENTS = (
     "UserPromptSubmit",
     "PostToolUse",
     "Stop",
+    "StopFailure",
     "Notification",
     "SessionStart",
     "SessionEnd",

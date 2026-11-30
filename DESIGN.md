@@ -3253,6 +3253,72 @@ per `LOG_QUIET_S`, and the next one says how many it held back. A failing
 LinkHost logs its traceback on the first failure of a streak and one line
 after, the same rule the event forwarder already kept.
 
+### A session's state is its own, and the agent settles it (2026-11-29)
+
+The picker's status column was wrong often enough to be ignored. Measured on a
+host with 53 live sessions and 727 state records:
+
+- *A directory is not a session.* The store was keyed by working directory. 22
+  sessions pinned to explicit conversations shared one home folder and one
+  record, so a session that was busy showed the last writer's state. An agent
+  that moved into a worktree, and every subagent started in one, wrote records
+  under paths nobody reads: 677 of the 727 records said `working`.
+- *A hook reports events, and some endings fire none.* A user interrupt fires
+  no `Stop`. An API error fires `StopFailure`, which was not wired. Either way
+  the record said `working` until it aged out thirty minutes later, then went
+  blank.
+
+Two changes, one per cause.
+
+**The writer names its session.** psmux exports `PSMUX_SESSION` into every
+pane and a hook inherits it wherever the agent has moved, so
+`state_hook.multiplexer_session` reads it and `agent_state.write_state` writes
+a second record, the same keys plus `session`, under `state/sessions/`. The
+cwd record is still written, with its pinned key set: `watch`, the attention
+daemon, node mirrors and an older magent read exactly the files they always
+did, and `read_store(STATE_DIR)` never lists the new ones. Readers that list
+sessions (`fleetview.session_states`, the reaper's R7, revive) ask for the
+session's own record first and fall back to the folder's.
+
+**The reader asks the agent.** Claude Code keeps its own registry of live
+sessions (`~/.claude/sessions/<pid>.json`), already read for the reaper with
+pid and creation time verified. Each file carries a `status` and, under a
+multiplexer, the session it runs in. `fleetview.settle` uses it as the
+tie-breaker: `busy` is working whatever the last event said and does not age
+out (it stays `busy` while background subagents run, which is the case the
+`background_tasks` guard on `Stop` exists for); `waiting` needs input; `idle`
+turns a `working`/`needs-input` record that is not newer than it into `done`.
+A record newer than the agent's `idle` wins, because the hook fires before the
+agent updates its status. A `working` record that outlives its staleness
+window beside an idle agent reads `done` rather than blank, for the same
+reason. No verified live agent means no verdict, and the
+record stands alone, as it does for Codex and for nodes.
+
+The registry is not documented by Claude Code. Reading it is safe in one
+direction only: every field is optional to the settle, an unknown status word
+is ignored, and with nothing readable the column is what the hooks wrote.
+`/api/v1`'s `hook_state` stays the raw hook word; the settle is the picker's
+and `status`'s column.
+
+The attention engine still joins records to sessions by folder. Sessions that
+share one still share a badge and a notification; moving the engine onto the
+session records is its own change, because transitions and debounce are keyed
+by that folder.
+
+**The picker stops re-probing the fleet.** One paint cost a psmux client per
+configured session plus a second pass over every miss, about 1.8s for 84
+sessions of which 31 are always down. The picker now reuses a sweep for 45
+seconds (`session_picker._live_sessions`), probes the one chosen target before
+attaching when the list came from that cache, and re-probes only the misses
+the previous sweep saw live. The retry exists because a probe can flap and
+hide a running session; a session that was already down is not hidden by
+staying down. `status` and `down` still sweep in full, every time.
+
+The larger delay was not the picker's: `sentry_sdk.init` imports every
+framework it finds installed to see whether to hook it (about 1,700 modules,
+1.7s, on every command, when a DSN is set). `auto_enabling_integrations=False`
+turns that off; magent uses none of them.
+
 ## 3. Known debt
 
 Ordered roughly by how likely a future change is to collide with it.

@@ -208,6 +208,10 @@ def _isolate_magent_home(request, tmp_path, monkeypatch):
     for _key in list(os.environ):
         if _key.upper().startswith("MAGENT_"):
             monkeypatch.delenv(_key, raising=False)
+    # The suite is often run from inside a psmux pane, where PSMUX_SESSION
+    # names the developer's own session. The state hook keys a second record
+    # by it, so an inherited value changes which record a hook test reads.
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
     # ...with one deliberate exception, put back after the sweep: the attention
     # daemon supervises `magent serve`, and its loop IS driven for real in unit
     # tests (`attention --ticks N`). Today every such test uses the default
