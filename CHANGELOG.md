@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] - 2026-11-29
+
 ### Added
 
 - **An old-schema config is migrated automatically, with a copy of the old
@@ -2245,6 +2247,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.22.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.6...v3.22.0
 [3.21.6]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.5...v3.21.6
 [3.21.5]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.4...v3.21.5
 [3.21.4]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.3...v3.21.4
