@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The status column in `magent sessions` and `magent status` says what a
+  session is actually doing.** Status was recorded per folder, so sessions
+  sharing a folder showed each other's state, and an agent working in a
+  worktree reported somewhere nothing read. Each session now has its own
+  record. A turn the user interrupted, or one that ended on an API error such
+  as a rate limit, no longer reads "still going" for half an hour: the record
+  is checked against Claude Code's own live status, so a busy agent stays
+  "working" however long it runs, one waiting on a prompt shows "needs input",
+  and an idle one shows "done". A notification that blocks nothing (a
+  finished background agent, a sign-in that worked) no longer shows as "needs
+  input". Run `magent hooks install` again after upgrading so API-error
+  endings are recorded.
+- **`magent sessions` opens faster.** The picker reuses its check of which
+  sessions are running for 45 seconds instead of probing every configured
+  session on each repaint, and confirms the one you pick is still running
+  before attaching. With `MAGENT_SENTRY_DSN` set, every command also starts
+  about 1.6 seconds sooner, because the error reporter no longer imports every
+  installed framework at startup.
+
 ## [3.22.0] - 2026-11-29
 
 ### Added
