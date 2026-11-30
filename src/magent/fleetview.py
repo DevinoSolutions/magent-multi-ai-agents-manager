@@ -172,14 +172,18 @@ def engine_from_config(cfg: MagentConfig) -> attention.AttentionEngine:
     """An AttentionEngine whose staleness/debounce come from
     ``settings.attention`` (through ``staleness_from_config``, the one
     translation), also reading node sessions' mirrored stores when a project
-    runs on a node."""
+    runs on a node. It names a session's own record by its project and
+    settles it against the live agent (``live_agent_statuses``)."""
     from magent import node_sync  # in-body: node_sync pulls in nodes/ssh
 
+    pairs = name_pairs_from_config(cfg)
     return attention.AttentionEngine(
-        attention.name_map_from_projects(name_pairs_from_config(cfg)),
+        attention.name_map_from_projects(pairs),
         staleness=staleness_from_config(cfg),
         debounce_s=cfg.settings.attention.debounce_s,
         extra_stores=node_sync.state_stores if node_sync.wanted(cfg) else None,
+        name_by_session={psmux.session_name(name): name for name, _path in pairs},
+        agents=live_agent_statuses,
     )
 
 
@@ -203,22 +207,12 @@ def session_cwds(
     return cwds
 
 
-class AgentStatus(NamedTuple):
-    """What the agent in a session says about itself, right now: ``status``
-    in its own words (claude: ``busy``/``idle``/``waiting``) and when it last
-    changed (epoch seconds)."""
-
-    status: str
-    ts: float
-
+AgentStatus = attention.AgentStatus
+settle = attention.settle
 
 # The agent's own words, strongest first: with several agents in one session
 # (a lead and its teammates) the session is as busy as its busiest one.
 _AGENT_STATUS_RANK = ("busy", "waiting", "idle")
-
-# A hook record this much newer than the agent's `idle` is a turn that has
-# just begun (the hook fires before the agent updates its own status).
-_HOOK_LEAD_S = 2.0
 
 
 def live_agent_statuses() -> dict[str, AgentStatus]:
@@ -236,10 +230,13 @@ def live_agent_statuses() -> dict[str, AgentStatus]:
     if scan is None:
         return {}
     out: dict[str, AgentStatus] = {}
+    ids: dict[str, set[str]] = {}
     for live in scan.sessions.values():
         name = live.mux_session
         if not name or live.kind != "interactive":
             continue
+        if live.session_id:
+            ids.setdefault(name, set()).add(live.session_id)
         if live.status not in _AGENT_STATUS_RANK:
             continue  # a word this build does not know says nothing
         mine = AgentStatus(live.status, live.status_ts)
@@ -251,44 +248,10 @@ def live_agent_statuses() -> dict[str, AgentStatus]:
         b = _AGENT_STATUS_RANK.index(held.status)
         if a < b or (a == b and mine.ts > held.ts):
             out[name] = mine
-    return out
-
-
-def settle(
-    state: str | None, ts: float | None, agent: AgentStatus | None
-) -> tuple[str | None, float | None, bool]:
-    """One session's hook state settled against its live agent, as ``(state,
-    ts, proven)``. ``proven`` means the agent itself vouches for the state
-    right now, so it does not age out.
-
-    Hooks report EVENTS and some endings fire none: an interrupted turn has
-    no ``Stop``, so its record says ``working`` for as long as it is believed.
-    The agent's own status is the tie-breaker:
-
-    * ``busy`` -- it is working, whatever the last event said. A newer
-      ``needs-input`` stands: a subagent's prompt blocks a busy session.
-    * ``waiting`` -- it is blocked on the user.
-    * ``idle`` -- the turn is over. A ``working``/``needs-input`` record that
-      is not newer than that is a turn that ended without saying so: done.
-
-    No live agent (None): the record is all there is."""
-    if agent is None:
-        return state, ts, False
-    if agent.status == "busy":
-        if state == agent_state.NEEDS_INPUT and ts is not None and ts >= agent.ts:
-            return state, ts, True
-        if state == agent_state.WORKING and ts is not None:
-            return state, ts, True
-        return agent_state.WORKING, agent.ts, True
-    if agent.status == "waiting":
-        if state == agent_state.NEEDS_INPUT and ts is not None:
-            return state, ts, True
-        return agent_state.NEEDS_INPUT, agent.ts, True
-    if state in (agent_state.WORKING, agent_state.NEEDS_INPUT) and (
-        ts is None or ts <= agent.ts + _HOOK_LEAD_S
-    ):
-        return agent_state.DONE, agent.ts, True
-    return state, ts, False
+    return {
+        name: status._replace(session_ids=frozenset(ids.get(name, ())))
+        for name, status in out.items()
+    }
 
 
 def session_states(
@@ -309,6 +272,13 @@ def session_states(
     out: dict[str, tuple[str | None, float | None]] = {}
     for sock, cwd in cwds.items():
         rec = agent_state.state_for(cwd, session=sock) if cwd else None
+        agent = live.get(sock)
+        if (
+            rec is not None
+            and rec.get("session") != sock
+            and attention.is_foreign(rec.get("session_id"), agent)
+        ):
+            rec = None  # the folder's record, and another agent wrote it
         raw_state = rec.get("state") if rec else None
         state = raw_state if isinstance(raw_state, str) else None
         ts_num: float | None = None
@@ -317,7 +287,6 @@ def session_states(
             ts_num = (
                 ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) else 0
             )
-        agent = live.get(sock)
         state, ts_num, proven = settle(state, ts_num, agent)
         age_s = None if ts_num is None or state is None else now - ts_num
         if not proven and state in stale and age_s is not None and age_s > stale[state]:
@@ -401,6 +370,7 @@ def _local_rows(
     raw: dict[str, object] | None,
     include_pane: bool,
     views: list[attention.SessionView] | None,
+    engine: attention.AttentionEngine | None = None,
     probe_timeout_s: float | None = None,
     probe_retries: int = 1,
     only: Collection[str] | None = None,
@@ -433,7 +403,10 @@ def _local_rows(
     cwds = dict(resolved)
     if views is not None and binary:
         cwds.update(session_cwds(binary, live_names, resolved))
-    by_cwd = {v.cwd: v for v in views or [] if not v.cwd.startswith("@")}
+    by_session = {v.session: v for v in views or [] if v.session is not None}
+    by_cwd = {
+        v.cwd: v for v in views or [] if v.session is None and not v.cwd.startswith("@")
+    }
 
     def _pane(name: str) -> tuple[dict[str, object], float]:
         return fleet.read_state(name, psmux_bin=binary), time.time()
@@ -446,7 +419,11 @@ def _local_rows(
     out: list[SessionRow] = []
     for d, name in zip(dicts, names, strict=True):
         cwd = cwds.get(name, "")
-        view = by_cwd.get(agent_state.norm_cwd(cwd)) if cwd else None
+        view = by_session.get(name)
+        if view is None and cwd:
+            view = by_cwd.get(agent_state.norm_cwd(cwd))
+            if view is not None and engine is not None:
+                view = engine.for_session(view, name)
         hook = _hook_for(view)
         is_live = name in live
         pane, pane_ts = panes.get(name, ({}, None))
@@ -592,6 +569,7 @@ def _assemble(
         raw=raw,
         include_pane=include_pane,
         views=views,
+        engine=engine,
         probe_timeout_s=probe_timeout_s,
         probe_retries=probe_retries,
         only=only,

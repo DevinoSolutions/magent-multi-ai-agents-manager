@@ -3297,13 +3297,26 @@ record stands alone, as it does for Codex and for nodes.
 The registry is not documented by Claude Code. Reading it is safe in one
 direction only: every field is optional to the settle, an unknown status word
 is ignored, and with nothing readable the column is what the hooks wrote.
-`/api/v1`'s `hook_state` stays the raw hook word; the settle is the picker's
-and `status`'s column.
+The settle lives in `attention.settle`, so the picker's and `status`'s column,
+`watch`, the daemon and `/api/v1`'s `hook_state` all give one answer.
 
-The attention engine still joins records to sessions by folder. Sessions that
-share one still share a badge and a notification; moving the engine onto the
-session records is its own change, because transitions and debounce are keyed
-by that folder.
+The attention engine reads the session records too (`AttentionEngine.poll`).
+A session's own record is one view, named by its project and settled against
+its live agent; transitions and debounce are keyed by the session
+(`SessionView.key`), so two sessions in one folder badge and notify apart.
+The folder record a session-aware hook wrote beside it is the same event
+twice and is dropped. A folder record newer than every session record for
+that folder came from an agent outside any session, and is still a view.
+`fleetview` joins a row to its own session's view first and to its folder's
+otherwise, so a session that has written nothing no longer borrows a
+neighbour's state. A session with no record of its own (its hooks have not
+fired since session records shipped) still reads its folder's, with one
+check: the record names the agent session that wrote it and the registry names
+the ones live in each multiplexer session, so a folder record another agent
+wrote is not this session's (`attention.is_foreign`). Then the agent's own
+word is all there is: busy is working, waiting needs input, idle is blank.
+The picker's column applies the same check. Node mirrors carry folder records
+only, as before.
 
 **The picker stops re-probing the fleet.** One paint cost a psmux client per
 configured session plus a second pass over every miss, about 1.8s for 84

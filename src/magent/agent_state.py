@@ -339,3 +339,9 @@ def all_states() -> list[dict[str, object]]:
     ``maybe_sweep_stale``)."""
     maybe_sweep_stale()
     return read_store(STATE_DIR)
+
+
+def all_session_states() -> list[dict[str, object]]:
+    """Every readable session-keyed record (each carries ``session``), read
+    as tolerantly as ``all_states``. No session has written one: empty."""
+    return read_store(session_dir())

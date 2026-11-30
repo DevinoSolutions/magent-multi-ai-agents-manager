@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`magent watch`, window badges and notifications follow each session, not
+  its folder.** Two sessions working in the same folder used to share one
+  row, one badge and one notification. Each now has its own, and a turn that
+  was interrupted shows as done right away instead of "working" until it
+  aged out. The API's `hook_state` gives the same answer as the status
+  column.
+
 ## [3.22.1] - 2026-11-30
 
 ### Fixed
