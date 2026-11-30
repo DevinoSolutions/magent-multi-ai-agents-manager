@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from magent import agent_state
 from magent.log import get_logger
@@ -52,6 +52,89 @@ _URGENCY: dict[str, int] = {
 
 DEBOUNCE_S = 300.0
 
+
+class AgentStatus(NamedTuple):
+    """What the agent in a session says about itself, right now: ``status``
+    in its own words (claude: ``busy``/``idle``/``waiting``) and when it last
+    changed (epoch seconds). ``session_ids`` are the agent session ids
+    running there (several when a lead has teammates), when known."""
+
+    status: str
+    ts: float
+    session_ids: frozenset[str] = frozenset()
+
+
+def is_foreign(
+    session_id: object,
+    agent: AgentStatus | None,
+    *,
+    session: str | None = None,
+    owners: dict[str, str] | None = None,
+) -> bool:
+    """Is a FOLDER record carrying ``session_id`` some other agent's than
+    the one in ``session``, the session asking? Sessions that share a folder
+    share its record, and it holds whichever of them wrote last. Two things
+    can say so: ``owners`` (``agent_state.session_owners``) names another
+    session as the one this agent writes from, or ``agent``, live in the
+    session asking, runs under other ids. With nothing to tell them apart by
+    the record stands."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    owner = (owners or {}).get(session_id)
+    if owner is not None and session is not None and owner != session:
+        return True
+    if agent is None or not agent.session_ids:
+        return False
+    return session_id not in agent.session_ids
+
+
+# An agent missing from one read of the registry (its file caught mid-write)
+# keeps its last status this long, so a settled state does not flap back to
+# the raw record for a tick and notify twice.
+AGENT_HOLD_S = 30.0
+
+# A hook record this much newer than the agent's `idle` is a turn that has
+# just begun (the hook fires before the agent updates its own status).
+_HOOK_LEAD_S = 2.0
+
+
+def settle(
+    state: str | None, ts: float | None, agent: AgentStatus | None
+) -> tuple[str | None, float | None, bool]:
+    """One session's hook state settled against its live agent, as ``(state,
+    ts, proven)``. ``proven`` means the agent itself vouches for the state
+    right now, so it does not age out.
+
+    Hooks report EVENTS and some endings fire none: an interrupted turn has
+    no ``Stop``, so its record says ``working`` for as long as it is believed.
+    The agent's own status is the tie-breaker:
+
+    * ``busy`` -- it is working, whatever the last event said. A newer
+      ``needs-input`` stands: a subagent's prompt blocks a busy session.
+    * ``waiting`` -- it is blocked on the user.
+    * ``idle`` -- the turn is over. A ``working``/``needs-input`` record that
+      is not newer than that is a turn that ended without saying so: done.
+
+    No live agent (None): the record is all there is."""
+    if agent is None:
+        return state, ts, False
+    if agent.status == "busy":
+        if state == agent_state.NEEDS_INPUT and ts is not None and ts >= agent.ts:
+            return state, ts, True
+        if state == agent_state.WORKING and ts is not None:
+            return state, ts, True
+        return agent_state.WORKING, agent.ts, True
+    if agent.status == "waiting":
+        if state == agent_state.NEEDS_INPUT and ts is not None:
+            return state, ts, True
+        return agent_state.NEEDS_INPUT, agent.ts, True
+    if state in (agent_state.WORKING, agent_state.NEEDS_INPUT) and (
+        ts is None or ts <= agent.ts + _HOOK_LEAD_S
+    ):
+        return agent_state.DONE, agent.ts, True
+    return state, ts, False
+
+
 # The node-store failure source for the listing itself (a root's is its path).
 _LISTING = "<listing>"
 
@@ -67,6 +150,15 @@ class SessionView:
     age_s: float  # seconds since ts, at poll time
     raw_state: str  # the record's own state: differs from ``state`` when stale
     session_id: str | None  # the record's agent session id, when it has one
+    # The multiplexer session the record was written from, when the hook knew
+    # one. None: a folder record, which is all a hook outside a session writes.
+    session: str | None = None
+
+    @property
+    def key(self) -> str:
+        """What this view IS, for transitions and debounce: its session when
+        it has one (two sessions can share a folder), else its cwd."""
+        return self.cwd if self.session is None else f"session:{self.session}"
 
 
 @dataclass
@@ -86,6 +178,14 @@ def name_map_from_projects(projects: list[tuple[str, str]]) -> dict[str, str]:
     return {agent_state.norm_cwd(path): name for name, path in projects if path}
 
 
+def _record_ts(rec: dict[str, object]) -> float:
+    """A record's ``ts`` as a float; anything that is not a number is 0."""
+    ts = rec.get("ts", 0)
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return float(ts)
+    return 0.0
+
+
 def _leaf(cwd: str) -> str:
     return cwd.rsplit("/", 1)[-1] if "/" in cwd else cwd
 
@@ -98,8 +198,24 @@ class AttentionEngine:
         staleness: dict[str, float] | None = None,
         debounce_s: float = DEBOUNCE_S,
         extra_stores: Callable[[], Iterable[tuple[str, str, Path]]] | None = None,
+        name_by_session: dict[str, str] | None = None,
+        agents: Callable[[], dict[str, AgentStatus]] | None = None,
     ) -> None:
         self._name_by_cwd = dict(name_by_cwd or {})
+        self._name_by_session = dict(name_by_session or {})
+        # Each session's live agent status, read once per poll. None: nobody
+        # to ask, and every record stands on its own.
+        self._agents = agents
+        # What the last poll read, for ``for_session``.
+        self._polled_agents: dict[str, AgentStatus] = {}
+        self._polled_at = 0.0
+        # Every local folder record's view as of the last poll, by cwd --
+        # the ones ``poll`` dropped as a session's duplicate included.
+        self._folder_views: dict[str, SessionView] = {}
+        # Each session's last seen agent status and when (``AGENT_HOLD_S``).
+        self._held_agents: dict[str, tuple[AgentStatus, float]] = {}
+        # Which session each agent writes from, as of the last poll.
+        self._owners: dict[str, str] = {}
         self._now = now
         self._staleness = staleness if staleness is not None else dict(STALENESS_S)
         self._debounce_s = debounce_s
@@ -117,13 +233,42 @@ class AttentionEngine:
 
     def poll(self) -> list[SessionView]:
         """Read the store -- and every ``extra_stores`` store: node sessions'
-        mirrored states -- and return the current views, most-urgent first."""
+        mirrored states -- and return the current views, most-urgent first.
+
+        A session's own record comes first and is settled against its live
+        agent (``settle``). The folder record a session-aware hook wrote
+        beside it is the same event twice, so it is dropped; a folder record
+        NEWER than every session record for that folder came from an agent
+        outside any session, and stays."""
         now = self._now()
         views: list[SessionView] = []
-        for rec in agent_state.all_states():
-            view = self._view(rec, now)
+        agents = self._live_agents(now)
+        self._polled_agents, self._polled_at = agents, now
+        # The folder store is READ first and written last (``write_state``),
+        # so a write landing mid-poll cannot show a folder record newer than
+        # its own session record.
+        folder_records = agent_state.all_states()
+        covered: dict[str, float] = {}
+        session_records = agent_state.all_session_states()
+        self._owners = agent_state.session_owners(session_records)
+        for rec in session_records:
+            session = rec.get("session")
+            if not isinstance(session, str) or not session:
+                continue
+            view = self._view(rec, now, session=session, agent=agents.get(session))
             if view is not None:
                 views.append(view)
+                written = _record_ts(rec)
+                covered[view.cwd] = max(covered.get(view.cwd, written), written)
+        folder_views: dict[str, SessionView] = {}
+        for rec in folder_records:
+            view = self._view(rec, now)
+            if view is None:
+                continue
+            folder_views[view.cwd] = view
+            if _record_ts(rec) > covered.get(view.cwd, -1.0):
+                views.append(view)
+        self._folder_views = folder_views
         if self._extra_stores is not None:
             for label, key, _root, records in self._read_node_stores(
                 self._extra_stores
@@ -134,6 +279,19 @@ class AttentionEngine:
                         views.append(view)
         views.sort(key=lambda v: (_URGENCY.get(v.state, 99), -v.ts))
         return views
+
+    def _live_agents(self, now: float) -> dict[str, AgentStatus]:
+        """This poll's agent statuses: what the registry says now, and for a
+        session it does not name, what it last said within ``AGENT_HOLD_S``."""
+        seen = self._agents() if self._agents is not None else {}
+        held = {
+            name: (status, at)
+            for name, (status, at) in self._held_agents.items()
+            if name not in seen and now - at <= AGENT_HOLD_S
+        }
+        held.update({name: (status, now) for name, status in seen.items()})
+        self._held_agents = held
+        return {name: status for name, (status, _at) in held.items()}
 
     def _read_node_stores(
         self, list_roots: Callable[[], Iterable[tuple[str, str, Path]]]
@@ -194,31 +352,46 @@ class AttentionEngine:
         *,
         label: str | None = None,
         key: str | None = None,
+        session: str | None = None,
+        agent: AgentStatus | None = None,
     ) -> SessionView | None:
         """One record as a view, or None when it is unusable. A node record
         (``key`` set, ``@<nick>``) is named by its project (``label``) and its
         cwd becomes ``<key>:<cwd>``: two nodes can hold the same directory, and
         transitions and debounce are keyed by cwd. Its ts is the node's clock.
+        A session's own record (``session`` set) is settled against ``agent``,
+        that session's live agent: what the agent vouches for is the record's
+        state and does not age out.
         The view is the ONE read of the record: it also carries the raw state
         and the session id, so no row builder re-reads the store."""
         raw_state = rec.get("state")
         raw_cwd = rec.get("cwd")
         if not isinstance(raw_state, str) or not isinstance(raw_cwd, str):
             return None
-        ts_raw = rec.get("ts", 0)
-        ts = (
-            float(ts_raw)
-            if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool)
-            else 0.0
-        )
+        ts = _record_ts(rec)
+        proven = False
+        if session is not None:
+            settled, settled_ts, proven = settle(raw_state, ts, agent)
+            raw_state = settled or raw_state
+            ts = ts if settled_ts is None else settled_ts
         age = max(0.0, now - ts)
         state = raw_state
         stale_after = self._staleness.get(state)
-        if stale_after is not None and age > stale_after:
-            state = agent_state.IDLE
+        if not proven and stale_after is not None and age > stale_after:
+            # Past its window nobody believes the record. An agent that is
+            # there and idle says what happened instead: the turn is over.
+            ended = agent is not None and agent.status == "idle"
+            state = agent_state.DONE if ended else agent_state.IDLE
         sid = rec.get("session_id")
         session_id = sid if isinstance(sid, str) and sid else None
-        if key is None:
+        if session is not None:
+            name = (
+                self._name_by_session.get(session)
+                or self._name_by_cwd.get(raw_cwd)
+                or session
+            )
+            cwd = raw_cwd
+        elif key is None:
             name = self._name_by_cwd.get(raw_cwd, _leaf(raw_cwd))
             cwd = raw_cwd
         else:
@@ -232,7 +405,43 @@ class AttentionEngine:
             age_s=age,
             raw_state=raw_state,
             session_id=session_id,
+            session=session,
         )
+
+    def for_session(self, session: str, cwd: str) -> SessionView | None:
+        """The FOLDER record of ``cwd`` (normalized) as ``session`` should
+        read it, as of the last poll; None when there is none. A session that
+        has written no record of its own (its hooks predate session records,
+        or have not fired yet) is joined to its folder's -- also when ``poll``
+        dropped that record as another session's duplicate; the record is still
+        settled against the session's own live agent, as of the last poll, so
+        two sessions sharing a folder do not both read the last writer's
+        state. A record another agent wrote (``is_foreign``) says nothing
+        about this session: its agent's own word is all there is, and an
+        idle one has none (None). No live agent for it: the folder view,
+        unchanged."""
+        view = self._folder_views.get(cwd)
+        if view is None:
+            return None
+        agent = self._polled_agents.get(session)
+        foreign = is_foreign(
+            view.session_id, agent, session=session, owners=self._owners
+        )
+        if agent is None:
+            return None if foreign else view
+        rec: dict[str, object] = {
+            "state": view.raw_state,
+            "ts": view.ts,
+            "cwd": view.cwd,
+            "session_id": view.session_id,
+        }
+        if foreign:
+            state, ts, _proven = settle(None, None, agent)
+            if state is None:
+                return None
+            rec = {"state": state, "ts": ts, "cwd": view.cwd, "session_id": None}
+        settled = self._view(rec, self._polled_at, session=session, agent=agent)
+        return view if settled is None else settled
 
     def transitions(self, views: list[SessionView]) -> list[Transition]:
         """Diff ``views`` against the previous poll; report entered states.
@@ -244,8 +453,8 @@ class AttentionEngine:
         out: list[Transition] = []
         seen: dict[str, str] = {}
         for v in views:
-            seen[v.cwd] = v.state
-            prev = self._last_state.get(v.cwd)
+            seen[v.key] = v.state
+            prev = self._last_state.get(v.key)
             if prev != v.state:
                 out.append(Transition(view=v, prev_state=prev))
         self._last_state = seen
@@ -449,7 +658,7 @@ class ToastRenderer:
             v = t.view
             if v.state not in self._states:
                 continue
-            if not self._engine.should_fire(v.cwd, f"toast:{v.state}"):
+            if not self._engine.should_fire(v.key, f"toast:{v.state}"):
                 continue
             try:
                 from winotify import (  # ty: ignore[import-not-found]  # reason: optional dep, guarded by try/except (the [toast] extra)
@@ -494,7 +703,7 @@ class NtfyRenderer:
             v = t.view
             if v.state not in self._states:
                 continue
-            if not self._engine.should_fire(v.cwd, f"ntfy:{v.state}"):
+            if not self._engine.should_fire(v.key, f"ntfy:{v.state}"):
                 continue
             req = urllib.request.Request(
                 self._topic,
