@@ -421,6 +421,8 @@ A fleet grows, and most launches want four of its fourteen windows. So `magent -
 
 The list always fits the terminal: the title, filter and footer stay pinned, the cursor row stays on screen, and `^ N more` / `v N more` say how many rows are scrolled out of view. Projects are grouped by their `group` field; ungrouped ones sit last under `other`.
 
+The session picker (`magent sessions`, and the menu's session list) and the menu itself scroll the same way: a list taller than the terminal keeps the highlighted row on screen with `^ N more` / `v N more` counters, **PgUp** / **PgDn** / **Home** / **End** move by page or to the ends, and **Tab** / **Shift+Tab** jump between the list's sections. Type to filter works there as it always has; a list that fits looks exactly as before.
+
 Off a terminal — a script, cron, CI, anything piped — there is **no prompt at all** and every enabled project launches, exactly as before. `--all` (`-a`) is the same escape hatch when you *are* on a terminal. `-g <group>` narrows the checklist to that group, and `--retile-all` never asks, since it launches nothing.
 
 ### Driving a session from another shell
@@ -583,7 +585,7 @@ Start from the committed sample, [`magent.config.example.json`](magent.config.ex
 }
 ```
 
-Configs are versioned (`"version": 1`). A config without a current version still loads but prints a warning until you run `magent config migrate` — loading never rewrites your file; `migrate` is the only writer (it also persists auto-assigned project colors; those are derived deterministically from each project's title/path, so they stay the same every run even before you migrate).
+Configs are versioned (`"version": 1`). A config on an older schema is migrated automatically the next time you run any magent command (other than `magent config ...`): magent says so on stderr and keeps the file exactly as it was in `~/.magent/backups/premigrate-<hash>-v<old>-<time>.json`, a copy the newest-20 backup rotation never deletes, so an older magent can still be pointed at it. `magent config migrate` does the same on demand. The migration also persists auto-assigned project colors; those are derived deterministically from each project's title/path, so they stay the same every run either way. If the migration cannot run (another magent holds the config, or the migrated file would not load), the file is left alone and the old warning to run `magent config migrate` stays.
 
 ### Project fields
 

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] - 2026-11-29
+
+### Added
+
+- **An old-schema config is migrated automatically, with a copy of the old
+  file kept.** Any magent command other than `magent config ...` now upgrades a
+  config on an older schema the way `magent config migrate` does (under the
+  config lock, validated, written atomically) and says so once on stderr. The
+  file as it stood is kept in
+  `~/.magent/backups/premigrate-<hash>-v<old>-<time>.json`, outside the
+  newest-20 backup rotation, so it is never deleted by later edits. A config
+  another magent is holding, or one the migration cannot make loadable, is left
+  untouched with the usual warning.
+
+### Changed
+
+- **The session picker and the menu fit the terminal, like the `--go`
+  checklist.** `magent sessions` (and every other type-to-filter list: the main
+  menu and its group submenu) used to print every row, so a long session list
+  ran off the top of the window. A list taller than the terminal now scrolls in
+  a viewport that keeps the highlighted row on screen, with `^ N more` /
+  `v N more` where rows are cut off, and it shares the checklist's scrolling
+  code. PgUp/PgDn/Home/End move by page or to the ends, and Tab/Shift+Tab jump
+  between sections. A list that fits paints exactly as before, and the
+  line-input path (off a raw terminal) still prints every row.
+
 ## [3.21.6] - 2026-11-29
 
 ### Changed
@@ -2221,6 +2247,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.22.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.6...v3.22.0
 [3.21.6]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.5...v3.21.6
 [3.21.5]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.4...v3.21.5
 [3.21.4]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.3...v3.21.4
