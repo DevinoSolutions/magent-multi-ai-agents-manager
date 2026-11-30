@@ -271,14 +271,11 @@ class ChecklistState:
 
 # -- viewport -----------------------------------------------------------------
 
-
-@dataclass(frozen=True)
-class Line:
-    """One line of the list: a section header (``pos`` is None, ``text`` is the
-    section) or the row at cursor position ``pos``."""
-
-    pos: int | None
-    text: str = ""
+# The one scrolling viewport, shared with the single-select picker: a header
+# line is a `Line` with no `pos`, and `text` is its section.
+Line = picker.Line
+scroll_top = picker.scroll_top
+hidden_rows = picker.hidden_rows
 
 
 def list_lines(state: ChecklistState) -> list[Line]:
@@ -294,25 +291,6 @@ def list_lines(state: ChecklistState) -> list[Line]:
             group = item.group
         lines.append(Line(pos))
     return lines
-
-
-def scroll_top(lines: Sequence[Line], cursor: int, height: int, top: int) -> int:
-    """The viewport's first line, moved as little as possible to keep the
-    cursor's row on screen. A section's first row also pulls its header in, so
-    a Tab jump lands under the heading it jumped to."""
-    at = next((n for n, line in enumerate(lines) if line.pos == cursor), 0)
-    want = at - 1 if at > 0 and lines[at - 1].pos is None else at
-    top = min(top, want)
-    if at >= top + height:
-        top = at - height + 1
-    return max(0, min(top, max(0, len(lines) - height)))
-
-
-def hidden_rows(lines: Sequence[Line], top: int, height: int) -> tuple[int, int]:
-    """Rows (not headers) scrolled off above and below the viewport."""
-    above = sum(1 for line in lines[:top] if line.pos is not None)
-    below = sum(1 for line in lines[top + height :] if line.pos is not None)
-    return above, below
 
 
 def body_height(rows: int) -> int:

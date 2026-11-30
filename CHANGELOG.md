@@ -19,6 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another magent is holding, or one the migration cannot make loadable, is left
   untouched with the usual warning.
 
+### Changed
+
+- **The session picker and the menu fit the terminal, like the `--go`
+  checklist.** `magent sessions` (and every other type-to-filter list: the main
+  menu and its group submenu) used to print every row, so a long session list
+  ran off the top of the window. A list taller than the terminal now scrolls in
+  a viewport that keeps the highlighted row on screen, with `^ N more` /
+  `v N more` where rows are cut off, and it shares the checklist's scrolling
+  code. PgUp/PgDn/Home/End move by page or to the ends, and Tab/Shift+Tab jump
+  between sections. A list that fits paints exactly as before, and the
+  line-input path (off a raw terminal) still prints every row.
+
 ## [3.21.6] - 2026-11-29
 
 ### Changed
