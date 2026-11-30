@@ -234,6 +234,18 @@ class TestTheRowJoinsItsOwnSession:
 
         assert (a.hook_state, b.hook_state) == ("working", None)
 
+    def test_the_status_column_does_not_borrow_it_either(
+        self, tmp_config, tmp_path, monkeypatch
+    ):
+        _cfg, folder = self._shared_folder(tmp_config, tmp_path, monkeypatch)
+        agent_state.write_state(folder, W, "s1", "chat-a")
+
+        states = fleetview.session_states(
+            {"chat-a": folder, "chat-b": folder}, agents={}
+        )
+
+        assert (states["chat-a"][0], states["chat-b"][0]) == (W, None)
+
     def test_a_record_from_outside_any_session_still_joins_by_folder(
         self, tmp_config, tmp_path, monkeypatch
     ):
@@ -378,3 +390,105 @@ class TestTheLiveAgentsNameTheirSessions:
 
         assert agents["chat-a"] == AgentStatus("busy", 2.0, frozenset({"lead", "mate"}))
         assert agents["chat-b"].session_ids == frozenset({"solo"})
+
+
+class TestASiblingReadsTheFolderRecordASessionCovered:
+    """A wrote its own record, so its folder record is a duplicate in the
+    views. B shares the folder and has written nothing: its row still has to
+    be answered from that record and B's own agent."""
+
+    def _rows(self, tmp_config, tmp_path, monkeypatch, b_status):
+        (tmp_path / "shared").mkdir()
+        fake = make_fake_psmux(tmp_path, live=["chat-a", "chat-b"])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        folder = str(tmp_path / "shared")
+        cfg = tmp_config(
+            {
+                "version": 4,
+                "projects": [
+                    {"path": folder, "title": "chat-a"},
+                    {"path": folder, "title": "chat-b"},
+                ],
+            }
+        )
+        now = time.time()
+        agents = {
+            "chat-a": AgentStatus("busy", now - 5, frozenset({"s1"})),
+            "chat-b": AgentStatus(b_status, now - 900, frozenset({"s2"})),
+        }
+        monkeypatch.setattr(fleetview, "live_agent_statuses", lambda: agents)
+        agent_state.write_state(folder, W, "s1", "chat-a")
+        return fleetview.rows(cfg, include_pane=False)
+
+    def test_a_busy_sibling_is_working(self, tmp_config, tmp_path, monkeypatch):
+        a, b = self._rows(tmp_config, tmp_path, monkeypatch, "busy")
+
+        assert (a.hook_state, b.hook_state) == ("working", "working")
+        assert (a.session_id, b.session_id) == ("s1", None)
+
+    def test_an_idle_sibling_is_blank(self, tmp_config, tmp_path, monkeypatch):
+        _a, b = self._rows(tmp_config, tmp_path, monkeypatch, "idle")
+
+        assert b.hook_state is None
+
+
+class TestAnAgentMissingForOneReadKeepsItsStatus:
+    def _flaky_engine(self, clock):
+        reads = iter(
+            [
+                {"chat-a": AgentStatus("idle", time.time() + 5)},
+                {},  # the registry file caught mid-write
+                {},
+            ]
+        )
+        return attention.AttentionEngine(agents=lambda: next(reads), now=clock)
+
+    def test_a_settled_state_does_not_flap(self):
+        agent_state.write_state(HOME_CWD, N, "s1", "chat-a")
+        start = time.time()
+        times = iter([start, start + 2])
+        engine = self._flaky_engine(lambda: next(times))
+        engine.transitions(engine.poll())
+
+        assert engine.transitions(engine.poll()) == []
+
+    def test_an_agent_gone_for_longer_is_gone(self):
+        agent_state.write_state(HOME_CWD, N, "s1", "chat-a")
+        start = time.time()
+        times = iter([start, start + 2, start + 2 + attention.AGENT_HOLD_S + 1])
+        engine = self._flaky_engine(lambda: next(times))
+        engine.poll()
+        engine.poll()
+
+        (view,) = engine.poll()
+
+        assert view.state == N
+
+
+class TestAWriteNeverShowsAFolderRecordAhead:
+    def test_the_sessions_record_is_written_first(self, monkeypatch):
+        written: list[str] = []
+        real = agent_state._write_record
+
+        def _spy(path, payload):
+            written.append("session" if "session" in payload else "folder")
+            real(path, payload)
+
+        monkeypatch.setattr(agent_state, "_write_record", _spy)
+
+        agent_state.write_state(HOME_CWD, W, "s1", "chat-a")
+
+        assert written == ["session", "folder"]
+
+    def test_the_folder_store_is_read_first(self, monkeypatch):
+        read: list[str] = []
+        monkeypatch.setattr(
+            agent_state, "all_states", lambda: read.append("folder") or []
+        )
+        monkeypatch.setattr(
+            agent_state, "all_session_states", lambda: read.append("session") or []
+        )
+
+        _engine().poll()
+
+        assert read == ["folder", "session"]

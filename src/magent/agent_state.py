@@ -123,9 +123,12 @@ def write_state(
         "cwd": _norm(cwd),
         "session_id": session_id,
     }
-    _write_record(_path_for(cwd), payload)
+    # The session's record FIRST, and readers take the folder store first
+    # (``AttentionEngine.poll``): whichever way a read interleaves with this
+    # write, it never sees a folder record newer than the session's own.
     if session:
         _write_record(_session_path(session), {**payload, "session": session})
+    _write_record(_path_for(cwd), payload)
 
 
 def clear_state(cwd: str, session: str | None = None) -> None:
@@ -345,3 +348,15 @@ def all_session_states() -> list[dict[str, object]]:
     """Every readable session-keyed record (each carries ``session``), read
     as tolerantly as ``all_states``. No session has written one: empty."""
     return read_store(session_dir())
+
+
+def session_owners(records: list[dict[str, object]]) -> dict[str, str]:
+    """``{agent session id: multiplexer session}`` over session-keyed
+    ``records``: which session each agent has been writing from. A folder
+    record carrying one of these ids is that session's, nobody else's."""
+    out: dict[str, str] = {}
+    for rec in records:
+        sid, session = rec.get("session_id"), rec.get("session")
+        if isinstance(sid, str) and sid and isinstance(session, str) and session:
+            out[sid] = session
+    return out

@@ -3315,7 +3315,17 @@ check: the record names the agent session that wrote it and the registry names
 the ones live in each multiplexer session, so a folder record another agent
 wrote is not this session's (`attention.is_foreign`). Then the agent's own
 word is all there is: busy is working, waiting needs input, idle is blank.
-The picker's column applies the same check. Node mirrors carry folder records
+A session record also says which session an agent writes from
+(`agent_state.session_owners`), which settles it when the asking session has
+no live agent. The picker's column applies the same check.
+
+Two orderings keep one event from notifying twice. `write_state` writes the
+session record before the folder record and `poll` reads the folder store
+before the session store, so a write landing mid-poll never shows a folder
+record newer than its session's. And an agent missing from one read of the
+registry (its file caught mid-write) keeps its last status for
+`AGENT_HOLD_S`, so a settled state does not fall back to the raw record for
+a tick. Node mirrors carry folder records
 only, as before.
 
 **The picker stops re-probing the fleet.** One paint cost a psmux client per

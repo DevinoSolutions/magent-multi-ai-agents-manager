@@ -269,6 +269,7 @@ def session_states(
     stale = attention.STALENESS_S if staleness is None else staleness
     live = live_agent_statuses() if agents is None else agents
     now = time.time()
+    owners = agent_state.session_owners(agent_state.all_session_states())
     out: dict[str, tuple[str | None, float | None]] = {}
     for sock, cwd in cwds.items():
         rec = agent_state.state_for(cwd, session=sock) if cwd else None
@@ -276,7 +277,9 @@ def session_states(
         if (
             rec is not None
             and rec.get("session") != sock
-            and attention.is_foreign(rec.get("session_id"), agent)
+            and attention.is_foreign(
+                rec.get("session_id"), agent, session=sock, owners=owners
+            )
         ):
             rec = None  # the folder's record, and another agent wrote it
         raw_state = rec.get("state") if rec else None
@@ -421,9 +424,11 @@ def _local_rows(
         cwd = cwds.get(name, "")
         view = by_session.get(name)
         if view is None and cwd:
-            view = by_cwd.get(agent_state.norm_cwd(cwd))
-            if view is not None and engine is not None:
-                view = engine.for_session(view, name)
+            folder = agent_state.norm_cwd(cwd)
+            if engine is not None:
+                view = engine.for_session(name, folder)
+            else:
+                view = by_cwd.get(folder)
         hook = _hook_for(view)
         is_live = name in live
         pane, pane_ts = panes.get(name, ({}, None))
