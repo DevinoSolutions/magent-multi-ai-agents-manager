@@ -109,11 +109,18 @@ class Budget:
 
     def __init__(self, total: float) -> None:
         self.total = total
-        self._end = time.monotonic() + total
+        self._start = time.monotonic()
 
     def remaining(self) -> float:
-        """Seconds left in the total budget (may be negative)."""
-        return self._end - time.monotonic()
+        """Seconds left in the total budget (may be negative).
+
+        ``total - elapsed``, never ``(start + total) - now``: the second form
+        rounds, so on a coarse clock (Windows ticks every ~16 ms) where ``now``
+        has not moved it yields ``20.000000000000057`` for a 20 s budget -- more
+        than was granted. ``now - start`` is exactly 0.0 then, and never
+        negative, so this never exceeds ``total``.
+        """
+        return self.total - (time.monotonic() - self._start)
 
     def clamp(self, want: float) -> float:
         """``want`` seconds, or what is left of the total — whichever is less.
