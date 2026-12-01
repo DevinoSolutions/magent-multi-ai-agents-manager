@@ -15,6 +15,7 @@ interactive editor — lives in ``config_io.py``; the two paths never overlap.
 from __future__ import annotations
 
 import colorsys
+import difflib
 import hashlib
 import json
 import re
@@ -715,10 +716,37 @@ NODE_PLACEMENTS = (NODE_AUTO, NODE_CLOUD)
 _POOLLESS_PLACEMENTS = (NODE_CLOUD,)
 
 
+# Keys people reach for that the schema spells differently, by level (``[N]``
+# indices folded to ``[]``). Checked before the fuzzy match: ``name`` is not
+# close to ``title`` by spelling, only by meaning.
+_KEY_CONFUSIONS: dict[tuple[str, str], str] = {
+    ("projects[]", "name"): "title",
+    ("projects[]", "dir"): "path",
+    ("projects[]", "folder"): "path",
+    ("projects[].windows[]", "title"): "name",
+}
+_INDEX_RE = re.compile(r"\[\d+\]")
+
+
+def _key_hint(key: str, allowed: set[str], path: str) -> str | None:
+    """The valid key at this level that ``key`` was most likely meant to be:
+    a known confusion first, then the closest spelling (case ignored)."""
+    known = _KEY_CONFUSIONS.get((_INDEX_RE.sub("[]", path), key))
+    if known in allowed:
+        return known
+    by_lower = {a.lower(): a for a in allowed}
+    if key.lower() in by_lower:
+        return by_lower[key.lower()]
+    close = difflib.get_close_matches(key.lower(), list(by_lower), n=1, cutoff=0.75)
+    return by_lower[close[0]] if close else None
+
+
 def _warn_unknown_keys(raw: dict[str, object], allowed: set[str], path: str) -> None:
     for key in sorted(set(raw) - allowed):
         field_path = f"{path}.{key}" if path else key
-        click.echo(f"Warning: unknown config key: {field_path}", err=True)
+        hint = _key_hint(key, allowed, path)
+        suffix = f' (did you mean "{hint}"?)' if hint else ""
+        click.echo(f"Warning: unknown config key: {field_path}{suffix}", err=True)
 
 
 def _parse_layout(raw: dict[str, object]) -> LayoutConfig:

@@ -1640,6 +1640,61 @@ def cloud_command(tool: str, base_cmd: str | None, task: str | None) -> tuple[st
         return "", str(exc)
 
 
+# What a cloud create in a folder Claude Code has never trusted waits on: claude
+# shows its "Quick safety check" (trust this folder?) with "No, exit"
+# preselected, BEFORE it creates anything. magent never types into a cloud pane
+# and never answers or pre-accepts that prompt for the user, so it says so.
+CLOUD_TRUST_NOTE = (
+    "Claude Code has not trusted {folder} yet: open this project's pane once"
+    " and answer Claude's folder-trust prompt; the cloud session is created"
+    " after that"
+)
+
+
+def cloud_trust_notes(folders: Mapping[str, str]) -> dict[str, str]:
+    """``key -> CLOUD_TRUST_NOTE`` for each of ``folders`` (key -> absolute
+    folder) Claude Code has positively not trusted, itself or through an
+    ancestor. Reads Claude Code's global config ONCE and never writes it; an
+    unreadable or missing one yields no note at all -- never a nag on
+    uncertainty."""
+    # heavy subsystem: in-body per policy
+    from magent.sessions import claude
+
+    if not folders:
+        return {}
+    untrusted = set(claude.untrusted_folders(list(folders.values())))
+    return {
+        key: CLOUD_TRUST_NOTE.format(folder=folder)
+        for key, folder in folders.items()
+        if folder in untrusted
+    }
+
+
+def cloud_session_trust_notes(
+    config: MagentConfig, sids: Sequence[str]
+) -> dict[str, str]:
+    """``cloud_trust_notes`` for the bring-up's ``sids`` that are cloud panes
+    (the first enabled owner of the name is a cloud project), keyed by
+    session id. A local session, or a folder that is not on disk, is skipped."""
+    base_dir = _expand_base_dir(config.base_dir) if config.base_dir else None
+    folders: dict[str, str] = {}
+    for sid in sids:
+        proj = project_for_session(config, sid)
+        if proj is None or not is_cloud(proj):
+            continue
+        folder = _resolve_path(proj.path, base_dir)
+        if folder:
+            folders[sid] = folder
+    return cloud_trust_notes(folders)
+
+
+def report_cloud_trust_notes(notes: Mapping[str, str]) -> None:
+    """One line per cloud session whose create waits on Claude's trust prompt,
+    under the bring-up's "Brought up" line; nothing when none does."""
+    for sid, note in notes.items():
+        click.echo(f"  {style('!', fg='yellow')} {sid}: {style(note, fg='yellow')}")
+
+
 def project_for_session(config: MagentConfig, sid: str) -> ProjectConfig | None:
     """The project the psmux session ``sid`` belongs to: the FIRST ENABLED one
     in config order, which is the one ``psmux.eligible_projects`` names the
@@ -2184,6 +2239,7 @@ def _dispatch_cloud_project(
         )
         return 0
     running = is_running(tile_key, match_mode)
+    trust_note: str | None = None
     if not running and not opts.dry_run and not opts.tile_only:
         resolved_dir = _resolve_path(proj.path, base_dir)
         if not resolved_dir:
@@ -2212,10 +2268,15 @@ def _dispatch_cloud_project(
             )
         )
         psmux_colors[tile_key] = proj.color
+        # Read-only: a create in a folder Claude has never trusted waits on its
+        # trust prompt in a pane magent never types into, so say so here.
+        trust_note = cloud_trust_notes({tile_key: resolved_dir}).get(tile_key)
     targets.append(
         _Target(name=tile_key, key=tile_key, mode=match_mode, is_new=not running)
     )
     _log_project(title, tool, running, None, psmux=True, node="cloud")
+    if trust_note:
+        click.echo(f"      {style('! ' + trust_note, fg='yellow')}")
     # A dry run says what the real run would do: for an open window, nothing.
     if opts.dry_run and not running:
         # The gate reads git and the push set, which a preview must not: say so,

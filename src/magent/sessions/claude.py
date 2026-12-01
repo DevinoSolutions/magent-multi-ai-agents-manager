@@ -229,6 +229,95 @@ def cloud_pane_command(base_cmd: str, task: str) -> str:
     return f'{exe} --cloud "{task}"'
 
 
+# --- folder trust (read-only) ----------------------------------------------
+# Claude Code asks "Is this a project you created or one you trust?" the first
+# time it starts in a folder, and a cloud pane is never typed into, so a cloud
+# create in an untrusted folder waits on that prompt until a human answers it.
+# The answer lives in Claude Code's GLOBAL config file, which magent only READS:
+# the account switcher rewrites it constantly, and a write here could race it.
+
+
+def global_config_file() -> Path:
+    """Claude Code's global config file: ``$CLAUDE_CONFIG_DIR/.claude.json``
+    when that is set, else ``~/.claude.json``. Resolved at CALL time (see
+    ``default_config_dir`` for why never at import)."""
+    from magent import env  # in-body: env pulls in pydantic
+
+    base = env.claude_config_dir()
+    return (base if base is not None else Path.home()) / ".claude.json"
+
+
+def _trust_key(folder: str, fold_case: bool) -> str:
+    """``folder`` as a trust-table key: forward slashes, no trailing slash
+    (a bare root stays ``/``), case-folded where the OS ignores case."""
+    key = folder.replace("\\", "/")
+    key = key.rstrip("/") or "/"
+    return key.casefold() if fold_case else key
+
+
+def trusted_folders(
+    config_file: Path | None = None, *, fold_case: bool | None = None
+) -> set[str] | None:
+    """Every folder Claude Code's global config marks
+    ``hasTrustDialogAccepted: true``, as ``_trust_key`` keys -- or None when
+    that is unknown: the file is missing, unreadable, not JSON, or has no
+    ``projects`` object. None is "say nothing", never "nothing is trusted".
+
+    ``config_file`` is the seam (``global_config_file()`` when None);
+    ``fold_case`` defaults to the OS's own rule (Windows ignores case, and its
+    keys appear as both ``C:/...`` and ``c:/...``)."""
+    import json
+
+    fold = os.name == "nt" if fold_case is None else fold_case
+    path = config_file if config_file is not None else global_config_file()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    projects = raw.get("projects") if isinstance(raw, dict) else None
+    if not isinstance(projects, dict):
+        return None
+    return {
+        _trust_key(folder, fold)
+        for folder, entry in projects.items()
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
+    }
+
+
+def folder_is_trusted(
+    folder: str, trusted: set[str], *, fold_case: bool | None = None
+) -> bool:
+    """True when ``folder`` or any folder above it is in ``trusted``
+    (``trusted_folders``' answer): Claude Code honours a trusted ancestor."""
+    fold = os.name == "nt" if fold_case is None else fold_case
+    key = _trust_key(folder, fold)
+    while True:
+        if key in trusted:
+            return True
+        parent = key.rsplit("/", 1)[0] if "/" in key else ""
+        if key.startswith("/") and parent == "":
+            parent = "/"
+        if not parent or parent == key:
+            return False
+        key = parent
+
+
+def untrusted_folders(
+    folders: list[str],
+    config_file: Path | None = None,
+    *,
+    fold_case: bool | None = None,
+) -> list[str]:
+    """The ``folders`` Claude Code has positively NOT trusted, in order. Empty
+    when the trust table cannot be read: never a note on uncertainty."""
+    trusted = trusted_folders(config_file, fold_case=fold_case)
+    if trusted is None:
+        return []
+    return [
+        f for f in folders if not folder_is_trusted(f, trusted, fold_case=fold_case)
+    ]
+
+
 def get_claude_session_ids(
     project_dir: str,
     count: int,

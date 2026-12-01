@@ -74,6 +74,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session's and is no longer listed; a record newer than the session's (the
   same agent resumed outside any session) still is.
 
+- **A cloud create that waits on Claude's folder-trust prompt says so.** In a
+  folder Claude Code has never trusted, `claude --cloud "<task>"` first asks
+  "Is this a project you created or one you trust?" and waits, and magent
+  never types into a cloud pane. `--go`, `magent up` and the menu's bring-up
+  now add a note to that project's line telling you to open the pane once and
+  answer the prompt, and `magent doctor`'s `cloud` row warns naming each such
+  folder. magent reads Claude Code's global config (`~/.claude.json`, or
+  `$CLAUDE_CONFIG_DIR/.claude.json`) and never writes it; a folder counts as
+  trusted when it or a folder above it is, and an unreadable file means no
+  note at all.
+- **`magent status` names a cloud session it created.** A cloud pane at a bare
+  shell read "cloud, start unconfirmed" even after the create worked. When
+  the pane still shows `claude --cloud`'s "Created cloud session: <title>"
+  line, it now reads "cloud, created: <title> (<session id>)", and
+  `status --json` adds `cloud_session: {title, id}` to that row. The refusal
+  `send`, `model`, `choose` and `interrupt` print for a cloud pane names the
+  same id when the pane shows it; the `--json` error envelope is unchanged.
+- **An unknown config key suggests the one you meant.** `Warning: unknown
+  config key: projects[0].name` now ends `(did you mean "title"?)`: a short
+  list of known mix-ups (`name` for a project's `title`, `title` for a
+  window's `name`, `dir`/`folder` for `path`), then the closest spelling of a
+  valid key at that level.
+
 ## [3.22.2] - 2026-11-30
 
 ### Fixed

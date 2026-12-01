@@ -234,16 +234,29 @@ def _refuse_cloud(
     A cloud pane is only a viewer onto a cloud session, so what is typed into
     it goes to a shell -- and the one command that does work there, `claude
     --cloud`, starts a NEW billed cloud session each time (spec 18.5)."""
-    from magent import control  # heavy subsystem: in-body per policy
+    from magent import control, fleet, psmux  # heavy subsystem: in-body per policy
 
-    # The id is the user's to supply: magent never sees a cloud session's id
-    # (the CLI cannot list them), so this names the form, not where to find it.
-    follow_up = (
-        f" Outside magent, `{_CLOUD_FOLLOW_UP}` continues an existing cloud"
-        " session, given its id (magent does not track it)."
-        if command == "send"
-        else ""
-    )
+    # magent keeps no record of a cloud session's id (the CLI cannot list
+    # them), but a create that worked printed it in the pane: read that text
+    # once, for this hint only. Without it the form is named, not the id. The
+    # --json envelope is control's own and unchanged, so it reads nothing.
+    binary = None if as_json else psmux.find_psmux()
+    created = fleet.read_cloud_created(name, psmux_bin=binary) if binary else None
+    cloud_id = created[1] if created else None
+    if cloud_id and command == "send":
+        follow_up = (
+            f' Outside magent, `claude -p "<msg>" --cloud {cloud_id}` continues'
+            " the cloud session this pane created (its id, read off the pane)."
+        )
+    elif cloud_id:
+        follow_up = f" Its cloud session is {cloud_id} (read off the pane)."
+    elif command == "send":
+        follow_up = (
+            f" Outside magent, `{_CLOUD_FOLLOW_UP}` continues an existing cloud"
+            " session, given its id (magent does not track it)."
+        )
+    else:
+        follow_up = ""
     _fail(
         control.cloud_conflict(name),
         as_json,
