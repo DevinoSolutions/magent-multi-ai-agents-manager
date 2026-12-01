@@ -4894,12 +4894,16 @@ def _hermetic_fleet(monkeypatch, *, live: bool = True) -> list[str]:
         "magent.fleet.read_state",
         lambda name, psmux_bin=None: {"state": "idle", "model": "m", "effort": "e"},
     )
+    # An idle agent's prompt: `model` now switches through `control.set_model`,
+    # which reads the pane itself and types only into an idle one, so an empty
+    # capture ("nopane") would refuse every local pane before any cloud check.
     monkeypatch.setattr(
         "magent.psmux.read_pane",
-        lambda name, psmux=None: SimpleNamespace(timed_out=False, text=""),
+        lambda name, psmux=None: SimpleNamespace(timed_out=False, text="> "),
     )
     monkeypatch.setattr("magent.psmux.capture_pane", lambda name, psmux=None: "")
     monkeypatch.setattr("magent.cli.fleet_cmd.time.sleep", lambda s: None)
+    monkeypatch.setattr("magent.control.time.sleep", lambda s: None)
     return typed
 
 
