@@ -897,6 +897,31 @@ class TestUploads:
         assert_refused(api.handle(req, ctx), 413, "payload_too_large")
         assert req.body.consumed == 0
 
+    def test_a_cloud_pane_is_refused_before_a_byte_is_written(self, ctx, bus, tmp_path):
+        cloud = tmp_path / "cloud.config.json"
+        cloud.write_text(
+            json.dumps(
+                {
+                    "version": 4,
+                    "projects": [
+                        {"path": "work/api", "node": "cloud", "cloudTask": "t"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        pasted: list[str] = []
+        ctx = dataclasses.replace(
+            ctx,
+            config_path=str(cloud),
+            inject_fn=lambda session, _text: pasted.append(session) or (True, False),
+        )
+        body = multipart(("session", None, b"api"), ("file", "a.png", b"PNG"))
+        assert_refused(api.handle(upload_req(body), ctx), 409, "conflict", "cloud")
+        assert pasted == []
+        assert not (tmp_path / "uploads").exists()
+        assert bus.since("deadbeef:0").events == []
+
     def test_files_over_the_cap_are_413(self, ctx):
         body = multipart(("session", None, b"api"), ("file", "a.bin", b"x" * 1001))
         assert_refused(api.handle(upload_req(body), ctx), 413, "payload_too_large")
