@@ -109,7 +109,7 @@ HELP_SNAPSHOTS = {
     (
         "terminal",
         "icons",
-    ): "Usage: main terminal icons [OPTIONS]\n\n  Show the per-project tab icons, or remove them.\n\n  Each magent tab opens with a hidden Windows Terminal profile named `magent:\n  <window>`, whose icon is the project's own logo or a generated badge. They\n  live in a fragment folder magent owns outright\n  (%LOCALAPPDATA%/Microsoft/Windows Terminal/Fragments/magent) and are written\n  when a window is launched -- never into your settings.json. `--remove` deletes\n  that folder; tabs fall back to the default icon until the next launch writes\n  it again (turn that off with `settings.terminalIcons: false` or\n  `MAGENT_WT_ICONS=0`).\n\nOptions:\n  --remove  Delete magent's Windows Terminal fragment (the next launch rewrites\n            it).\n  --help    Show this message and exit.\n",
+    ): "Usage: main terminal icons [OPTIONS]\n\n  Show the per-project tab icons, or remove them.\n\n  Each magent tab opens with a hidden Windows Terminal profile named `magent:\n  <window>`, whose icon is the project's own logo or a generated badge. magent\n  writes them only into a fragment folder it owns outright\n  (%LOCALAPPDATA%/Microsoft/Windows Terminal/Fragments/magent) when a window is\n  launched. Windows Terminal records a small stub per profile in its\n  settings.json, which magent removes when it drops the profile; and magent\n  bumps that file's timestamp (never its contents) so a running Terminal\n  reloads. `--remove` deletes the folder and the stubs; tabs fall back to the\n  default icon until the next launch writes it again (turn that off with\n  `settings.terminalIcons: false` or `MAGENT_WT_ICONS=0`).\n\nOptions:\n  --remove  Delete magent's Windows Terminal fragment (the next launch rewrites\n            it).\n  --help    Show this message and exit.\n",
     (
         "config",
         "show",
@@ -206,11 +206,11 @@ HELP_SNAPSHOTS = {
     (
         "node",
         "push",
-    ): "Usage: main node push [OPTIONS] PROJECT\n\n  Re-ship a project's non-git files (.env* etc.) to its node.\n\nOptions:\n  --help  Show this message and exit.\n",
+    ): "Usage: main node push [OPTIONS] PROJECT\n\n  Re-ship a project's non-git files (.env* etc.) to its node.\n\n  A cloud project's files are handed off by hand instead.\n\nOptions:\n  --yes   Cloud: record the hand-off without asking.\n  --help  Show this message and exit.\n",
     (
         "node",
         "recall",
-    ): "Usage: main node recall [OPTIONS] PROJECT\n\n  Bring a node session home, or move it to another node.\n\n  Pulls once more, reports the node's last commit per repo, stops the session,\n  installs its conversation and memory where the destination's Claude looks, and\n  clears the placement. A node that does not answer is reported, never fatal:\n  what was already pulled is used.\n\nOptions:\n  --to NICK      Move the session to this node and resume it there.\n  --local        Bring the session home and print the command that resumes it.\n  --allow-dirty  Bring node projects up despite a dirty or unpushed tree\n  --help         Show this message and exit.\n",
+    ): "Usage: main node recall [OPTIONS] PROJECT\n\n  Bring a node session home, or move it to another node.\n\n  Pulls once more, reports the node's last commit per repo, stops the session,\n  installs its conversation and memory where the destination's Claude looks, and\n  clears the placement. A node that does not answer is reported, never fatal:\n  what was already pulled is used. A cloud session comes home by teleport\n  (`--local` prints the command).\n\nOptions:\n  --to NICK      Move the session to this node and resume it there.\n  --local        Bring the session home and print the command that resumes it.\n  --allow-dirty  Bring node projects up despite a dirty or unpushed tree\n  --help         Show this message and exit.\n",
     (
         "node",
         "sync",

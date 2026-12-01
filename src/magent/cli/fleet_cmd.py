@@ -80,18 +80,43 @@ def _fail(exc: WireError, as_json: bool, text: str | None = None) -> NoReturn:
     sys.exit(_exit_code(exc))
 
 
-def _live_names(config_path: str | None, psmux_bin: str) -> list[str]:
-    """Live psmux session names for this config, in config order."""
+def _cloud_ids(config_path: str | None) -> set[str]:
+    """Session ids of this config's cloud panes (first row per id decides --
+    see ``psmux.cloud_pane_ids``)."""
     from magent import psmux  # heavy subsystem: in-body per policy
 
+    return psmux.cloud_pane_ids(psmux.config_sessions(config_path))
+
+
+def _live_names(
+    config_path: str | None, psmux_bin: str, *, drivable: bool = True
+) -> list[str]:
+    """Live psmux session names for this config, in config order.
+
+    ``drivable`` (the default) leaves a cloud pane out: it is a viewer onto a
+    cloud session, not an agent that reads typed input, so a command that
+    drives panes must never reach it. A read-only one passes False."""
+    from magent import psmux  # heavy subsystem: in-body per policy
+
+    rows = psmux.config_sessions(config_path)
+    cloud = psmux.cloud_pane_ids(rows) if drivable else set()
     candidates = [
-        sid
-        for sid in (psmux.socket_id(d) for d in psmux.config_sessions(config_path))
-        if sid
+        sid for sid in (psmux.socket_id(d) for d in rows) if sid and sid not in cloud
     ]
     if not candidates:
         return []
     return psmux.live_sessions(candidates, psmux=psmux_bin)
+
+
+def _live_cloud_names(config_path: str | None, psmux_bin: str) -> list[str]:
+    """The cloud panes that are live, for a command that drives every pane and
+    must say which it left out. Disjoint from ``_live_names``' drivable set by
+    construction (that one drops exactly these ids), so the two sweeps cannot
+    disagree about a pane."""
+    from magent import psmux  # heavy subsystem: in-body per policy
+
+    ids = sorted(_cloud_ids(config_path))
+    return psmux.live_sessions(ids, psmux=psmux_bin) if ids else []
 
 
 def _require_psmux(as_json: bool = False) -> str:
@@ -109,13 +134,9 @@ def _require_psmux(as_json: bool = False) -> str:
     )
 
 
-def _resolve_or_exit(session: str, live: list[str], as_json: bool = False) -> str:
-    """Resolve ``session`` among live names, or print the live set and exit 2."""
-    from magent import fleet  # heavy subsystem: in-body per policy
-
-    name = fleet.resolve_session(session, live)
-    if name:
-        return name
+def _no_match_exit(session: str, live: list[str], as_json: bool = False) -> NoReturn:
+    """``session`` named nothing: print the live set (or the ``not_found``
+    envelope) and exit 2."""
     if as_json:
         _fail(
             WireError(
@@ -154,25 +175,83 @@ def _node_sessions(config_path: str | None, as_json: bool = False) -> dict[str, 
 
 
 def _resolve_target(
-    config_path: str | None, session: str, *, as_json: bool = False
+    config_path: str | None,
+    session: str,
+    *,
+    drives: str | None = None,
+    as_json: bool = False,
 ) -> tuple[str, Node | None]:
     """Resolve ``session`` among this PC's live psmux sessions AND the node
     sessions: ``(name, node)``, ``node`` set when the match runs on a node.
     A name both carry is the local one. A missing psmux is fatal (exit 3)
     only when no node session matches; no match at all exits 2, listing
-    both kinds."""
+    both kinds.
+
+    ``drives`` names the command about to TYPE into the pane (``send``,
+    ``model``, ``choose``, ``interrupt``); a cloud pane is then refused by
+    name (exit 2, ``conflict``). A read-only
+    command (``peek``) leaves it None. The name is judged among EVERYTHING the
+    user could mean -- the cloud panes too, live or not -- and only a cloud
+    WINNER is refused: resolving among cloud panes alone would refuse the
+    local pane ``api`` because ``api-cloud`` contains it, and filtering the
+    cloud panes out first would quietly pick a local pane for a prefix the
+    cloud one shares."""
     from magent import fleet, psmux  # heavy subsystem: in-body per policy
 
     remote = _node_sessions(config_path, as_json)
     psmux_bin = psmux.find_psmux() if remote else _require_psmux(as_json)
-    local = _live_names(config_path, psmux_bin) if psmux_bin else []
+    local = _live_names(config_path, psmux_bin, drivable=False) if psmux_bin else []
     names = [*local, *(n for n in remote if n not in local)]
-    name = fleet.resolve_session(session, names)
-    if name is not None and name in remote and name not in local:
+    cloud = _cloud_ids(config_path) if drives else set()
+    name = fleet.resolve_session(
+        session, [*names, *(c for c in sorted(cloud) if c not in names)]
+    )
+    if name is None:
+        if psmux_bin is None:
+            _require_psmux(as_json)
+        _no_match_exit(session, names, as_json)
+    if name in remote and name not in local:
         return name, remote[name]
-    if psmux_bin is None:
-        _require_psmux(as_json)
-    return _resolve_or_exit(session, names, as_json), None
+    if drives and name in cloud:
+        _refuse_cloud(name, drives, as_json=as_json)
+    return name, None
+
+
+# What a cloud pane does with typed input, and the one thing the CLI offers
+# instead. `claude -p ... --cloud <session-id>` is valid ONLY as a follow-up to
+# an existing session id (spec V5), never a way to start one.
+_CLOUD_FOLLOW_UP = 'claude -p "<msg>" --cloud <session-id>'
+
+
+def _refuse_cloud(
+    name: str, command: str = "send", *, as_json: bool = False
+) -> NoReturn:
+    """A drive verb (``send``/``model``/``choose``/``interrupt``) against a
+    cloud pane: said plainly, exit 2. The refusal is ``control``'s own
+    (``control.cloud_conflict``), so ``--json`` prints the exact ``conflict``
+    envelope the ``/api/v1`` route answers.
+
+    A cloud pane is only a viewer onto a cloud session, so what is typed into
+    it goes to a shell -- and the one command that does work there, `claude
+    --cloud`, starts a NEW billed cloud session each time (spec 18.5)."""
+    from magent import control  # heavy subsystem: in-body per policy
+
+    # The id is the user's to supply: magent never sees a cloud session's id
+    # (the CLI cannot list them), so this names the form, not where to find it.
+    follow_up = (
+        f" Outside magent, `{_CLOUD_FOLLOW_UP}` continues an existing cloud"
+        " session, given its id (magent does not track it)."
+        if command == "send"
+        else ""
+    )
+    _fail(
+        control.cloud_conflict(name),
+        as_json,
+        f"  {style('x', fg='red')} {name} is a cloud session: `magent {command}` "
+        "types nothing into a cloud pane, which only views the session -- a "
+        f"`claude --cloud` typed there would start (and bill) another one.{follow_up}"
+        f" `magent peek {name}` reads the pane.",
+    )
 
 
 def _refuse_node(
@@ -281,16 +360,17 @@ def send_cmd(
     then confirms the prompt left the input line.
 
     Exit codes: 0 sent, 2 session not found (a node session, not supported
-    yet; or a session that died between the name lookup and the send, which
-    is ``not_found`` too), 3 psmux error, 4 send not confirmed (the pane
-    could not be read back, or the session never went idle).
+    yet; a cloud session, which takes no typed input; or a session that died
+    between the name lookup and the send, which is ``not_found`` too), 3 psmux
+    error, 4 send not confirmed (the pane could not be read back, or the
+    session never went idle).
     """
     from pathlib import Path
 
     from magent import control, fleet  # heavy subsystem: in-body per policy
 
     config_path = ctx.obj.get("config_path")
-    name, node = _resolve_target(config_path, session, as_json=as_json)
+    name, node = _resolve_target(config_path, session, drives="send", as_json=as_json)
     if node is not None:
         _refuse_node(name, node, "send", as_json=as_json)
     body = Path(file).read_text(encoding="utf-8") if file else (text or "")
@@ -382,9 +462,10 @@ def model_cmd(
     ``magent model --all <model> [--effort E]``. Busy sessions are retried
     until --max-minutes runs out; the footer is re-read to confirm each switch.
     A per-session table is printed at the end. A node session is refused
-    (exit 2): not supported yet; ``--all`` covers this PC's sessions.
-    ``--json`` (one session) prints the last attempt's ``/api/v1`` result, or
-    its refusal when no attempt produced one.
+    (exit 2): not supported yet; so is a cloud session (it takes no typed
+    input). ``--all`` covers this PC's sessions, cloud panes left out (and
+    counted). ``--json`` (one session) prints the last attempt's ``/api/v1``
+    result, or its refusal when no attempt produced one.
     """
     from magent import control, fleet  # heavy subsystem: in-body per policy
 
@@ -401,18 +482,33 @@ def model_cmd(
         )
 
     config_path = ctx.obj.get("config_path")
+    skipped: list[str] = []
     if all_:
         psmux_bin = _require_psmux()
         targets = _live_names(config_path, psmux_bin)
+        skipped = _live_cloud_names(config_path, psmux_bin)
     else:
-        name, node = _resolve_target(config_path, session or "", as_json=as_json)
+        name, node = _resolve_target(
+            config_path, session or "", drives="model", as_json=as_json
+        )
         if node is not None:
             _refuse_node(name, node, "model", as_json=as_json)
         psmux_bin = _require_psmux(as_json)
         targets = [name]
 
+    if skipped:
+        click.echo(
+            f"  {style('-', dim=True)} skipped {len(skipped)} cloud pane(s): "
+            f"{', '.join(skipped)} (a cloud pane takes no typed input)"
+        )
     if not targets:
-        click.echo(f"  {style('No live sessions.', dim=True)} Run magent up first.")
+        if skipped:
+            click.echo(
+                f"  {style('No drivable sessions.', dim=True)} The only live panes "
+                "are cloud panes."
+            )
+        else:
+            click.echo(f"  {style('No live sessions.', dim=True)} Run magent up first.")
         return
 
     rows: dict[str, dict[str, str]] = {}
@@ -564,12 +660,12 @@ def choose_cmd(ctx: click.Context, session: str, option: int, as_json: bool) -> 
 
     The digit is pressed alone, and only while the pane shows a dialog -- a
     digit is never typed into a prompt. Exit codes: 0 chosen, 2 session not
-    found, no dialog on screen, or a node session, 3 psmux error, 4 the
-    dialog is still showing afterwards."""
+    found, no dialog on screen, a node session, or a cloud session, 3 psmux
+    error, 4 the dialog is still showing afterwards."""
     from magent import control  # heavy subsystem: in-body per policy
 
     config_path = ctx.obj.get("config_path")
-    name, node = _resolve_target(config_path, session, as_json=as_json)
+    name, node = _resolve_target(config_path, session, drives="choose", as_json=as_json)
     if node is not None:
         _refuse_node(name, node, "choose", as_json=as_json)
     try:
@@ -599,12 +695,14 @@ def choose_cmd(ctx: click.Context, session: str, option: int, as_json: bool) -> 
 def interrupt_cmd(ctx: click.Context, session: str, as_json: bool) -> None:
     """Press Escape in SESSION -- Claude Code's interrupt for a running turn.
 
-    Exit codes: 0 pressed, 2 session not found (or a node session), 3 psmux
-    error."""
+    Exit codes: 0 pressed, 2 session not found (or a node or cloud session),
+    3 psmux error."""
     from magent import control  # heavy subsystem: in-body per policy
 
     config_path = ctx.obj.get("config_path")
-    name, node = _resolve_target(config_path, session, as_json=as_json)
+    name, node = _resolve_target(
+        config_path, session, drives="interrupt", as_json=as_json
+    )
     if node is not None:
         _refuse_node(name, node, "interrupt", as_json=as_json)
     try:
