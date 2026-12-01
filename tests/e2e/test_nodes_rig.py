@@ -71,6 +71,17 @@ class TestEveryStageIsUnderTheBudget:
         assert rig.clamp(Budget(100), 30, "t") == 30
         assert rig.clamp(Budget(20), 30, "t") <= 20
 
+    def test_a_clock_that_has_not_moved_grants_exactly_the_total(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A large monotonic reading that does not advance between the budget's
+        # start and the clamp (a coarse Windows tick): ``(t + 20) - t`` rounds
+        # above 20 there (20.00000000046566 for this reading), more than granted.
+        monkeypatch.setattr(time, "monotonic", lambda: 4_194_286.208)
+        budget = Budget(20)
+        assert budget.remaining() == 20
+        assert rig.clamp(budget, 30, "t") == 20
+
     def test_the_floor_holds_only_while_budget_remains(self) -> None:
         # A slow first python start still gets the floor to fail in...
         assert rig.clamp(Budget(1), 30, "t") == rig.STAGE_FLOOR_S

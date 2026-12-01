@@ -492,3 +492,62 @@ class TestAWriteNeverShowsAFolderRecordAhead:
         _engine().poll()
 
         assert read == ["folder", "session"]
+
+
+OTHER_CWD = "C:/Users/someone/work/api"
+THIRD_CWD = "C:/Users/someone/work/web"
+
+
+class TestAnAgentWorkingAcrossFoldersIsOneView:
+    """A session's agent reports whichever folder it is in. Its session record
+    follows it; the folder records it left behind are still its own, not rows
+    of their own."""
+
+    def test_the_folders_it_left_are_not_views(self):
+        agent_state.write_state(HOME_CWD, W, "s1", "chat-a")
+        agent_state.write_state(OTHER_CWD, W, "s1", "chat-a")
+        agent_state.write_state(THIRD_CWD, W, "s1", "chat-a")
+
+        assert [v.session for v in _engine().poll()] == ["chat-a"]
+
+    def test_moving_between_folders_is_not_a_new_row_each_time(self):
+        agent_state.write_state(HOME_CWD, W, "s1", "chat-a")
+        engine = _engine()
+        engine.transitions(engine.poll())
+
+        changed = []
+        for cwd in (OTHER_CWD, HOME_CWD, THIRD_CWD, OTHER_CWD):
+            agent_state.write_state(cwd, W, "s1", "chat-a")
+            changed += engine.transitions(engine.poll())
+
+        assert [(t.view.name, t.prev_state, t.view.state) for t in changed] == []
+
+    def test_the_same_agent_later_outside_any_session_is_a_view_again(self):
+        agent_state.write_state(HOME_CWD, D, "s1", "chat-a")
+        _age_session_record("chat-a", 60)
+        agent_state.write_state(OTHER_CWD, W, "s1")  # resumed in a bare terminal
+
+        views = _by_session(_engine().poll())
+
+        assert set(views) == {"chat-a", None}
+        assert (views[None].cwd, views[None].state) == (agent_state._norm(OTHER_CWD), W)
+
+    def test_another_agents_record_in_a_folder_it_left_stays(self):
+        agent_state.write_state(HOME_CWD, W, "s1", "chat-a")
+        agent_state.write_state(OTHER_CWD, W, "s1", "chat-a")
+        agent_state.write_state(HOME_CWD, D, "s2")  # a bare agent, same folder
+
+        views = _by_session(_engine().poll())
+
+        assert set(views) == {"chat-a", None}
+        assert (views[None].cwd, views[None].state) == (agent_state._norm(HOME_CWD), D)
+
+    def test_a_session_without_its_own_record_still_joins_the_folder(self):
+        agent_state.write_state(HOME_CWD, W, "s1", "chat-a")
+        agent_state.write_state(OTHER_CWD, W, "s1", "chat-a")
+        engine = _engine()
+        engine.poll()
+
+        view = engine.for_session("chat-a", agent_state._norm(HOME_CWD))
+
+        assert view is not None and view.state == W
