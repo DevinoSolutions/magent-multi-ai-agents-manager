@@ -196,6 +196,7 @@ class _Run:
         env["MAGENT_LINK"] = "0"
         env["MAGENT_EVENTS"] = "0"
         env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
+        env["MAGENT_WT_ICONS"] = "0"
         # Our fake must win the PATH lookup find_psmux does -- verified after
         # the run by the recorded invocations, never assumed.
         env["PATH"] = str(self.bin_dir) + os.pathsep + env.get("PATH", "")

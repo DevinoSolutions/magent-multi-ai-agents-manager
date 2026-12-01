@@ -285,6 +285,7 @@ class _Fleet:
         self.env["MAGENT_LINK"] = "0"
         self.env["MAGENT_EVENTS"] = "0"
         self.env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
+        self.env["MAGENT_WT_ICONS"] = "0"
         self.env["MAGENT_SESSION0_POLICY"] = "allow"
         self.env.update(extra_env)
 
