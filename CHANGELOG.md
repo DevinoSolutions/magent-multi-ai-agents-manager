@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.3] - 2026-12-01
+
 ### Added
 
 - **`magent new <name>` and `magent remove <name>`.** `new` makes `<baseDir>/<name>`,
@@ -2315,6 +2317,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.22.3]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.2...v3.22.3
 [3.22.2]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.1...v3.22.2
 [3.22.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.0...v3.22.1
 [3.22.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.21.6...v3.22.0
