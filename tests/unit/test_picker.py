@@ -16,7 +16,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import types
 
+import click
 import pytest
 
 from magent.cli import picker
@@ -278,7 +280,8 @@ class TestKeyDecoding:
             ("Z", "Z"),
             ("-", "-"),
             (" ", " "),
-            ("\t", picker.IGNORED),
+            ("\t", picker.TAB),
+            ("\x01", picker.CTRL_A),
             ("\x00", picker.IGNORED),
         ],
     )
@@ -301,6 +304,59 @@ class TestKeyDecoding:
         st = _state(["api"])
         assert st.press(picker.IGNORED) is None
         assert st.query == "" and not st.moved
+
+    @pytest.mark.parametrize("token", [picker.TAB, picker.BTAB, picker.CTRL_A])
+    def test_section_and_select_all_keys_do_nothing_on_a_one_section_list(self, token):
+        # Ctrl+A is the checklist's; Tab has no second section to jump to.
+        st = _state(["api", "web"])
+        assert st.press(token) is None
+        assert st.query == "" and not st.moved and st.highlight == 0
+
+    @pytest.mark.parametrize(
+        ("intro", "params", "final", "token"),
+        [
+            ("[", "", "A", picker.UP),
+            ("[", "", "B", picker.DOWN),
+            ("[", "", "H", picker.HOME),
+            ("[", "", "F", picker.END),
+            ("[", "", "Z", picker.BTAB),
+            ("[", "5", "~", picker.PGUP),
+            ("[", "6", "~", picker.PGDN),
+            ("[", "1", "~", picker.HOME),
+            ("[", "4", "~", picker.END),
+            ("[", "1;5", "A", picker.UP),  # Ctrl+Up is still Up
+            ("[", "5;5", "~", picker.PGUP),
+            ("O", "", "H", picker.HOME),  # application-cursor mode
+            ("O", "", "B", picker.DOWN),
+            ("[", "3", "~", picker.IGNORED),  # Delete: not bound
+            ("[", "", "x", picker.IGNORED),
+        ],
+    )
+    def test_posix_escape_sequences_decode(self, intro, params, final, token):
+        assert picker.decode_escape(intro, params, final) == token
+
+    @pytest.mark.parametrize(
+        ("codes", "token"),
+        [
+            (["\xe0", "H"], picker.UP),
+            (["\xe0", "P"], picker.DOWN),
+            (["\xe0", "I"], picker.PGUP),
+            (["\xe0", "Q"], picker.PGDN),
+            (["\xe0", "G"], picker.HOME),
+            (["\xe0", "O"], picker.END),
+            (["\x00", "\x0f"], picker.BTAB),  # Shift+Tab
+            (["\t"], picker.TAB),
+            (["\x01"], picker.CTRL_A),
+            (["\xe0", "S"], picker.IGNORED),  # Delete: not bound
+        ],
+    )
+    def test_windows_console_codes_decode(self, monkeypatch, codes, token):
+        feed = iter(codes)
+        fake = types.SimpleNamespace(getwch=lambda: next(feed), kbhit=lambda: False)
+        monkeypatch.setitem(sys.modules, "msvcrt", fake)
+        monkeypatch.setattr(sys, "platform", "win32")
+
+        assert picker._read_key_windows() == token
 
 
 class TestReadCharIsUnbuffered:
@@ -480,3 +536,156 @@ class TestPainting:
         st = _state(["api"])
         _keys(st, "a", "p")
         assert "  > ap" in self._paint(st, prompt="  > ")
+
+
+def _many(n):
+    return _state([f"session-{i:02d}" for i in range(1, n + 1)])
+
+
+def _sectioned():
+    return picker.PickerState(
+        [
+            picker.PickerItem(key="1", label="api"),
+            picker.PickerItem(key="2", label="web"),
+            picker.PickerItem(key="e", label="edit", gap_before=True),
+            picker.PickerItem(key="q", label="quit", gap_before=True),
+        ]
+    )
+
+
+class TestPageKeys:
+    def test_pgdn_and_pgup_move_by_a_page_and_clamp(self):
+        st = _many(30)
+        st.page = 10
+        _keys(st, picker.PGDN)
+        assert (st.highlight, st.moved) == (10, True)
+        _keys(st, picker.PGDN, picker.PGDN, picker.PGDN)
+        assert st.highlight == 29  # clamped, never wrapped
+        _keys(st, picker.PGUP)
+        assert st.highlight == 19
+        _keys(st, picker.PGUP, picker.PGUP, picker.PGUP)
+        assert st.highlight == 0
+
+    def test_home_and_end_go_to_the_ends(self):
+        st = _many(30)
+        _keys(st, picker.END)
+        assert (st.highlight, st.moved) == (29, True)
+        _keys(st, picker.HOME)
+        assert st.highlight == 0
+
+    def test_end_then_enter_takes_the_last_row(self):
+        st = _many(30)
+        assert _keys(st, picker.END, picker.ENTER) == picker.PickerResult(
+            picker.SELECT, "30"
+        )
+
+    def test_page_keys_walk_the_filtered_list(self):
+        st = _many(30)
+        _keys(st, "s", "e", "s", picker.END)
+        assert st.highlighted() == 29
+
+    def test_tab_walks_the_sections_and_wraps(self):
+        st = _sectioned()
+        _keys(st, picker.TAB)
+        assert (st.highlight, st.moved) == (2, True)
+        _keys(st, picker.TAB)
+        assert st.highlight == 3
+        _keys(st, picker.TAB)
+        assert st.highlight == 0
+        _keys(st, picker.BTAB)
+        assert st.highlight == 3
+
+    def test_a_filter_has_no_sections(self):
+        st = _sectioned()
+        _keys(st, "w", "e", picker.TAB)
+        assert st.highlight == 0
+
+
+class TestViewport:
+    def _paint(self, st, rows, cols=80, header=lambda: None, **kw):
+        import click.testing
+
+        runner = click.testing.CliRunner()
+        with runner.isolation() as out:
+            picker.paint(st, header, size=(rows, cols), **kw)
+            raw = out[0].getvalue().decode("utf-8", "replace")
+        return raw.replace("\r\n", "\n")
+
+    def test_a_list_that_fits_paints_exactly_as_without_a_size(self):
+        import click.testing
+
+        st = _sectioned()
+        runner = click.testing.CliRunner()
+        with runner.isolation() as out:
+            picker.paint(st, lambda: None, hint="h", prompt="> ")
+            plain = out[0].getvalue()
+        with runner.isolation() as out:
+            picker.paint(st, lambda: None, hint="h", prompt="> ", size=(40, 80))
+            sized = out[0].getvalue()
+        assert sized == plain
+
+    def test_a_long_list_fits_the_terminal_and_counts_what_is_cut(self):
+        st = _many(40)
+        text = self._paint(st, rows=20, hint="h", prompt="> ")
+        assert len(text.split("\n")) <= 19  # never the terminal's last row
+        assert "session-01" in text
+        assert "session-40" not in text
+        assert "v " in text and " more" in text
+        assert "^ " not in text
+
+    def test_the_viewport_follows_the_highlight(self):
+        st = _many(40)
+        self._paint(st, rows=20)
+        _keys(st, picker.END)
+        text = self._paint(st, rows=20)
+        assert "session-40" in text
+        assert "session-01" not in text
+        assert "^ " in text and "v " not in text
+
+    def test_the_header_is_budgeted_for(self):
+        def header():
+            for i in range(8):
+                click.echo(f"header line {i}")
+
+        st = _many(40)
+        bare = self._paint(st, rows=24)
+        headed = self._paint(st, rows=24, header=header)
+        assert sum("session-" in ln for ln in headed.split("\n")) == (
+            sum("session-" in ln for ln in bare.split("\n")) - 8
+        )
+        assert len(headed.split("\n")) <= 23
+
+    def test_a_wrapping_header_line_counts_as_the_lines_it_wraps_to(self):
+        def header():
+            click.echo("x" * 100)  # two lines at 60 columns
+
+        assert picker.printed_height(header, 60) == 2
+        assert picker.printed_height(header, 200) == 1
+
+    def test_pgdn_moves_by_what_the_viewport_shows(self):
+        st = _many(40)
+        self._paint(st, rows=20)
+        page = st.page
+        assert 1 < page < 20
+        _keys(st, picker.PGDN)
+        assert st.highlight == page
+
+    def test_the_line_input_path_is_never_cut(self):
+        import click.testing
+
+        st = _many(40)
+        runner = click.testing.CliRunner()
+        with runner.isolation() as out:
+            picker.show(st.items, lambda: None)
+            text = out[0].getvalue().decode("utf-8", "replace")
+        assert "session-01" in text and "session-40" in text
+        assert " more" not in text
+
+
+class TestSharedViewport:
+    def test_the_checklist_scrolls_with_the_pickers_viewport(self):
+        from magent.cli import checklist
+
+        assert checklist.Line is picker.Line
+        assert checklist.scroll_top is picker.scroll_top
+        assert checklist.hidden_rows is picker.hidden_rows

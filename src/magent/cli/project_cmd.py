@@ -34,6 +34,7 @@ from pathlib import Path
 
 import click
 
+from magent import projects as project_store
 from magent.cli.app import main
 from magent.cli.config_io import (
     _as_dict,
@@ -41,7 +42,6 @@ from magent.cli.config_io import (
     _load_config_or_exit,
     _load_raw_config,
     _project_dicts,
-    _save_raw_config,
     _sublist,
     _validate_config_text,
 )
@@ -293,14 +293,25 @@ def create_project(
     except OSError as exc:
         raise ProjectError(f"could not create {_slash(target)}: {exc}") from exc
     try:
-        _save_raw_config(config_file, data)
-    except OSError as exc:
+        # The one add (`project_store.add`: lock, validate, backup, atomic write),
+        # the same the API and `config add` use; baseDir rides the same write.
+        project_store.add(
+            str(config_file),
+            stored_path,
+            title=title,
+            group=group,
+            tool=tool,
+            color=color,
+            base_dir=chosen_base,
+            create=True,
+        )
+    except project_store.ProjectError as exc:
         # The entry never landed, so the folder this run made is an orphan --
         # take it back, but only while it is still empty (never someone's files).
         if made_folder:
             with contextlib.suppress(OSError):
                 target.rmdir()
-        raise ProjectError(f"could not save {_slash(config_file)}: {exc}") from exc
+        raise ProjectError(f"not saved: {exc.message}") from exc
     # git last: the project is already tracked, so a failing `git init` is a
     # warning about a folder that exists and is configured, never a rollback.
     git_done, git_note = _git_init(target) if use_git else (False, "")
@@ -514,6 +525,22 @@ def _closest_names(projects: list[dict[str, object]], query: str) -> list[str]:
     return hits[:3]
 
 
+def _entry_matches(
+    data: dict[str, object], entry: dict[str, object], query: str
+) -> bool:
+    """Does ``query`` name ``entry`` exactly? An absolute ``query`` by resolved
+    folder; anything else by path string, folder name or title,
+    case-insensitively."""
+    if os.path.isabs(_expand(query)):
+        key = os.path.normcase(os.path.abspath(_expand(query)))
+        return _folder_key(data, entry) == key
+    return _slash(query).casefold() in (
+        _slash(_as_str(entry.get("path"))).casefold(),
+        _project_name(entry).casefold(),
+        get_leaf_name(_as_str(entry.get("path"))).casefold(),
+    )
+
+
 def _match_projects(
     data: dict[str, object], projects: list[dict[str, object]], query: str
 ) -> list[dict[str, object]]:
@@ -524,21 +551,7 @@ def _match_projects(
     entries on ONE folder are all returned (one project listed twice); entries
     on DIFFERENT folders raise, naming each full path, because removal does not
     guess -- the full path then picks one."""
-    wanted = _slash(query).casefold()
-    if os.path.isabs(_expand(query)):
-        key = os.path.normcase(os.path.abspath(_expand(query)))
-        found = [p for p in projects if _folder_key(data, p) == key]
-    else:
-        found = [
-            p
-            for p in projects
-            if wanted
-            in (
-                _slash(_as_str(p.get("path"))).casefold(),
-                _project_name(p).casefold(),
-                get_leaf_name(_as_str(p.get("path"))).casefold(),
-            )
-        ]
+    found = [p for p in projects if _entry_matches(data, p, query)]
     folders = list(dict.fromkeys(_folder_key(data, p) for p in found))
     if len(folders) > 1:
         paths = [
@@ -631,39 +644,41 @@ def remove_project(
                 f"(`magent down {name} --host {_as_str(entry.get('host'))}`)"
             )
 
-    stopped: list[str] = []
     live = _live_local(matches)
-    if live:
-        if not stop:
-            if not interactive:
-                raise ProjectError(
-                    f"{name}'s session is running -- stop it with "
-                    f"`magent remove {name} --stop`"
-                )
-            if not click.confirm(
-                "  Its session is running. Stop it first?", default=True
-            ):
-                raise ProjectError(f"{name}'s session is still running -- not removed")
-        from magent import psmux  # heavy subsystem: in-body per policy
-
-        stopped, still = psmux.stop_sessions(live)
-        if still:
+    if live and not stop:
+        if not interactive:
             raise ProjectError(
-                f"could not stop {', '.join(still)} -- {name} was not removed"
+                f"{name}'s session is running -- stop it with "
+                f"`magent remove {name} --stop`"
             )
+        if not click.confirm("  Its session is running. Stop it first?", default=True):
+            raise ProjectError(f"{name}'s session is still running -- not removed")
 
-    drop = {id(p) for p in matches}
-    data["projects"] = [
-        p
-        for p in _sublist(data, "projects")
-        if not (isinstance(p, dict) and id(p) in drop)
-    ]
-    _save_raw_config(config_file, data)
+    # The one removal (`project_store.remove`): with a live session it stops it
+    # through the verifying shutdown under the fleet lock, then writes under
+    # the config lock, re-matching on a fresh read with THIS command's rule.
+    folder_key = _folder_key(data, matches[0])
+    try:
+        result = project_store.remove(
+            str(config_file),
+            query,
+            stop=bool(live),
+            match=lambda p: (
+                _folder_key(data, p) == folder_key and _entry_matches(data, p, query)
+            ),
+        )
+    except project_store.ProjectError as exc:
+        still = exc.details.get("still_running")
+        if isinstance(still, list) and still:
+            raise ProjectError(
+                f"could not stop {', '.join(map(str, still))} -- {name} was not removed"
+            ) from exc
+        raise ProjectError(exc.message) from exc
     return Removed(
         query=query,
-        names=[_project_name(p) for p in matches],
+        names=result.removed,
         folder=folder,
-        stopped=stopped,
+        stopped=result.stopped,
         notes=notes,
     )
 

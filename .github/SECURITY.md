@@ -22,7 +22,7 @@ Report privately through GitHub's Private Vulnerability Reporting:
 2. Click **Report a vulnerability** to file a private advisory:
    <https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/security/advisories/new>
 
-If you are unable to use GitHub's reporting flow, email **amin@devino.ca**
+If you are unable to use GitHub's reporting flow, email **magent-security@devino.ca**
 instead.
 
 We aim to acknowledge new reports within **5 business days** (best effort) and

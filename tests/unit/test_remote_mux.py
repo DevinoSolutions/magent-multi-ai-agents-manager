@@ -31,6 +31,7 @@ import pytest
 
 from magent import attach_client, launch, log, node_scripts, nodes, psmux, remote_mux
 from magent.attach_client import SSH_CONNECTION_OPTS
+from magent.env import SCRUBBED_INHERITED_VARS
 from magent.nodes import LoadSample, Node, NodeConfigError, Recipe, RepoSpec
 from magent.remote_mux import RemoteError
 
@@ -56,6 +57,43 @@ class TestTheSocketHasOneOwner:
 
 
 LS = ["tmux", "-L", remote_mux.SOCKET, "ls"]
+
+
+class TestTheSshClientCarriesNoLauncherOpinion:
+    """ssh forwards part of its client's environment: Debian's openssh
+    1:10.0p1-1 (Ubuntu 26.04, Debian 13) defaults to ``SendEnv``/``AcceptEnv
+    LANG LC_* COLORTERM NO_COLOR``. A launcher's ``NO_COLOR`` therefore reached
+    the node's tmux server and every agent on it; ``run`` spawns ssh with
+    ``spawn_child_env()``, the seam local agent spawns use."""
+
+    def _env_of_a_run(self, monkeypatch) -> dict[str, str]:
+        seen: list[dict[str, str] | None] = []
+
+        def fake_spawn(argv, **kwargs):
+            seen.append(kwargs.get("env"))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        monkeypatch.setattr(remote_mux, "_spawn", fake_spawn)
+        remote_mux.run(NODE, LS, timeout_s=5)
+        (env,) = seen
+        assert env is not None, "ssh must not inherit the launcher env as-is"
+        return env
+
+    @pytest.mark.parametrize("name", sorted(SCRUBBED_INHERITED_VARS))
+    def test_a_launcher_override_or_harness_marker_does_not_cross(
+        self, fake_ssh, monkeypatch, name
+    ):
+        monkeypatch.setenv(name, "1")
+        assert name not in self._env_of_a_run(monkeypatch)
+
+    def test_what_ssh_is_meant_to_forward_still_crosses(self, fake_ssh, monkeypatch):
+        monkeypatch.setenv("LANG", "C.UTF-8")
+        monkeypatch.setenv("COLORTERM", "truecolor")
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        env = self._env_of_a_run(monkeypatch)
+        assert env["LANG"] == "C.UTF-8"
+        assert env["COLORTERM"] == "truecolor"
+        assert env["SSH_AUTH_SOCK"] == "/tmp/agent.sock"
 
 
 class TestSshArgv:

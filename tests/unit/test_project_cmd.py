@@ -17,13 +17,28 @@ from types import SimpleNamespace
 
 import pytest
 
-from magent import cli, psmux
+from magent import cli, config_io, psmux
 from magent.cli import menu as menu_mod
 from magent.cli import project_cmd
+from magent.config import SCHEMA_VERSION
 
 
 def _read(cfg: str) -> dict:
     return json.loads(Path(cfg).read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def tmp_config(tmp_path):
+    """The shared fixture, stamped with the current schema version so the
+    CLI's startup auto-migration stays quiet and stderr holds only what the
+    command itself said."""
+
+    def _write(config_dict):
+        p = tmp_path / "magent.config.json"
+        p.write_text(json.dumps({"version": SCHEMA_VERSION, **config_dict}))
+        return str(p)
+
+    return _write
 
 
 @pytest.fixture
@@ -234,10 +249,10 @@ class TestNew:
     ):
         cfg = tmp_config({"baseDir": str(base), "projects": []})
 
-        def _boom(path, data):
+        def _boom(path, data, **_kw):
             raise OSError("disk full")
 
-        monkeypatch.setattr(project_cmd, "_save_raw_config", _boom)
+        monkeypatch.setattr(config_io, "save", _boom)
         result = runner.invoke(cli.main, ["--config", cfg, "new", "alpha"])
         assert result.exit_code == 1
         assert "disk full" in result.stderr
@@ -250,10 +265,10 @@ class TestNew:
         (base / "alpha").mkdir()
         cfg = tmp_config({"baseDir": str(base), "projects": []})
 
-        def _boom(path, data):
+        def _boom(path, data, **_kw):
             raise OSError("disk full")
 
-        monkeypatch.setattr(project_cmd, "_save_raw_config", _boom)
+        monkeypatch.setattr(config_io, "save", _boom)
         result = runner.invoke(cli.main, ["--config", cfg, "new", "alpha"])
         assert result.exit_code == 1
         assert (base / "alpha").is_dir()
@@ -262,17 +277,17 @@ class TestNew:
         self, runner, tmp_config, base, monkeypatch
     ):
         order: list[str] = []
-        real_save = project_cmd._save_raw_config
+        real_save = config_io.save
 
-        def _save(path, data):
+        def _save(path, data, **kw):
             order.append("save")
-            real_save(path, data)
+            real_save(path, data, **kw)
 
         def _git(folder):
             order.append("git")
             return True, ""
 
-        monkeypatch.setattr(project_cmd, "_save_raw_config", _save)
+        monkeypatch.setattr(config_io, "save", _save)
         monkeypatch.setattr(project_cmd, "_git_init", _git)
         cfg = tmp_config({"baseDir": str(base), "projects": []})
         result = runner.invoke(cli.main, ["--config", cfg, "new", "alpha", "--no-open"])

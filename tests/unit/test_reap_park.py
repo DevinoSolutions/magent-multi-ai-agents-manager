@@ -114,8 +114,11 @@ class _World:
         self.events.append(("type", name, text, psmux_bin))
         return self.sent
 
-    def writer(self, cwd: str, state: str, sid: str | None) -> None:
+    def writer(
+        self, cwd: str, state: str, sid: str | None, session: str | None = None
+    ) -> None:
         self.events.append(("record", cwd, state, sid))
+        self.recorded_for = session
 
     def monotonic(self) -> float:
         now = float(self.ticks)
@@ -365,6 +368,27 @@ class TestTheRecord:
         assert rec is not None
         assert rec["state"] == agent_state.PARKED
         assert rec["session_id"] == _SID
+
+    def test_the_record_is_written_for_the_parked_session(self, monkeypatch):
+        # The picker and revive read a session's OWN record first: a park
+        # written for the folder alone would leave that one saying `done`.
+        world = _World(monkeypatch)
+        world.park()
+        assert world.recorded_for == "demo"
+
+    def test_the_default_writer_parks_the_sessions_own_record(self, monkeypatch):
+        world = _World(monkeypatch)
+        agent_state.write_state("/projects/demo", agent_state.DONE, _SID, "demo")
+        reap._park(
+            world.plat,
+            _sig(),
+            tools=_TOOLS,
+            monotonic=world.monotonic,
+            sleep=world.sleep,
+        )
+        rec = agent_state.state_for("/projects/demo", session="demo")
+        assert rec is not None
+        assert rec["state"] == agent_state.PARKED
 
     def test_one_info_line_names_what_was_parked(self, monkeypatch, caplog):
         world = _World(monkeypatch)
