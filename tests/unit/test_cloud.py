@@ -2896,6 +2896,35 @@ class TestTheLaunchPathCreatesACloudPaneOnce:
             'claude --cloud "Fix the login bug"'
         ]
 
+    def test_a_cloud_pane_queues_its_tab_icon_like_any_psmux_window(
+        self, monkeypatch, fake_platform, tmp_config, tmp_path
+    ):
+        # A cloud pane is a local psmux pane in a local `wt` tab: its icon spec
+        # is queued under the session name so the attach finds its profile.
+        fake_platform._supports_psmux = True
+        monkeypatch.setattr("magent.launch.cloud_refusal", lambda config, sid: None)
+        monkeypatch.setattr("magent.psmux.live_sessions", lambda names, *a, **kw: [])
+        cfg = load_config(_cloud_cfg(tmp_config, tmp_path, settings={"psmux": True}))
+        result = launch._launch_projects(
+            fake_platform, cfg, RunOpts(), cfg.projects, None
+        )
+        [w] = result.psmux_windows
+        assert [s.key for s in result.psmux_icons] == [w.window_name]
+
+    def test_a_refused_cloud_pane_queues_no_tab_icon(
+        self, monkeypatch, fake_platform, tmp_config, tmp_path
+    ):
+        fake_platform._supports_psmux = True
+        monkeypatch.setattr(
+            "magent.launch.cloud_refusal", lambda config, sid: "not pushed"
+        )
+        monkeypatch.setattr("magent.psmux.live_sessions", lambda names, *a, **kw: [])
+        cfg = load_config(_cloud_cfg(tmp_config, tmp_path, settings={"psmux": True}))
+        result = launch._launch_projects(
+            fake_platform, cfg, RunOpts(), cfg.projects, None
+        )
+        assert (result.psmux_windows, result.psmux_icons) == ([], ())
+
 
 def _twin_cfg(tmp_config, tmp_path: Path, *, cloud_first=False) -> str:
     """A local project and a cloud one for the SAME folder, so one session

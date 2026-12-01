@@ -1,5 +1,5 @@
 """Every explicit child ``env=`` in the e2e, platform and dist tiers that pins
-the serve opt-outs pins the relay link and the event poller too.
+the serve opt-outs pins the relay link, the event poller and tab icons too.
 
 Those builders strip every MAGENT_* variable and then re-pin the opt-outs by
 hand, so tests/conftest.py's in-process pins never reach the child. ``magent
@@ -10,9 +10,10 @@ running ``magent link`` would get the production relay URL. It also runs the
 event poller, which captures every live pane on the machine while a client
 listens. A file that pins any serve opt-out (the psmux boost or node sync, the hotkey or
 upload supervisor, the idle reaper) is a builder; it pins MAGENT_LINK=0, the
-dead-loopback MAGENT_LINK_URL and MAGENT_EVENTS=0 at least once, and at
-least as often as it pins the idle reaper (one per builder). The one tier
-that is about the poller (POLLER_TIER) pins MAGENT_EVENTS=1 instead, which
+dead-loopback MAGENT_LINK_URL, MAGENT_EVENTS=0 and MAGENT_WT_ICONS=0 (the
+tab-icon fragment lives under the real LOCALAPPDATA, which no HOME redirect
+contains) at least once, and at least as often as it pins the idle reaper
+(one per builder). The one tier that is about the poller (POLLER_TIER) pins MAGENT_EVENTS=1 instead, which
 counts there and nowhere else.
 """
 
@@ -43,6 +44,7 @@ LINK_URL = _pins("MAGENT_LINK_URL", "http://127.0.0.1:9")
 # The event poller, pinned off; on only in the tier about it.
 EVENTS_OFF = _pins("MAGENT_EVENTS", "0")
 EVENTS_ON = _pins("MAGENT_EVENTS", "1")
+WT_ICONS = _pins("MAGENT_WT_ICONS", "0")
 POLLER_TIER = "tests/e2e/test_api_serve.py"
 # The serve opt-outs: pinning any one of them makes a file a builder.
 OPT_OUTS = (
@@ -101,6 +103,7 @@ def _short(text: str, rel: str = "") -> str | None:
         "url": len(LINK_URL.findall(text)),
         "events": len(EVENTS_OFF.findall(text))
         + (len(EVENTS_ON.findall(text)) if rel == POLLER_TIER else 0),
+        "wt_icons": len(WT_ICONS.findall(text)),
     }
     if all(n >= need for n in have.values()):
         return None
@@ -113,7 +116,8 @@ _POLLER_ON = (
     'env["MAGENT_HOTKEY_SUPERVISOR"] = "0"\n'
     'env["MAGENT_LINK"] = "0"\n'
     'env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"\n'
-    'env["MAGENT_EVENTS"] = "1"'
+    'env["MAGENT_EVENTS"] = "1"\n'
+    'env["MAGENT_WT_ICONS"] = "0"'
 )
 
 
@@ -134,13 +138,23 @@ _POLLER_ON = (
             "",
             True,  # the events pin is missing
         ),
+        (
+            (
+                'env["MAGENT_IDLE_REAP"] = "0"\n'
+                'env["MAGENT_LINK"] = "0"\n'
+                'env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"\n'
+                'env["MAGENT_EVENTS"] = "0"'
+            ),
+            "",
+            True,  # the tab-icon pin is missing
+        ),
     ],
 )
 def test_a_builder_is_any_file_that_pins_an_opt_out(text, rel, short):
     assert (_short(text, rel) is not None) is short
 
 
-def test_every_child_env_that_pins_an_opt_out_pins_the_link_and_the_poller():
+def test_every_child_env_that_pins_an_opt_out_pins_the_link_the_poller_and_icons():
     short: list[str] = []
     for path in _sources():
         rel = path.relative_to(REPO).as_posix()

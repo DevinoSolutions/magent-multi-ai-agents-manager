@@ -906,6 +906,7 @@ class TestRemoteLaunchOverRealSshLinux:
         env["MAGENT_LINK"] = "0"
         env["MAGENT_EVENTS"] = "0"
         env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
+        env["MAGENT_WT_ICONS"] = "0"
 
         try:
             rc, out, err = _run_to_files(
