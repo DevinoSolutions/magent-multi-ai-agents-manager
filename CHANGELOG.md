@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.22.3] - 2026-12-01
-
 ### Added
 
 - **Cloud sessions: `"node": "cloud"`.** A project pinned to the cloud opens
@@ -31,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `note` (on an up entry). After a psmux crash, check claude.ai/code
   before `magent up`: magent cannot list cloud sessions, and the next create
   starts a new one.
+## [3.22.3] - 2026-12-01
+
+### Added
+
 - **`magent new <name>` and `magent remove <name>`.** `new` makes `<baseDir>/<name>`,
   adds the project to the config (same options as `config add`: `-g`, `-t`, `-c`,
   `--title`; `--in <dir>` for a different parent), `git init`s the folder
