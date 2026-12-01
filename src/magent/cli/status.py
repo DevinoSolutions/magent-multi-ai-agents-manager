@@ -448,9 +448,14 @@ def _psmux_sessions(
     verdict is what a revive acts on, and a revive would type a second, billed
     ``claude --cloud``. It is left out of the idle probe altogether and its row
     carries ``node: "cloud"`` (the key exists on cloud rows only, so every
-    other row's shape is untouched).
+    other row's shape is untouched). A cloud pane whose screen still shows
+    ``claude --cloud``'s "Created cloud session: <title>" line also carries
+    ``cloud_session: {title, id}`` (``id`` "" when none was printed): one
+    capture per cloud pane, read for that marker line ONLY -- it never makes
+    the pane idle or busy.
     Pure data: the shell decides how to print it and what to exit with.
     """
+    from magent import fleet  # leaf over psmux: the marker parse lives there
     from magent import psmux as psmux_mod  # heavy subsystem: in-body per policy
     from magent.cli.session_picker import _session_cwds, _session_states
 
@@ -485,23 +490,35 @@ def _psmux_sessions(
         }
         if sid in cloud:
             row["node"] = "cloud"
+            created = (
+                fleet.read_cloud_created(sid, psmux_bin=binary) if binary else None
+            )
+            if created is not None:
+                row["cloud_session"] = {"title": created[0], "id": created[1] or ""}
         rows.append(row)
     return rows
 
 
-def _cloud_app_label(app: str) -> str:
+def _cloud_app_label(app: str, created: object = None) -> str:
     """How a live cloud pane's foreground reads in the session list.
 
     ``claude --cloud`` hands the work to the cloud and RETURNS, so a healthy
     pane sits at a bare shell -- and so does one the command never reached
-    (``new-session`` made the pane, the first type failed). The two look
-    identical from here: no record says what was typed (the hand-off records
-    hold a digest, not a send), and a pane read is no proof either way. So a
-    shell reads "start unconfirmed" -- neither "idle" (nothing is idle about
-    it) nor healthy; the cloud session itself is only on claude.ai/code."""
+    (``new-session`` made the pane, the first type failed). The foreground
+    alone cannot tell the two apart, and no record says what was typed (the
+    hand-off records hold a digest, not a send). What can is the pane's own
+    text: a create that worked printed "Created cloud session: <title>"
+    (``created``, the row's ``cloud_session``), so a shell under that line
+    reads "cloud, created: <title> (<id>)". Without it a shell reads "start
+    unconfirmed" -- neither "idle" (nothing is idle about it) nor healthy;
+    the cloud session itself is only on claude.ai/code."""
     from magent import psmux as psmux_mod  # heavy subsystem: in-body per policy
 
     if psmux_mod.is_idle_command(app):
+        if isinstance(created, dict):
+            title = _as_str(created.get("title")) or "(untitled)"
+            sid = _as_str(created.get("id"))
+            return f"cloud, created: {title}" + (f" ({sid})" if sid else "")
         return "cloud, start unconfirmed"
     return f"cloud ({app})" if app else "cloud"
 
@@ -518,7 +535,7 @@ def _print_session_row(idx: int, row: dict[str, object]) -> None:
         # A cloud pane is a viewer, never an idle agent: name it for what it is
         # and, at a bare shell, say what that reading cannot (see
         # `_cloud_app_label`).
-        app = _cloud_app_label(_as_str(row.get("app")))
+        app = _cloud_app_label(_as_str(row.get("app")), row.get("cloud_session"))
         app_txt = style(app, fg="magenta", dim=True)
     else:
         app = "idle" if idle else (_as_str(row.get("app")) or "?")
@@ -1605,10 +1622,12 @@ def _menu_up(config_file: Path) -> None:
     from magent.launch import (  # heavy subsystem: in-body per policy
         SESSION0_UP_TIMEOUT_S,
         bring_up_psmux,
+        cloud_session_trust_notes,
         handoff_argv,
         psmux_status,
         relay_handoff,
         report_bring_up_casualties,
+        report_cloud_trust_notes,
         session0_gate,
     )
 
@@ -1686,6 +1705,7 @@ def _menu_up(config_file: Path) -> None:
             f"  {style('+', fg='green')} Brought up {style(str(len(created)), fg='green', bold=True)} "
             f"session(s) headlessly {style('(switch with the session switcher)', dim=True)}."
         )
+        report_cloud_trust_notes(cloud_session_trust_notes(cfg, created))
         # The casualties `launch_verified` already logged, said out loud. This
         # menu used to report every attempted session as brought up, so a wave
         # that half-failed looked identical to one that worked. A Session-0 launch

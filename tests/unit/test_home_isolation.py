@@ -78,6 +78,16 @@ class TestTheRedirectHolds:
             assert taken.exists()
             assert not (REAL_MAGENT_DIR / "home-isolation-pin.lock").exists()
 
+    def test_claude_codes_global_config_resolves_in_tmp(self):
+        # The cloud paths READ Claude Code's folder-trust table. An exported
+        # CLAUDE_CONFIG_DIR (an account profile) would aim it at the real
+        # profile past the HOME redirect, so conftest clears it.
+        from magent.sessions import claude
+
+        assert env.claude_config_dir() is None
+        assert claude.global_config_file() == Path.home() / ".claude.json"
+        assert claude.global_config_file() != REAL_HOME / ".claude.json"
+
 
 win32_only = pytest.mark.skipif(
     sys.platform != "win32", reason="APPDATA is the config base on Windows only"

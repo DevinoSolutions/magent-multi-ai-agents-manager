@@ -213,6 +213,11 @@ def _isolate_magent_home(request, tmp_path, monkeypatch):
     # names the developer's own session. The state hook keys a second record
     # by it, so an inherited value changes which record a hook test reads.
     monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    # An exported CLAUDE_CONFIG_DIR (a dev shell on an account profile) would
+    # aim Claude Code's global config -- the folder-trust table the cloud paths
+    # read -- at the developer's REAL profile; the HOME redirect cannot reach
+    # it. Without it that file resolves under the redirected home (tmp).
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     # ...with one deliberate exception, put back after the sweep: the attention
     # daemon supervises `magent serve`, and its loop IS driven for real in unit
     # tests (`attention --ticks N`). Today every such test uses the default

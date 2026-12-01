@@ -3793,7 +3793,24 @@ keeps no record of what it typed, so the two cannot be told apart. `magent
 status` therefore words a live cloud pane at a shell "cloud, start
 unconfirmed", never idle or healthy, and `sessions --json` gives it the state
 `"cloud"` without reading the pane. A record written after the send would
-settle it; none is kept today.
+settle it; none is kept today. Narrowed 2026-12-01: a create that worked
+prints "Created cloud session: <title>" (then the `session_...` id), so
+`status` captures each live cloud pane once (`fleet.read_cloud_created`) and
+a shell under that line reads "cloud, created: <title> (<id>)". It is a text
+read of one marker line for wording only: it never classifies the pane idle
+or busy, and `sessions --json` still does not read it. Once the line has
+scrolled off the visible pane the old wording stands.
+
+**A cloud create can wait on Claude's folder-trust prompt (2026-12-01):** in a
+folder Claude Code has never trusted, `claude --cloud` asks "Is this a project
+you created or one you trust?" before it creates anything, and a cloud pane is
+never typed into. magent does not answer or pre-accept it: the user must.
+The create paths (`--go`, `up`, the menu's bring-up) and `doctor` read Claude
+Code's global config READ-ONLY (`sessions.claude.untrusted_folders`; a folder
+or any ancestor with `hasTrustDialogAccepted: true` is trusted) and add
+`launch.CLOUD_TRUST_NOTE`. Never written, because Claude Code (and an account
+switcher) rewrites that file constantly; never a note on uncertainty, so a
+missing or unreadable file says nothing.
 
 **`node push` name display under-lists, with one residual shape (2026-10-02):**
 `node push` prints `.env` NAMES only, masked, and its parser would rather

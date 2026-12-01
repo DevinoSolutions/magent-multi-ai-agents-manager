@@ -159,6 +159,17 @@ def _claude_cloud_problem() -> str | None:
     return None
 
 
+def _cloud_trust_problems(cfg: MagentConfig, cloud: list[ProjectConfig]) -> list[str]:
+    """Each cloud project folder Claude Code has positively not trusted (nor
+    any folder above it): its first create would wait on Claude's trust prompt
+    in a pane nothing types into. Read-only, and silent when Claude Code's
+    global config cannot be read -- uncertainty is never a warning."""
+    from magent import launch, nodes  # heavy subsystem: in-body per policy
+
+    notes = launch.cloud_session_trust_notes(cfg, [nodes.node_sid(p) for p in cloud])
+    return [f"{sid}: {note}" for sid, note in notes.items()]
+
+
 def _check_cloud(cfg: MagentConfig | None) -> CheckResult:
     """Spec section 18: asked only when an ENABLED cloud project exists, WARN at
     worst. Reports what the create gate cannot see from here (does this claude
@@ -174,6 +185,7 @@ def _check_cloud(cfg: MagentConfig | None) -> CheckResult:
     claude_problem = _claude_cloud_problem()
     if claude_problem:
         problems.append(claude_problem)
+    problems.extend(_cloud_trust_problems(cfg, cloud))
     if problems:
         return (WARN, "; ".join(problems))
     return (

@@ -459,10 +459,18 @@ class TestTheFlashCanNeverHurtThePress:
         def _slow(url, project, message, duration_ms=None, tint=None):
             time.sleep(0.4)
 
-        monkeypatch.setattr(altv, "flash_status", _slow)
         monkeypatch.setattr(
             altv, "upload_image", lambda *a: ("ok", altv.OUTCOME_REASONS["ok"], "")
         )
+        # One warm press first, with an instant flash: the first press in a
+        # process also pays one-time costs (the pump thread's start, the
+        # "hotkey" log file's first open) that are not the flash, and on a
+        # cold windows-latest runner -- where this was the suite's first
+        # test -- they alone took the timed press past 1s (measured 1.08s).
+        monkeypatch.setattr(altv, "flash_status", lambda *a, **k: None)
+        altv.handle_press("http://x:8034", "marka", lambda: b"BMP")
+        _drain(timeout=10)
+        monkeypatch.setattr(altv, "flash_status", _slow)
 
         started = time.monotonic()
         altv.handle_press("http://x:8034", "marka", lambda: b"BMP")

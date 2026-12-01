@@ -1508,6 +1508,53 @@ class TestTheCloudCheck:
 
         assert [call.argv for call in ready.calls()] == [["--help"]]
 
+    def _trust(self, tmp_path, monkeypatch, *trusted, content=None):
+        """Claude Code's global config in a tmp CLAUDE_CONFIG_DIR, trusting
+        ``trusted`` (or holding raw ``content``) -- never the real one."""
+        profile = tmp_path / "claude-profile"
+        profile.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+        if content is None:
+            content = json.dumps(
+                {
+                    "projects": {
+                        str(f).replace("\\", "/"): {"hasTrustDialogAccepted": True}
+                        for f in trusted
+                    }
+                }
+            )
+        (profile / ".claude.json").write_text(content, encoding="utf-8")
+
+    def test_an_untrusted_cloud_folder_warns_and_names_it(
+        self, ready, tmp_config, tmp_path, monkeypatch
+    ):
+        self._trust(tmp_path, monkeypatch, tmp_path / "web")
+        cfg = _cloud_doctor_cfg(
+            tmp_config, _cloud_project(tmp_path, "api"), _cloud_project(tmp_path, "web")
+        )
+
+        status, detail = doctor._check_cloud(cfg)
+
+        assert status == WARN
+        assert f"api: Claude Code has not trusted {tmp_path / 'api'}" in detail
+        assert "folder-trust prompt" in detail
+        assert str(tmp_path / "web") not in detail
+
+    def test_a_trusted_ancestor_passes(self, ready, tmp_config, tmp_path, monkeypatch):
+        self._trust(tmp_path, monkeypatch, tmp_path)
+        cfg = _cloud_doctor_cfg(tmp_config, _cloud_project(tmp_path))
+
+        assert doctor._check_cloud(cfg)[0] == OK
+
+    @pytest.mark.parametrize("content", ["", "{torn", '{"numStartups": 2}'])
+    def test_an_unreadable_trust_table_never_warns(
+        self, ready, tmp_config, tmp_path, monkeypatch, content
+    ):
+        self._trust(tmp_path, monkeypatch, content=content)
+        cfg = _cloud_doctor_cfg(tmp_config, _cloud_project(tmp_path))
+
+        assert doctor._check_cloud(cfg)[0] == OK
+
     def test_a_claude_without_cloud_support_warns(
         self, fake_claude, tmp_config, tmp_path
     ):

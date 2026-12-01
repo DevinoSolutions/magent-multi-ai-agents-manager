@@ -77,6 +77,7 @@ def _fake_psmux(
     pids=None,
     trees=None,
     snapshot_fails=False,
+    panes=None,
 ):
     """Pretend psmux reports `up` live sessions whose panes run `apps`.
 
@@ -86,8 +87,17 @@ def _fake_psmux(
     this machine's ~40 real sessions are never probed. Each pane is a pwsh with
     `trees[name]` running under it -- nothing by default, so a "pwsh" app
     really is a pane at its prompt; `pids` overrides a pane's pid (None =
-    unreadable) and `snapshot_fails` makes the snapshot fail.
+    unreadable) and `snapshot_fails` makes the snapshot fail. `panes` is each
+    pane's captured TEXT (default empty): the cloud marker read, faked too.
+    Returns the names whose pane text was read.
     """
+    reads: list[str] = []
+    monkeypatch.setattr(
+        "magent.psmux.read_pane",
+        lambda name, psmux=None: (
+            reads.append(name) or psmux_mod_capture((panes or {}).get(name, ""))
+        ),
+    )
     monkeypatch.setattr(
         "magent.launch.psmux_status",
         lambda cfg, group=None: (up, list(down), projects if projects else up),
@@ -117,6 +127,11 @@ def _fake_psmux(
             for entry in pane_tree(pid, *(trees or {}).get(sid, ()))
         ],
     )
+    return reads
+
+
+def psmux_mod_capture(text: str) -> psmux.PaneCapture:
+    return psmux.PaneCapture(text=text, timed_out=False)
 
 
 class TestNoConfig:
@@ -1234,6 +1249,89 @@ class TestACloudPaneIsWordedTruthfully:
         assert "cloud" in result.stdout
         assert "start unconfirmed" in result.stdout
         assert "idle" not in result.stdout
+
+    _CREATED = (
+        "Created cloud session: Magent README summary\n"
+        "View: https://claude.ai/code/session_014uxWoQk2NpPzwfYkFmeGtq?from=cli&m=0\n"
+        "Resume with: claude --teleport session_014uxWoQk2NpPzwfYkFmeGtq\n"
+    )
+
+    def test_a_shell_under_the_created_line_names_the_session(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        _both_off(monkeypatch)
+        _fake_psmux(
+            monkeypatch,
+            [{"name": "api", "session": "api", "group": None, "node": "cloud"}],
+            [self._cloud_row(tmp_path)],
+            {"api": "pwsh"},
+            panes={"api": self._CREATED},
+        )
+        result = runner.invoke(
+            cli.main, ["--config", tmp_config({"projects": []}), "status"]
+        )
+        assert result.exit_code == 0
+        assert (
+            "cloud, created: Magent README summary"
+            " (session_014uxWoQk2NpPzwfYkFmeGtq)" in result.stdout
+        )
+        assert "unconfirmed" not in result.stdout
+        assert "idle" not in result.stdout
+
+    def test_status_json_carries_the_created_session_on_the_cloud_row_only(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        _both_off(monkeypatch)
+        (tmp_path / "web").mkdir()
+        local = {"name": "web", "session": "web", "resolved": str(tmp_path / "web")}
+        reads = _fake_psmux(
+            monkeypatch,
+            [
+                {"name": "api", "session": "api", "group": None, "node": "cloud"},
+                {"name": "web", "session": "web", "group": None},
+            ],
+            [self._cloud_row(tmp_path), local],
+            {"api": "pwsh", "web": "claude"},
+            panes={"api": self._CREATED, "web": self._CREATED},
+        )
+        result = runner.invoke(
+            cli.main,
+            ["--config", tmp_config({"projects": []}), "status", "--json"],
+        )
+        rows = {r["name"]: r for r in json.loads(result.stdout)["psmux_sessions"]}
+        assert rows["api"]["cloud_session"] == {
+            "title": "Magent README summary",
+            "id": "session_014uxWoQk2NpPzwfYkFmeGtq",
+        }
+        # The marker read is the cloud pane's alone, and it never makes the
+        # pane idle: a local row is neither read for it nor given the key.
+        assert rows["api"]["idle"] is False
+        assert "cloud_session" not in rows["web"]
+        assert reads == ["api"]
+
+    def test_no_created_line_keeps_start_unconfirmed_and_adds_no_key(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        _both_off(monkeypatch)
+        _fake_psmux(
+            monkeypatch,
+            [{"name": "api", "session": "api", "group": None, "node": "cloud"}],
+            [self._cloud_row(tmp_path)],
+            {"api": "pwsh"},
+            panes={"api": "PS C:/Users/you/api> "},
+        )
+        cfg = tmp_config({"projects": []})
+        result = runner.invoke(cli.main, ["--config", cfg, "status"])
+        assert "start unconfirmed" in result.stdout
+        result = runner.invoke(cli.main, ["--config", cfg, "status", "--json"])
+        [row] = json.loads(result.stdout)["psmux_sessions"]
+        assert "cloud_session" not in row
+
+    def test_a_created_line_without_an_id_still_names_the_title(self):
+        assert (
+            status_mod._cloud_app_label("pwsh", {"title": "Fix it", "id": ""})
+            == "cloud, created: Fix it"
+        )
 
     def test_a_cloud_pane_still_running_its_command_is_not_called_unconfirmed(
         self, runner, tmp_config, tmp_path, monkeypatch

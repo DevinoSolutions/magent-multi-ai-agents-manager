@@ -5231,6 +5231,67 @@ class TestEveryDriveVerbRefusesACloudPane:
         assert body["error"]["details"] == {"reason": "cloud"}
         assert (typed, keys) == ([], [])
 
+    _CREATED = (
+        "Created cloud session: Fix the login bug\n"
+        "View: https://claude.ai/code/session_01AbCdEf?from=cli&m=0\n"
+        "Resume with: claude --teleport session_01AbCdEf\n"
+    )
+
+    def _pane(self, monkeypatch, text):
+        monkeypatch.setattr(
+            "magent.psmux.read_pane",
+            lambda name, psmux=None: SimpleNamespace(timed_out=False, text=text),
+        )
+
+    def test_send_names_the_session_id_the_pane_printed(
+        self, runner, monkeypatch, tmp_config, tmp_path, keys
+    ):
+        typed = _hermetic_fleet(monkeypatch)
+        self._pane(monkeypatch, self._CREATED)
+        result = runner.invoke(
+            cli.main,
+            ["--config", _cloud_cfg(tmp_config, tmp_path), "send", "api", "hi"],
+        )
+        assert result.exit_code == 2
+        assert 'claude -p "<msg>" --cloud session_01AbCdEf' in result.stderr
+        assert "<session-id>" not in result.stderr
+        assert (typed, keys) == ([], [])
+
+    @pytest.mark.parametrize(
+        "argv", [["model", "api", "opus"], ["choose", "api", "1"], ["interrupt", "api"]]
+    )
+    def test_the_other_verbs_name_it_too(
+        self, runner, monkeypatch, tmp_config, tmp_path, keys, argv
+    ):
+        _hermetic_fleet(monkeypatch)
+        self._pane(monkeypatch, self._CREATED)
+        result = runner.invoke(
+            cli.main, ["--config", _cloud_cfg(tmp_config, tmp_path), *argv]
+        )
+        assert result.exit_code == 2
+        assert "Its cloud session is session_01AbCdEf" in result.stderr
+
+    def test_the_json_envelope_is_unchanged_when_the_id_is_known(
+        self, runner, monkeypatch, tmp_config, tmp_path, keys
+    ):
+        _hermetic_fleet(monkeypatch)
+        self._pane(monkeypatch, self._CREATED)
+        result = runner.invoke(
+            cli.main,
+            [
+                "--config",
+                _cloud_cfg(tmp_config, tmp_path),
+                "send",
+                "api",
+                "hi",
+                "--json",
+            ],
+        )
+        body = json.loads(result.stdout)
+        assert body["error"]["code"] == "conflict"
+        assert body["error"]["details"] == {"reason": "cloud"}
+        assert "session_01AbCdEf" not in result.stdout
+
     @pytest.mark.parametrize(
         "call",
         [

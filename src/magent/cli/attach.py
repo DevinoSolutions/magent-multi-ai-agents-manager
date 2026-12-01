@@ -1490,12 +1490,14 @@ def up_cmd(
     from magent.launch import (  # heavy subsystem: in-body per policy
         SESSION0_UP_TIMEOUT_S,
         bring_up_psmux,
+        cloud_session_trust_notes,
         decorate_psmux_sessions,
         decorate_psmux_sessions_async,
         node_session_ids,
         psmux_status,
         relay_handoff,
         report_bring_up_casualties,
+        report_cloud_trust_notes,
         revive_psmux,
         session0_disposition,
         session0_refusal,
@@ -1671,6 +1673,9 @@ def up_cmd(
             f"  {style('+', fg='green')} Brought up {style(str(len(created)), fg='green', bold=True)}"
             f" session(s): {style(', '.join(created) or '(none)', dim=True)}"
         )
+        # A cloud pane just created in a folder Claude Code has never trusted
+        # waits on its trust prompt: nothing types into it, so say so.
+        report_cloud_trust_notes(cloud_session_trust_notes(cfg, created))
         # `created` now means "the verify proved it is up", so the sessions it
         # does NOT contain have to be named -- this line is what `magent attach`
         # relays from the host, and a silent casualty there reads as success.
