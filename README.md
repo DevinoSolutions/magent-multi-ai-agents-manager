@@ -6,7 +6,8 @@
 </p>
 
 <p align="center">
-  <a href="https://magent.now"><strong>magent.now</strong></a>
+  <a href="https://magent.now"><strong>magent.now</strong></a> ·
+  <a href="https://discord.gg/P8g3pzBjDx"><strong>Discord</strong></a>
 </p>
 
 <!--
@@ -234,6 +235,28 @@ To own the listener's lifetime yourself, set `MAGENT_HOTKEY_SUPERVISOR=0`; `stat
 
 `magent status` tells the cases apart. `CRASHED` (exit 3) means the daemon died while the machine stayed up; the line says when a running upload server will restart it. `not running since the last restart` (exit 0) means a reboot stopped it. A plain `off` means it was never started or was stopped on purpose.
 
+## Remote access with magent link
+
+`magent link` pairs this machine with the magent app through the magent relay at `api.magent.now`, so you can watch your sessions and send them files from anywhere -- no Tailscale and no open port. It needs the optional `link` extra:
+
+```bash
+pip install "magent-multi-ai-agents-manager[link]"
+magent link
+```
+
+`magent link` prints a QR code and an 8-character code. Scan the QR code with the app, or open the app's pair page and type the code; on the typed path both screens show a 6-digit safety number and you confirm they match (`Does the app show 482 913? [y/N]`). Then it asks whether paired devices may also drive your sessions -- send text, answer dialogs, interrupt, change model, start and stop sessions, edit projects. That is **remote control**, and it stays off unless you say yes; change it later with `magent link --remote-control` or `magent link --no-remote-control`. The setting lives in the config file `magent` resolves (`settings.link.remoteControl`), and it counts as off whenever that file cannot be read.
+
+`magent serve` holds the link: one outbound HTTPS connection to the relay, nothing listening on your machine. Session rows, events, command results and uploaded files are end-to-end encrypted between this machine and your paired devices, so the relay only routes ciphertext plus the session names and states it needs for the host list. A command runs only when it is signed by a paired device and less than two minutes old, and a command or upload the relay delivers twice is acted on once. If you run several `magent serve`s, one of them holds the link and the others stand by until it exits.
+
+- `magent link --status` (add `--json` for scripts) shows the state, the relay, this host's id, the paired devices and whether remote control is on. `magent status` and `magent doctor` show a `Link` line too: `unlinked`, `connecting`, `online`, `offline (retry in Ns)`, `revoked` or `disabled`.
+- `magent link --add-device` pairs another phone or computer with the same host.
+- `magent unlink` asks the relay to revoke this machine and deletes the local link file.
+- `MAGENT_LINK=0` keeps `magent serve` from opening the link without unlinking. `MAGENT_LINK_URL` points `magent link` at a different relay, and `MAGENT_LINK_APP_URL` names the only app address a pairing link may open: set both for a relay of your own.
+
+`~/.magent/link.json` holds this host's token and private keys. It is written owner-only; never copy, commit or share it. If it is ever damaged or the host is revoked, run `magent unlink`, then `magent link`.
+
+To try a preview build of the link against a trial relay, step by step, see [docs/link-trial.md](docs/link-trial.md).
+
 ## Nodes
 
 ### Three commands
@@ -302,10 +325,10 @@ A `node-map.json` magent cannot read, torn or with one malformed entry, pauses t
 - **`.env` goes first.** A clone never contains gitignored files. `magent node push <project>` hands them off by hand: names print masked as `NAME  ******** (n chars)`, and the values go to a private temp file you paste into a personal environment's variables at claude.ai/code. A line that could be part of a multi-line value is withheld and counted as `(N line(s) not shown)`; a file that cannot be read shows as `<path>  (could not be read)`. The create waits until the current files have been handed off.
 - **Your account.** `--cloud` needs a claude.ai login (`/login`; a `claude setup-token` token does not authorize it). It is unavailable on Bedrock, Vertex and third-party providers, and when your organization's `allow_remote_sessions` policy is off. Pick your environment once with `/remote-env`. `magent doctor` checks the parts this PC can see: that `claude` has `--cloud`, the config problems a create would be refused for (tool, `cloudTask`, pane command, a project left out by a shared session name), and a cloud project `--go` would skip for lack of `settings.psmux`.
 - **Coming home.** `magent node recall <project> --local` prints `cd`, `git pull` and `claude --teleport <id>`. Teleport needs the same repository (not a fork), the branch pushed and the same account, and offers to stash a dirty tree.
-- **Refused, with a reason.** Alt+V and the phone upload page refuse a cloud pane, because the image would land on this PC. `send` and `model` refuse it, because the pane is a viewer: use `claude -p "<msg>" --cloud <session-id>`. `attach --no-mux` refuses it, because it would start a second session.
+- **Refused, with a reason.** Alt+V and the phone upload page refuse a cloud pane, because the image would land on this PC. `send`, `model`, `choose` and `interrupt` refuse it (exit 2), and so do the `/api/v1` send, choose, interrupt, model and upload routes (`409 conflict`, reason `cloud`), because the pane is a viewer: use `claude -p "<msg>" --cloud <session-id>`. `attach --no-mux` refuses it, because it would start a second session.
 - **One pane per name.** If a cloud project and a local project end up with the same session name, only the first enabled one in your config starts. `magent status` and `magent doctor` name the one left out.
 - **What the surfaces can and cannot tell.** magent cannot list cloud sessions and keeps no record of what it typed. A live cloud pane sitting at a bare shell therefore reads "cloud, start unconfirmed" in `status`, never idle or healthy: it may never have been typed into, or the command may have run, handed off and returned to the shell. After psmux itself crashes, look at claude.ai/code before `magent up`: magent cannot see that the cloud session is still running, so the next create starts a NEW one.
-- **JSON.** The additions are all optional keys. `sessions --json` carries `node` on every row (`"cloud"` for a cloud pane) and the state `"cloud"` for a pane magent does not read. `status --json` puts `node: "cloud"` on a cloud row of `psmux_sessions`, and carries top-level `shadowed_cloud` / `shadowed_local` lists (`[{session, path, why}]`) when a project was left out. `up --json` carries `node` on every `projects[]` entry (`"cloud"` or `null`); its `up` and `down` result entries carry `node: "cloud"` on cloud rows, and a `note` on an up entry for a live local pane that shares a cloud pane's name; `down` entries keep their existing `reason`.
+- **JSON.** The additions are all optional keys. `sessions --json` carries `node` on every row (`"cloud"` for a cloud pane) and the state `"cloud"` for a pane magent does not read; `/api/v1/sessions` rows say `node: "cloud"` and `pane_state: "cloud"`. `status --json` puts `node: "cloud"` on a cloud row of `psmux_sessions`, and carries top-level `shadowed_cloud` / `shadowed_local` lists (`[{session, path, why}]`) when a project was left out. `up --json` carries `node` on every `projects[]` entry (`"cloud"` or `null`); its `up` and `down` result entries carry `node: "cloud"` on cloud rows, and a `note` on an up entry for a live local pane that shares a cloud pane's name; `down` entries keep their existing `reason`.
 
 A cloud session cannot reach MCP servers that run on this PC.
 
@@ -388,21 +411,33 @@ A fleet grows, and most launches want four of its fourteen windows. So `magent -
 
 ```
   Launch which projects?
-  ----------------------------------------
-
+  filter: _
   work
-  >  1  [x] api-gateway
-     2  [x] web-app
-     3  [ ] admin-console
-
+  > [x] api-gateway
+    [x] web-app
+    [ ] admin-console
   other
-     4  [x] scratch
-
-  3 of 4 selected
-  space toggle   a all   n none   g section   up/down move   enter launch   q cancel
+    [x] scratch
+  v 51 more
+  3 of 59 selected - type to filter
+  space toggle  enter launch  ctrl+a all  tab next group  esc cancel
 ```
 
-Up/Down (or `j`/`k`) move, **Space** toggles the row, **`a`**/**`n`** check or clear everything, **`g`** toggles the whole section the cursor is in, digits **1-9** toggle that numbered row, **Enter** launches the checked set, and **`q`**/Esc walks away with `Nothing launched.` (as does Enter with nothing checked). Projects are grouped by their `group` field; ungrouped ones sit last under `other`.
+**Type to filter.** Every printable key (letters, digits, `-` `_` `.`) goes into the `filter:` line and narrows the list with the same ranking the menu uses (prefix, then word start, then substring, then in-order letters; ties keep config order). While a filter is active the section headings are dropped and each row shows its section instead. **Backspace** edits; **Esc** clears the filter (on an empty filter it walks away with `Nothing launched.`). Your checks survive every filter change — they belong to the project, not the row. The first character you type also clears the untouched "everything checked" default, so typing a name and pressing Enter launches just that project.
+
+| Key | Does |
+| --- | --- |
+| **Space** | Toggle the highlighted row |
+| **Enter** | Launch the checked set — or, if nothing is checked, just the highlighted project (the footer says which) |
+| **Ctrl+A** | Check every *visible* row; press again to clear them |
+| **Tab** / **Shift+Tab** | Jump to the next / previous section's first row |
+| **Up** / **Down**, **PgUp** / **PgDn**, **Home** / **End** | Move |
+| **Esc** | Clear the filter; on an empty one, cancel |
+| **Ctrl+C** | Cancel |
+
+The list always fits the terminal: the title, filter and footer stay pinned, the cursor row stays on screen, and `^ N more` / `v N more` say how many rows are scrolled out of view. Projects are grouped by their `group` field; ungrouped ones sit last under `other`.
+
+The session picker (`magent sessions`, and the menu's session list) and the menu itself scroll the same way: a list taller than the terminal keeps the highlighted row on screen with `^ N more` / `v N more` counters, **PgUp** / **PgDn** / **Home** / **End** move by page or to the ends, and **Tab** / **Shift+Tab** jump between the list's sections. Type to filter works there as it always has; a list that fits looks exactly as before.
 
 Off a terminal — a script, cron, CI, anything piped — there is **no prompt at all** and every enabled project launches, exactly as before. `--all` (`-a`) is the same escape hatch when you *are* on a terminal. `-g <group>` narrows the checklist to that group, and `--retile-all` never asks, since it launches nothing.
 
@@ -566,7 +601,7 @@ Start from the committed sample, [`magent.config.example.json`](magent.config.ex
 }
 ```
 
-Configs are versioned (`"version": 1`). A config without a current version still loads but prints a warning until you run `magent config migrate` — loading never rewrites your file; `migrate` is the only writer (it also persists auto-assigned project colors; those are derived deterministically from each project's title/path, so they stay the same every run even before you migrate).
+Configs are versioned (`"version": 1`). A config on an older schema is migrated automatically the next time you run any magent command (other than `magent config ...`): magent says so on stderr and keeps the file exactly as it was in `~/.magent/backups/premigrate-<hash>-v<old>-<time>.json`, a copy the newest-20 backup rotation never deletes, so an older magent can still be pointed at it. `magent config migrate` does the same on demand. The migration also persists auto-assigned project colors; those are derived deterministically from each project's title/path, so they stay the same every run either way. If the migration cannot run (another magent holds the config, or the migrated file would not load), the file is left alone and the old warning to run `magent config migrate` stays.
 
 ### Project fields
 
@@ -680,9 +715,16 @@ A bare `pytest` collects **all** tiers, including tests that enumerate real moni
 | Terminal | Windows Terminal | kitty/iTerm/Terminal.app | kitty/alacritty/gnome-terminal |
 | DPI awareness | Per-Monitor V2 | Native Retina | xrandr DPI |
 
+## Community
+
+Questions, bug reports, feature ideas, or a setup to show off? Join the
+[mAgent Discord](https://discord.gg/P8g3pzBjDx). `magent doctor` and
+`magent --help` point there too.
+
 ## Contributing
 
-Questions and feedback are welcome via [magent.now](https://magent.now).
+Questions and feedback are welcome in the [mAgent Discord](https://discord.gg/P8g3pzBjDx)
+or via [magent.now](https://magent.now).
 
 ## License
 

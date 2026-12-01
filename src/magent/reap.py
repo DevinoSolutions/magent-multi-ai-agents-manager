@@ -387,7 +387,7 @@ def _signals_for(
     # R7: magent's record, read RAW (decide does the recency/state checks). A
     # record file that cannot be used reads UNREADABLE, never absent.
     record, record_unreadable = (
-        agent_state.read_record(a_cwd) if agent else (None, False)
+        agent_state.read_record(a_cwd, name) if agent else (None, False)
     )
 
     # R8: transcript freshness (only meaningful once an agent is picked).
@@ -873,7 +873,7 @@ def _park(
     *,
     tools: Mapping[str, AgentTool],
     psmux_bin: str | None = None,
-    writer: Callable[[str, str, str], object] = agent_state.write_state,
+    writer: Callable[[str, str, str, str], object] = agent_state.write_state,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], object] = time.sleep,
 ) -> ParkResult:
@@ -916,7 +916,7 @@ def _park(
         )
 
     try:
-        writer(sig.cwd, agent_state.PARKED, sig.session_id)
+        writer(sig.cwd, agent_state.PARKED, sig.session_id, name)
     except OSError as exc:
         _log().warning("reap: parked %s but could not write its record: %s", name, exc)
     _log().info(

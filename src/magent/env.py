@@ -178,6 +178,41 @@ class MagentEnv(BaseSettings):
     # that FAILS to validate turns reaping OFF, not on (reap.env_enabled):
     # the one supervisor whose verb is destructive fails closed.
     idle_reap: bool = True
+    # Should `magent serve` run the event poller behind /api/v1/events?
+    # (default: 1 / on.) The poller only works while a client listens (an SSE
+    # stream, a long-poll waiter); it reads the agent-state store every second
+    # and captures each live pane every fifth. Set to 0 to keep serve from
+    # ever polling: the stream then carries only `hello`, heartbeats and the
+    # upload/project events serve publishes itself. Like the supervisors
+    # above, 0 is also a TEST-ISOLATION law -- a test that starts a real serve
+    # must not have it capturing the developer's live panes -- so
+    # tests/conftest.py pins it to 0 for every tier.
+    events: bool = True
+    # Should `magent serve` run the magent link thread? (default: 1 / on.) The
+    # thread is idle until `magent link` has paired this machine with the relay
+    # (~/.magent/link.json exists); then it holds one outbound SSE stream to the
+    # relay and runs the encrypted, device-signed commands it receives through
+    # the same api.handle the local /api/v1 uses. Set to 0 to keep a linked
+    # machine offline without unlinking it.
+    #
+    # Another member of the test-isolation law (hotkey_supervisor /
+    # upload_supervisor / attention_supervisor / psmux_boost / node_sync /
+    # idle_reap / events): on a developer box that is linked, a test that
+    # starts a real serve would otherwise dial the real relay with the
+    # developer's own host token. tests/conftest.py pins it to 0 for every
+    # tier; the link tests drive the runner in process against a fake relay.
+    link: bool = True
+    # Where `magent link` pairs (default: https://api.magent.now). The relay URL
+    # is saved into ~/.magent/link.json at pairing time, so changing this later
+    # does not move an already-linked machine; unlink and link again for that.
+    # tests/conftest.py pins it to a dead loopback (http://127.0.0.1:9) so no
+    # test can reach the real relay by omission.
+    link_url: HttpUrl = HttpUrl("https://api.magent.now")
+    # The app the pairing QR opens (default: https://app.magent.now). The QR's
+    # fragment carries the pairing secret, so `magent link` refuses a relay
+    # reply whose appUrl is not this origin: a relay cannot aim the QR at a
+    # page of its own choosing.
+    link_app_url: HttpUrl = HttpUrl("https://app.magent.now")
 
     @model_validator(mode="after")
     def _no_unknown_magent_vars(self) -> MagentEnv:
@@ -458,7 +493,9 @@ def spawn_child_env() -> dict[str, str]:
     nesting markers, the agent-harness session markers, and the presentation
     overrides. Every spawn that can end up hosting an agent routes through here
     -- psmux ``new-session`` (via ``psmux.child_env``), the launch-path terminal
-    spawns, and the IDE launches -- so the list lives in exactly one place.
+    spawns, the IDE launches, and every node ssh call (``remote_mux.run``,
+    whose client forwards ``NO_COLOR`` under Debian's default ``SendEnv``) --
+    so the list lives in exactly one place.
 
     On the psmux/tmux half: magent's sessions are SIBLINGS by construction --
     one session per socket, never a session inside a session -- but a magent
@@ -574,6 +611,41 @@ def attach_client_env() -> dict[str, str] | None:
         for key, value in os.environ.items()
         if key.upper() not in _PRESENTATION_VARS
     }
+
+
+# psmux's own switch for mouse reporting on its SSH input route (its
+# FORCE_MOUSE_ENV, src/ssh_input.rs): "0" pins it off, "1" forces it on, unset
+# keeps psmux's Windows-build check. It starts with the PSMUX nesting-marker
+# prefix, so ``spawn_child_env`` strips it: an attach that ever moves onto that
+# seam loses this fix silently. ``in_terminal_attach_env`` therefore builds
+# from the plain environment (pinned by test_env_schema.py).
+PSMUX_FORCE_MOUSE = "PSMUX_FORCE_MOUSE"
+
+
+def in_terminal_attach_env() -> dict[str, str] | None:
+    """The environment for a psmux attach client that runs IN this terminal.
+
+    The session picker (``magent`` -> pick a session) hands its own terminal to
+    ``psmux attach``. When that terminal is an incoming SSH login, the client
+    reads its keys on psmux's SSH input route, which turns on any-motion mouse
+    tracking (DECSET 1003) and then waits only 50 ms after an ``ESC`` for the
+    rest of a sequence. Over a real network an SGR mouse report regularly
+    arrives split across that window: psmux forwards a bare Escape (which
+    interrupts a running agent turn) and types the tail -- ``5;73;39M`` -- into
+    the pane as text, once per mouse movement. Measured 2026-11-28 against
+    psmux 3.3.8; master keeps the same 50 ms ceiling and lowers the default.
+
+    So an SSH login gets ``PSMUX_FORCE_MOUSE=0``: no mouse reporting over SSH,
+    the keyboard untouched, and local windows (not an SSH login) unchanged.
+    A value the human already exported wins, ``1`` included, so mouse over
+    SSH stays one ``export`` away for whoever wants it with the risk.
+
+    ``None`` means "spawn with the plain inherited environment", the same
+    contract as ``attach_client_env``.
+    """
+    if not is_ssh_login() or os.environ.get(PSMUX_FORCE_MOUSE):
+        return None
+    return {**os.environ, PSMUX_FORCE_MOUSE: "0"}
 
 
 # Git's repo-LOCATING variables: exactly what `git rev-parse --local-env-vars`

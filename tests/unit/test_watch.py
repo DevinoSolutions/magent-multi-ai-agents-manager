@@ -160,5 +160,6 @@ class TestConfigStaleness:
 
         assert result.exit_code == 0, result.output
         # 'idle' (aged) rather than 'working' proves watch's engine used config.
-        assert "idle" in result.output
-        assert "working" not in result.output
+        # stdout only: the tmp path is in a stderr line and contains "working".
+        assert "idle" in result.stdout
+        assert "working" not in result.stdout

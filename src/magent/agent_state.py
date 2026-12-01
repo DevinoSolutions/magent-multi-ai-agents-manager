@@ -74,29 +74,71 @@ def _path_for(cwd: str) -> Path:
     return STATE_DIR / f"{_key(cwd)}.json"
 
 
-def write_state(cwd: str, state: str, session_id: str | None = None) -> None:
+# Records keyed by the multiplexer session they were written from live one
+# level down, so every reader of the cwd store (`read_store(STATE_DIR)`, an
+# older magent, a node mirror) sees exactly the files it always did.
+SESSIONS_SUBDIR = "sessions"
+
+
+def session_dir() -> Path:
+    """Where the session-keyed records live. Resolved from ``STATE_DIR`` at
+    call time, so a redirected store moves both halves together."""
+    return STATE_DIR / SESSIONS_SUBDIR
+
+
+def _session_path(session: str) -> Path:
+    # The name is hashed as given: one multiplexer session is one name.
+    key = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
+    return session_dir() / f"{key}.json"
+
+
+def _write_record(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    # Write-then-rename so a concurrent reader never sees a half-written file.
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_state(
+    cwd: str,
+    state: str,
+    session_id: str | None = None,
+    session: str | None = None,
+) -> None:
+    """Record ``state`` for the agent working in ``cwd``.
+
+    ``session`` is the multiplexer session the writer runs in, when it knows
+    one. A directory is not an identity: several sessions can share one, and
+    an agent that moves into a worktree reports another. So a writer that
+    knows its session ALSO writes a session-keyed record (the cwd record's
+    keys plus ``session``), and the readers that list sessions prefer it. The
+    cwd record is written either way, unchanged, for every reader that has
+    only a directory to go on."""
     if state not in _VALID or not cwd:
         return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = _path_for(cwd).with_suffix(".tmp")
-    payload = json.dumps(
-        {
-            "state": state,
-            "ts": time.time(),
-            "cwd": _norm(cwd),
-            "session_id": session_id,
-        }
-    )
-    # Write-then-rename so a concurrent reader never sees a half-written file.
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, _path_for(cwd))
+    payload: dict[str, object] = {
+        "state": state,
+        "ts": time.time(),
+        "cwd": _norm(cwd),
+        "session_id": session_id,
+    }
+    # The session's record FIRST, and readers take the folder store first
+    # (``AttentionEngine.poll``): whichever way a read interleaves with this
+    # write, it never sees a folder record newer than the session's own.
+    if session:
+        _write_record(_session_path(session), {**payload, "session": session})
+    _write_record(_path_for(cwd), payload)
 
 
-def clear_state(cwd: str) -> None:
+def clear_state(cwd: str, session: str | None = None) -> None:
     if not cwd:
         return
     with contextlib.suppress(OSError):
         _path_for(cwd).unlink()
+    if session:
+        with contextlib.suppress(OSError):
+            _session_path(session).unlink()
 
 
 def sweep_stale(ttl: float = STATE_TTL_S, now: float | None = None) -> int:
@@ -113,6 +155,8 @@ def sweep_stale(ttl: float = STATE_TTL_S, now: float | None = None) -> int:
         paths = sorted(STATE_DIR.glob("*.json"))
     except OSError:
         return 0
+    with contextlib.suppress(OSError):
+        paths += sorted(session_dir().glob("*.json"))
     for p in paths:
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -125,7 +169,7 @@ def sweep_stale(ttl: float = STATE_TTL_S, now: float | None = None) -> int:
         if (ref - ts_num) <= ttl:
             continue
         cwd = d.get("cwd")
-        if isinstance(cwd, str) and cwd:
+        if isinstance(cwd, str) and cwd and p.parent == STATE_DIR:
             clear_state(cwd)  # the store's own reclaimer — now with a prod caller
         else:
             with contextlib.suppress(OSError):
@@ -147,15 +191,28 @@ def maybe_sweep_stale(ttl: float = STATE_TTL_S) -> None:
     sweep_stale(ttl=ttl)
 
 
-def read_record(cwd: str) -> tuple[dict[str, object] | None, bool]:
+def read_record(
+    cwd: str, session: str | None = None
+) -> tuple[dict[str, object] | None, bool]:
     """The raw record for a cwd as ``(record, unreadable)``. Never raises.
+
+    With ``session``, that session's own record answers when there is one
+    (readable or not); the cwd record is the fallback for a session whose
+    writer has not named it yet.
 
     ``(None, False)`` is ABSENT: there is no record file. ``(None, True)`` is
     UNREADABLE: a file is there but cannot be used -- not readable, not UTF-8
     JSON, not an object, or nested too deeply (``json_depth.MAX_JSON_DEPTH``,
     with ``json.loads``' RecursionError as the backstop). Unknown is not absent: a
     caller that acts on a record (the idle reaper) must refuse on it."""
-    p = _path_for(cwd)
+    if session:
+        found = _read_path(_session_path(session))
+        if found != (None, False):
+            return found
+    return _read_path(_path_for(cwd))
+
+
+def _read_path(p: Path) -> tuple[dict[str, object] | None, bool]:
     try:
         text = p.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -173,10 +230,12 @@ def read_record(cwd: str) -> tuple[dict[str, object] | None, bool]:
     return d, False
 
 
-def state_for(cwd: str, max_age: float | None = None) -> dict[str, object] | None:
-    """Return the state record for a cwd, or None if absent, unusable (see
-    ``read_record``) or expired."""
-    d = read_record(cwd)[0]
+def state_for(
+    cwd: str, max_age: float | None = None, session: str | None = None
+) -> dict[str, object] | None:
+    """Return the state record for a cwd (``session``'s own record first, see
+    ``read_record``), or None if absent, unusable or expired."""
+    d = read_record(cwd, session)[0]
     if d is None:
         return None
     ts = d.get("ts", 0)
@@ -283,3 +342,21 @@ def all_states() -> list[dict[str, object]]:
     ``maybe_sweep_stale``)."""
     maybe_sweep_stale()
     return read_store(STATE_DIR)
+
+
+def all_session_states() -> list[dict[str, object]]:
+    """Every readable session-keyed record (each carries ``session``), read
+    as tolerantly as ``all_states``. No session has written one: empty."""
+    return read_store(session_dir())
+
+
+def session_owners(records: list[dict[str, object]]) -> dict[str, str]:
+    """``{agent session id: multiplexer session}`` over session-keyed
+    ``records``: which session each agent has been writing from. A folder
+    record carrying one of these ids is that session's, nobody else's."""
+    out: dict[str, str] = {}
+    for rec in records:
+        sid, session = rec.get("session_id"), rec.get("session")
+        if isinstance(sid, str) and sid and isinstance(session, str) and session:
+            out[sid] = session
+    return out

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from magent import cli, launch, node_auth, nodes, psmux
+from magent import api, cli, control, events, fleetview, fsutil, launch, nodes, psmux
 from magent.config import SCHEMA_VERSION, ConfigError, load_config
 from magent.launch import RunOpts
 from magent.lockfile import LockHeld, persistent_lock
@@ -1431,7 +1431,7 @@ class TestTheManualHandOff:
 
 @pytest.fixture
 def win_seam(monkeypatch) -> SimpleNamespace:
-    """The ONE seam under the Windows branch: node_auth's create-with-a-private-
+    """The ONE seam under the Windows branch: fsutil's create-with-a-private-
     DACL and its read-the-DACL-back, replaced with fakes that run on any OS. No
     test runs a real ACL call here (``test_the_real_file_...`` below is the one
     win32-only read-back, on a tmp file)."""
@@ -1461,8 +1461,8 @@ def win_seam(monkeypatch) -> SimpleNamespace:
         seam.sizes_at_check.append(os.path.getsize(path))
         return seam.private
 
-    monkeypatch.setattr(node_auth, "_win_create_private", create)
-    monkeypatch.setattr(node_auth, "_win_dacl_is_private", verify)
+    monkeypatch.setattr(fsutil, "_win_create_private", create)
+    monkeypatch.setattr(fsutil, "_win_dacl_is_private", verify)
     return seam
 
 
@@ -1500,7 +1500,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     def test_the_windows_file_is_made_private_at_creation_and_checked_empty(
         self, private_tmp, win_seam
     ):
-        fd, path = node_auth._create_private_temp_win("t-", ".env")
+        fd, path = fsutil._create_private_temp_win("t-", ".env")
         os.close(fd)
         assert path.parent == private_tmp
         assert path.name.startswith("t-") and path.suffix == ".env"
@@ -1512,7 +1512,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     ):
         win_seam.private = False
         with pytest.raises(nodes.HandoffNotPrivate) as err:
-            node_auth._create_private_temp_win("t-", ".env")
+            fsutil._create_private_temp_win("t-", ".env")
         assert err.value.reason == "not-private"
         assert isinstance(err.value, OSError)
         assert list(private_tmp.iterdir()) == []
@@ -1524,7 +1524,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
             13, "Access is denied", str(private_tmp / "secret-place")
         )
         with pytest.raises(nodes.HandoffNotPrivate) as err:
-            node_auth._create_private_temp_win("t-", ".env")
+            fsutil._create_private_temp_win("t-", ".env")
         assert err.value.reason == "PermissionError"
         assert "denied" not in str(err.value)
         assert "secret-place" not in str(err.value)
@@ -1534,7 +1534,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
 
     def test_a_taken_name_is_retried_under_a_new_one(self, private_tmp, win_seam):
         win_seam.collide = 2
-        fd, _ = node_auth._create_private_temp_win("t-", ".env")
+        fd, _ = fsutil._create_private_temp_win("t-", ".env")
         os.close(fd)
         assert win_seam.events == ["create", "create", "create", "verify"]
         assert len({p.name for p in win_seam.attempts}) == 3
@@ -1542,14 +1542,14 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     def test_eight_taken_names_in_a_row_are_a_refusal(self, private_tmp, win_seam):
         win_seam.collide = 99
         with pytest.raises(nodes.HandoffNotPrivate) as err:
-            node_auth._create_private_temp_win("t-", ".env")
+            fsutil._create_private_temp_win("t-", ".env")
         assert err.value.reason == "FileExistsError"
         assert win_seam.events == ["create"] * 8
 
     def test_nothing_is_written_when_no_private_file_can_be_had(
         self, private_tmp, win_seam, monkeypatch
     ):
-        monkeypatch.setattr(nodes, "_open_private", node_auth._create_private_temp_win)
+        monkeypatch.setattr(nodes, "_open_private", fsutil._create_private_temp_win)
         win_seam.private = False
         monkeypatch.setattr(
             os,
@@ -1563,7 +1563,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     def test_the_secret_goes_in_only_after_the_check(
         self, private_tmp, win_seam, monkeypatch
     ):
-        monkeypatch.setattr(nodes, "_open_private", node_auth._create_private_temp_win)
+        monkeypatch.setattr(nodes, "_open_private", fsutil._create_private_temp_win)
         path = nodes.write_private_temp("API_TOKEN=hunter2-secret\n", prefix="t-")
         assert path.read_bytes() == b"API_TOKEN=hunter2-secret\n"
         assert win_seam.events == ["create", "verify"]
@@ -1579,9 +1579,9 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
 
             return _make
 
-        monkeypatch.setattr(node_auth, "_create_private_temp_win", fake("win"))
-        monkeypatch.setattr(node_auth, "_create_private_temp_posix", fake("posix"))
-        node_auth.create_private_temp("t-", ".env")
+        monkeypatch.setattr(fsutil, "_create_private_temp_win", fake("win"))
+        monkeypatch.setattr(fsutil, "_create_private_temp_posix", fake("posix"))
+        fsutil.create_private_temp("t-", ".env")
         assert taken == ["win" if sys.platform == "win32" else "posix"]
 
     def test_the_hand_off_asks_node_auth_for_its_file(self, monkeypatch):
@@ -1589,9 +1589,9 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
 
         def fake(prefix, suffix):
             asked.append((prefix, suffix))
-            raise node_auth.PrivateFileRefused("not-private")
+            raise fsutil.PrivateFileRefused("not-private")
 
-        monkeypatch.setattr(node_auth, "create_private_temp", fake)
+        monkeypatch.setattr(fsutil, "create_private_temp", fake)
         with pytest.raises(nodes.HandoffNotPrivate):
             nodes.write_private_temp("x", prefix="t-", suffix=".env")
         assert asked == [("t-", ".env")]
@@ -1599,7 +1599,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     def test_posix_chmods_to_0600_and_reads_the_mode_back_before_any_write(
         self, private_tmp, posix_seam
     ):
-        fd, path = node_auth._create_private_temp_posix("t-", ".env")
+        fd, path = fsutil._create_private_temp_posix("t-", ".env")
         os.close(fd)
         assert posix_seam.calls == [0o600]
         assert path.parent == private_tmp and os.path.getsize(path) == 0
@@ -1610,7 +1610,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     ):
         posix_seam.mode = mode
         with pytest.raises(nodes.HandoffNotPrivate) as err:
-            node_auth._create_private_temp_posix("t-", ".env")
+            fsutil._create_private_temp_posix("t-", ".env")
         assert err.value.reason == "not-private"
         assert list(private_tmp.iterdir()) == []
 
@@ -1619,7 +1619,7 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     ):
         posix_seam.chmod_error = PermissionError(1, "denied", "/secret-place/x")
         with pytest.raises(nodes.HandoffNotPrivate) as err:
-            node_auth._create_private_temp_posix("t-", ".env")
+            fsutil._create_private_temp_posix("t-", ".env")
         assert err.value.reason == "PermissionError"
         assert "denied" not in str(err.value)
         assert "secret-place" not in str(err.value)
@@ -1631,16 +1631,16 @@ class TestTheHandOffFileIsPrivateBeforeAByteIsWritten:
     ):
         posix_seam.chmod_error = KeyboardInterrupt()
         with pytest.raises(KeyboardInterrupt):
-            node_auth._create_private_temp_posix("t-", ".env")
+            fsutil._create_private_temp_posix("t-", ".env")
         assert list(private_tmp.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform != "win32", reason="DACLs are a Windows thing")
     def test_the_real_file_carries_this_users_dacl_alone(self, private_tmp):
         path = nodes.write_private_temp("API_TOKEN=hunter2-secret\n", prefix="t-")
         assert path.read_bytes() == b"API_TOKEN=hunter2-secret\n"
-        assert node_auth._win_dacl_is_private(path)
+        assert fsutil._win_dacl_is_private(path)
         # The directory kept its own (inheriting) ACL: the file's is its own doing.
-        assert node_auth._win_dacl(path) != node_auth._win_dacl(private_tmp)
+        assert fsutil._win_dacl(path) != fsutil._win_dacl(private_tmp)
 
 
 def _age(path, seconds: float) -> None:
@@ -4880,7 +4880,7 @@ def _hermetic_fleet(monkeypatch, *, live: bool = True) -> list[str]:
     monkeypatch.setattr("magent.psmux.find_psmux", lambda: "psmux")
     monkeypatch.setattr(
         "magent.psmux.live_sessions",
-        lambda names, psmux=None: list(names) if live else [],
+        lambda names, psmux=None, **kw: list(names) if live else [],
     )
     monkeypatch.setattr(
         "magent.fleet.paste_and_enter",
@@ -5141,6 +5141,157 @@ class TestTheSurfacesTellCloudApart:
         assert status_mod._cloud_panes(cloud_cfg, up) == {"api", "docs"}
 
 
+class TestEveryDriveVerbRefusesACloudPane:
+    """``choose``, ``interrupt`` and the ``/api/v1`` verbs arrived after the
+    cloud pane: each refuses it exactly as ``send``/``model`` do, through the
+    one ``control.cloud_conflict`` (``conflict``, reason ``cloud``, exit 2),
+    and not one key reaches the pane."""
+
+    @pytest.fixture
+    def keys(self, monkeypatch) -> list[object]:
+        pressed: list[object] = []
+        monkeypatch.setattr(
+            "magent.psmux.send_keys", lambda *a, **k: pressed.append(a) or True
+        )
+        monkeypatch.setattr(
+            "magent.psmux.send_key", lambda *a, **k: pressed.append(a) or True
+        )
+        return pressed
+
+    @pytest.mark.parametrize(
+        ("argv", "verb"),
+        [(["choose", "api", "1"], "choose"), (["interrupt", "api"], "interrupt")],
+    )
+    def test_the_cli_refuses_a_cloud_pane(
+        self, runner, monkeypatch, tmp_config, tmp_path, keys, argv, verb
+    ):
+        typed = _hermetic_fleet(monkeypatch)
+        result = runner.invoke(
+            cli.main, ["--config", _cloud_cfg(tmp_config, tmp_path), *argv]
+        )
+        assert result.exit_code == 2
+        assert "cloud session" in result.stderr
+        assert f"magent {verb}" in result.stderr
+        assert (typed, keys) == ([], [])
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["send", "api", "hi"],
+            ["model", "api", "opus"],
+            ["choose", "api", "1"],
+            ["interrupt", "api"],
+        ],
+    )
+    def test_json_prints_the_routes_own_conflict(
+        self, runner, monkeypatch, tmp_config, tmp_path, keys, argv
+    ):
+        typed = _hermetic_fleet(monkeypatch)
+        result = runner.invoke(
+            cli.main,
+            ["--config", _cloud_cfg(tmp_config, tmp_path), *argv, "--json"],
+        )
+        assert result.exit_code == 2
+        body = json.loads(result.stdout)
+        assert body["ok"] is False
+        assert body["error"]["code"] == "conflict"
+        assert body["error"]["details"] == {"reason": "cloud"}
+        assert (typed, keys) == ([], [])
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda cfg: control.send(cfg, "api", "hi"),
+            lambda cfg: control.choose(cfg, "api", 1),
+            lambda cfg: control.interrupt(cfg, "api"),
+            lambda cfg: control.set_model(cfg, "api", "opus", None),
+        ],
+        ids=["send", "choose", "interrupt", "set_model"],
+    )
+    def test_the_control_verbs_refuse_it(
+        self, monkeypatch, tmp_config, tmp_path, keys, call
+    ):
+        typed = _hermetic_fleet(monkeypatch)
+        with pytest.raises(control.ControlError) as caught:
+            call(_cloud_cfg(tmp_config, tmp_path))
+        assert caught.value.code == "conflict"
+        assert caught.value.details == {"reason": "cloud"}
+        assert (typed, keys) == ([], [])
+
+    def test_a_local_twin_that_owns_the_name_is_still_driven(
+        self, monkeypatch, tmp_config, tmp_path, keys
+    ):
+        # First row per id decides: a [local, cloud] pair is a LOCAL pane.
+        (tmp_path / "a" / "api").mkdir(parents=True)
+        (tmp_path / "b" / "api").mkdir(parents=True)
+        cfg = tmp_config(
+            {
+                "version": SCHEMA_VERSION,
+                "projects": [
+                    {"path": str(tmp_path / "a" / "api")},
+                    {
+                        "path": str(tmp_path / "b" / "api"),
+                        "node": "cloud",
+                        "cloudTask": "t",
+                    },
+                ],
+            }
+        )
+        _hermetic_fleet(monkeypatch)
+        monkeypatch.setattr(
+            "magent.fleet.read_state",
+            lambda name, psmux_bin=None: {"state": "busy", "model": "m", "effort": "e"},
+        )
+        result = control.interrupt(cfg, "api")
+        assert result.session == "api"
+        assert len(keys) == 1
+
+    def test_the_api_route_answers_409_conflict(
+        self, monkeypatch, tmp_config, tmp_path, keys
+    ):
+        typed = _hermetic_fleet(monkeypatch)
+        ctx = api.ApiContext(
+            config_path=_cloud_cfg(tmp_config, tmp_path),
+            bus=events.EventBus("deadbeef"),
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            upload_dir=tmp_path / "uploads",
+            upload_max_bytes=1000,
+            request_limit=2000,
+            health=lambda: api.Health("magent-upload", 1, 1, 1.0, 1, 1.0),
+            upload_sessions=lambda: {"api"},
+        )
+        req = api.ApiRequest(
+            method="POST",
+            path="/api/v1/sessions/api/interrupt",
+            query={},
+            headers={
+                "host": "127.0.0.1:1",
+                "x-magent-client": "pytest",
+                "content-type": "application/json",
+            },
+            body=api.Body.of(b"{}"),
+            peer="127.0.0.1",
+            bind="127.0.0.1",
+            port=1,
+        )
+        resp = api.handle(req, ctx)
+        assert resp.status == 409
+        assert resp.body["error"]["code"] == "conflict"
+        assert resp.body["error"]["details"] == {"reason": "cloud"}
+        assert (typed, keys) == ([], [])
+
+    def test_the_v1_session_row_says_cloud(self, monkeypatch, tmp_config, tmp_path):
+        _hermetic_fleet(monkeypatch)
+        reads: list[str] = []
+        monkeypatch.setattr(
+            "magent.fleet.read_state",
+            lambda name, psmux_bin=None: reads.append(name) or {"state": "idle"},
+        )
+        [row] = fleetview.rows(_cloud_cfg(tmp_config, tmp_path), hooks=False)
+        assert (row.node, row.live, row.pane_state) == ("cloud", True, "cloud")
+        assert reads == []
+
+
 class TestModelAllLeavesACloudPaneAloneAndSaysSo:
     """`model --all` drives every live pane, so it is the one fleet command a
     cloud pane could be reached through without ever being named."""
@@ -5207,7 +5358,7 @@ class TestModelAllLeavesACloudPaneAloneAndSaysSo:
         typed = _hermetic_fleet(monkeypatch)
         monkeypatch.setattr(
             "magent.psmux.live_sessions",
-            lambda names, psmux=None: [n for n in names if n != "api"],
+            lambda names, psmux=None, **kw: [n for n in names if n != "api"],
         )
         result = runner.invoke(
             cli.main,
@@ -5260,7 +5411,9 @@ class TestAFleetNameIsJudgedAmongEverythingTheUserCouldMean:
         self, runner, monkeypatch, tmp_config, tmp_path
     ):
         typed = self._typed(monkeypatch)
-        monkeypatch.setattr("magent.psmux.live_sessions", lambda names, psmux=None: [])
+        monkeypatch.setattr(
+            "magent.psmux.live_sessions", lambda names, psmux=None, **kw: []
+        )
         cfg = self._cfg(tmp_config, tmp_path, "api-cloud", "web", cloud="api-cloud")
         result = runner.invoke(cli.main, ["--config", cfg, "send", "cloud", "hello"])
         assert result.exit_code == 2
