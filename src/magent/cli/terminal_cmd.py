@@ -106,9 +106,44 @@ def _echo_icon_status(config_path: str | None) -> None:
         click.echo(
             f"  {style(mark, fg=color, bold=True)} {entry.name:<28} {style(note, dim=True)}"
         )
+    _echo_stub_status()
     click.echo(
         f"  {style('Tab icons need Windows Terminal 1.24+ (relative icon paths in fragments).', dim=True)}"
     )
+
+
+def _echo_stub_status() -> None:
+    """The stubs Windows Terminal keeps in settings.json for magent's profiles:
+    a count, and a warning for any magent could not (or may not) remove."""
+    stubs = wt_profiles.stub_status()
+    if stubs.path is None:
+        return
+    count = len(stubs.names)
+    click.echo(
+        f"  {style(f'{stubs.path}: {count} stub(s) Windows Terminal keeps for these profiles', dim=True)}"
+    )
+    if stubs.leftover:
+        why = stubs.refusal or f"`{ICONS_REPAIR_HINT}` clears them"
+        click.echo(
+            f"  {style('!', fg='yellow', bold=True)} {len(stubs.leftover)} stub(s)"
+            f" for profiles magent no longer has {style(f'-- {why}', dim=True)}"
+        )
+
+
+def _echo_stub_cleanup(cleanup: wt_profiles.StubCleanup) -> None:
+    if cleanup.path is None:
+        return
+    if cleanup.error:
+        click.echo(
+            f"  {style('!', fg='yellow', bold=True)} Left the magent stubs in"
+            f" {cleanup.path}: {cleanup.error}"
+        )
+    elif cleanup.removed:
+        click.echo(
+            f"  {style('Removed', bold=True)} {len(cleanup.removed)} magent stub(s)"
+            f" from {cleanup.path}"
+            f" {style(f'(backup: {cleanup.backup})', dim=True)}"
+        )
 
 
 def _resolve(settings_file: Path | None) -> Path | None:
@@ -277,11 +312,13 @@ def terminal_icons_cmd(ctx: click.Context, remove: bool) -> None:
 
     Each magent tab opens with a hidden Windows Terminal profile named
     `magent: <window>`, whose icon is the project's own logo or a generated
-    badge. They live in a fragment folder magent owns outright
-    (%LOCALAPPDATA%/Microsoft/Windows Terminal/Fragments/magent) and are
-    written when a window is launched -- never into your settings.json.
-    `--remove` deletes that folder; tabs fall back to the default icon until
-    the next launch writes it again (turn that off with
+    badge. magent writes them only into a fragment folder it owns outright
+    (%LOCALAPPDATA%/Microsoft/Windows Terminal/Fragments/magent) when a window
+    is launched. Windows Terminal records a small stub per profile in its
+    settings.json, which magent removes when it drops the profile; and magent
+    bumps that file's timestamp (never its contents) so a running Terminal
+    reloads. `--remove` deletes the folder and the stubs; tabs fall back to
+    the default icon until the next launch writes it again (turn that off with
     `settings.terminalIcons: false` or `MAGENT_WT_ICONS=0`).
     """
     if not _icons_supported():
@@ -294,6 +331,7 @@ def terminal_icons_cmd(ctx: click.Context, remove: bool) -> None:
         return
     if wt_profiles.remove():
         click.echo(f"  {style('Removed', bold=True)} {wt_profiles.fragment_dir()}")
+        _echo_stub_cleanup(wt_profiles.remove_stubs(None))
         click.echo(
             f"  {style('Restart Windows Terminal to drop the profiles.', dim=True)}"
         )
@@ -308,4 +346,9 @@ def terminal_icons_cmd(ctx: click.Context, remove: bool) -> None:
                 f" {style('-- it holds files magent did not write, or another magent is using it.', dim=True)}"
             )
         else:
-            click.echo(f"  {style('Nothing to remove.', dim=True)}")
+            # No fragment, but a stub from an earlier one may still be there.
+            cleanup = wt_profiles.remove_stubs(None)
+            if cleanup.removed or cleanup.error:
+                _echo_stub_cleanup(cleanup)
+            else:
+                click.echo(f"  {style('Nothing to remove.', dim=True)}")

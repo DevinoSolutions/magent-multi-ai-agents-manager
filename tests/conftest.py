@@ -441,8 +441,17 @@ def _no_real_wt_fragment(tmp_path_factory, monkeypatch):
     # folder comes into being only for the few tests that write a fragment.
     root = tmp_path_factory.getbasetemp() / "wt-fragments" / uuid4().hex
     monkeypatch.setattr("magent.wt_profiles.fragments_root", lambda: root)
-    # A lock found held by one test must not mute the next one's syncs.
-    monkeypatch.setattr("magent.wt_profiles._launch.lock_lost", False)
+    # Windows Terminal's settings.json and the "is it running" check are the
+    # other two seams: no test reads, bumps or rewrites the real settings.json
+    # (stub cleanup, reload nudge), and none waits on a real Terminal. Tests
+    # ABOUT those point them at a tmp file and a fake.
+    monkeypatch.setattr("magent.wt_profiles.settings_path", lambda: None)
+    monkeypatch.setattr("magent.wt_profiles.terminal_running", lambda: False)
+    # A lock found held, or a reload that timed out, in one test must not mute
+    # the next one's syncs.
+    from magent import wt_profiles
+
+    monkeypatch.setattr(wt_profiles, "_launch", wt_profiles._LaunchState())
 
 
 @pytest.fixture

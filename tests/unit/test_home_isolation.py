@@ -617,3 +617,16 @@ class TestNoTestTouchesTheRealWtFragmentFolder:
 
     def test_child_processes_inherit_the_kill_switch(self):
         assert os.environ["MAGENT_WT_ICONS"] == "0"
+
+    def test_no_test_reaches_the_real_settings_json_or_terminal(self, monkeypatch):
+        # Stub cleanup rewrites settings.json and the reload nudge bumps its
+        # timestamp and waits on a running Terminal: both seams answer "none"
+        # unless a test about them says otherwise.
+        from magent import wt_profiles
+
+        monkeypatch.setenv("MAGENT_WT_ICONS", "1")
+        monkeypatch.setattr(env, "_cached_env", None)
+        assert wt_profiles.settings_path() is None
+        assert wt_profiles.terminal_running() is False
+        assert wt_profiles.remove_stubs(None).path is None
+        assert wt_profiles.stub_status().path is None

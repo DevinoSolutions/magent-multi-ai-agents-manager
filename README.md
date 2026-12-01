@@ -532,10 +532,27 @@ profile's `>_`. magent now opens each tab with its own hidden profile,
 3. a generated badge: the project's tab colour with its initial on it.
 
 The profiles live in a **fragment** — a folder magent owns outright at
-`%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\magent\` — so your
-`settings.json` is never edited and nothing needs a backup. The fragment is
-written once per launch (`--go`, node windows, `attach`; `up` opens no window
-of its own and writes nothing), merged rather than replaced, and a failure to
+`%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\magent\`. magent writes
+only that folder. Two things touch your `settings.json` all the same:
+
+- Windows Terminal records a small stub per profile in it (under
+  `profiles.list`, with `"source": "magent"`) when it loads the fragment, and
+  never removes one. magent removes the stubs of profiles it drops — the oldest
+  ones past 256, or all of them with `--remove` or `terminalIcons: false` —
+  through the same writer as `magent terminal install` (timestamped backup,
+  atomic). A `settings.json` with comments or trailing commas is never
+  rewritten; `magent terminal icons` then lists the leftovers so you can delete
+  them by hand. Nothing else in the file is touched.
+- A Windows Terminal that is already running does not see a fragment written
+  after it started. When a launch changed the fragment and Terminal is running,
+  magent moves `settings.json`'s timestamp forward (the contents are untouched),
+  which makes Terminal reload, and waits up to 3 seconds for it to record the
+  new profiles. A tab whose profile it has not recorded by then opens without
+  one, on the default icon, as before. With no Terminal running there is
+  nothing to wait for: a fresh Terminal loads the fragment first.
+
+The fragment is written once per launch (`--go`, node windows, `attach`; `up`
+opens no window of its own and writes nothing), merged rather than replaced, and a failure to
 write it only means that tab opens with the default icon, exactly as before.
 If another magent is writing the fragment at that moment, this launch waits a
 second, then leaves the icons alone rather than stall every window. Two windows

@@ -1923,6 +1923,8 @@ is the user's, JSONC and backed up on every write; icons would have made every
 launch a settings edit), and ANSI/OSC title tricks (no icon channel exists).
 A fragment is the one extension point Windows Terminal gives an app for
 exactly this, and a folder magent owns outright needs no round-trip law.
+magent writes only that folder -- but Windows Terminal itself reaches back into
+`settings.json` (the stubs below), so the file is not left exactly as it was.
 
 **The laws, all in `wt_profiles.py`.**
 
@@ -1955,6 +1957,39 @@ exactly this, and a folder magent owns outright needs no round-trip law.
 - *`-p` goes in through `args.extend`.* MD006 wants `--suppressApplicationTitle`
   inside the `wt` literal next to the `"wt"` token; the profile is inserted
   before the `--` that ends `wt`'s own options at all four spawn sites.
+- *A running Terminal is made to reload, and `-p` waits for its word.*
+  Measured on 1.25.3131: a Windows Terminal process that is already running
+  never sees a fragment written after it started, and `wt -w new -p <name>`
+  then opens the DEFAULT profile without a word -- hidden or visible profile
+  alike. Moving `settings.json`'s LastWriteTime (content untouched) makes it
+  reload, after which the names resolve. So `sync` ends in `await_reload`:
+  when a `WindowsTerminal.exe` is running (`terminal_running`, a Toolhelp
+  count) and the fragment changed or a needed profile has no stub yet, it
+  `os.utime`s the file (never opens it for writing) and polls, every
+  `RELOAD_POLL_S` up to `RELOAD_WAIT_S` (3s), for a `"source": "magent"` stub
+  per profile name that spawn needs. A name not confirmed in time goes into
+  `_launch.unloaded`, `profile_for` answers None for it, and the tab opens
+  without `-p` on the default icon; the timeout is remembered for the rest of
+  the launch so N windows cost one wait. No running Terminal = no wait: a cold
+  start reads the fragment before it opens the first tab. The stub is the
+  only signal Windows Terminal gives that it has loaded a profile.
+  Residual: a stub that predates this reload (left by an earlier failed
+  cleanup) counts as loaded although the running Terminal may not have the
+  profile yet; the cleanup below keeps that rare.
+- *The stubs Windows Terminal leaves are magent's to remove.* Loading a
+  fragment makes Windows Terminal write `{"guid", "hidden": true, "name",
+  "source": "<fragment folder>"}` per profile into `profiles.list`, and nothing
+  removes them. After every sync, every `source == "magent"` stub whose name
+  the fragment no longer lists (an eviction past `MAX_PROFILES`, or an earlier
+  run that could not clean up) is removed; `terminal icons --remove` and
+  `terminalIcons: false` remove every `source == "magent"` stub once the
+  fragment is gone. The match is exact on both keys, a stub of any other
+  source and every other key are left as they were, and the write is
+  `wt_keys.remove_fragment_stubs` -- the `terminal install` writer: strict
+  JSON only (a JSONC file is refused, logged, and `terminal icons`/`doctor`
+  name the leftovers), timestamped backup first, atomic replace. Reading the
+  stubs (to confirm a reload, or to count them) tolerates JSONC through
+  `wt_keys.read_settings_lenient`, which no writer uses.
 
 **Icon source, first match wins:** `projects[].icon`; a logo the repo ships
 (27 fixed relative candidates, so a bounded number of stat calls, validated by
@@ -1972,20 +2007,23 @@ unreadable or malformed icon file falls through to the next source.
 
 **Switches.** `settings.terminalIcons` (default on; turning it off makes the
 next `--go` or `attach` remove what magent wrote, under the lock, leaving
-any file that is not magent's and saying so) and `MAGENT_WT_ICONS=0`. The env var is the
-SIXTH test-isolation opt-out and, like the others, is a law and not a
-preference: a fragment is read by the user's real Windows Terminal, which no
-HOME redirect contains. Two layers hold it: `tests/conftest.py` pins it to 0
-for every tier and every fixture that builds an explicit child `env=` carries
-it, and an autouse guard points `wt_profiles.fragments_root` (THE seam; nothing
-else resolves the folder) at a tmp dir. `tests/unit/test_home_isolation.py`
-pins both, each with a case that goes red if the layer is removed.
+any file that is not magent's and saying so, and then every magent stub) and
+`MAGENT_WT_ICONS=0`. The env var is a test-isolation opt-out and, like the
+others, is a law and not a preference: a fragment is read by the user's real
+Windows Terminal, which no HOME redirect contains. Two layers hold it:
+`tests/conftest.py` pins it to 0 for every tier and every fixture that builds
+an explicit child `env=` carries it (`test_child_env_pins.py` fails the gate
+otherwise), and autouse guards replace the three seams --
+`wt_profiles.fragments_root` (the folder), `settings_path` (Windows
+Terminal's settings.json) and `terminal_running` (the process check) -- so no
+test writes a real fragment, rewrites or bumps a real settings.json, or waits
+on a real Terminal. `tests/unit/test_home_isolation.py` pins them.
 
-**Known unknowns, verified live before release.** Whether `wt -p` still
-launches a profile marked `hidden: true` (`HIDE_PROFILES`; flip to False if it
-does not -- the profiles then show in the new-tab menu), and 16 px crispness of
-the generated badge. Relative `icon` paths in fragments resolve against the
-fragment folder from Windows Terminal 1.24; older versions honour only URLs, so
+**Verified live on Windows Terminal 1.25.3131.** `wt -p` opens a
+profile marked `hidden: true`, so `HIDE_PROFILES` stays True; the 48 px badge
+reads fine at 16 px; a running Terminal needs the reload above, and leaves the
+stubs above. Relative `icon` paths in fragments resolve against the fragment
+folder from Windows Terminal 1.24; older versions honour only URLs, so
 `terminal icons` says so.
 
 **Proof.** `tests/unit/test_wt_profiles.py` (fragment merge/prune/atomicity,

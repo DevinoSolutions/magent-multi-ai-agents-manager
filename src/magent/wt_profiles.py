@@ -6,10 +6,27 @@ magent passes no ``-p`` today, so every magent tab wears the default profile's
 ``>_``. The fix that stays inside Windows Terminal's own extension point is a
 JSON *fragment*: WT reads every ``*.json`` under
 ``%LOCALAPPDATA%\\Microsoft\\Windows Terminal\\Fragments\\<app>\\`` and merges its
-``profiles`` into the user's, without anyone editing ``settings.json``. magent
-owns the ``magent`` folder there completely -- one ``magent.json`` plus one icon
-file per project beside it -- and a launch opens each tab with
-``-p "magent: <project>"``.
+``profiles`` into the user's. magent owns the ``magent`` folder there
+completely -- one ``magent.json`` plus one icon file per project beside it --
+and a launch opens each tab with ``-p "magent: <project>"``.
+
+Two things Windows Terminal does with a fragment shape the rest (measured on
+1.25):
+
+  * A RUNNING Terminal never sees a fragment written after it started: ``-p``
+    then silently opens the default profile. It re-reads its fragments when
+    ``settings.json`` changes, so after a sync that changed the fragment (or
+    left a needed profile unloaded) magent bumps that file's modification time
+    -- ``os.utime`` only, the bytes are never touched -- and waits, bounded by
+    ``RELOAD_WAIT_S``, for the stub below to appear. ``-p`` is passed only for
+    a profile the running Terminal has confirmed. With no Terminal running
+    there is nothing to wait for: a cold start loads the fragment first.
+  * Loading a fragment makes Windows Terminal record a stub per profile in
+    ``settings.json`` (``profiles.list``, ``"source": "magent"``), which it
+    never removes. magent removes the stubs of profiles it dropped -- evicted
+    at ``MAX_PROFILES``, or every one on ``remove`` -- through ``wt_keys``'s
+    writer (backup, strict JSON only, atomic). A file with comments is left
+    alone and ``magent terminal icons`` says so.
 
 The icon for a project is, first match wins:
 
@@ -48,9 +65,11 @@ A bare relative ``icon`` in a fragment profile resolves against the fragment's
 own folder from Windows Terminal 1.24; older versions honour only web URLs there.
 
 This module is a leaf: stdlib + ``magent.env`` + ``magent.icons`` + ``magent.log``
-+ ``magent.lockfile`` only, no cli import. ``fragments_root`` is THE seam --
-nothing else resolves the folder -- and ``tests/conftest.py`` points it at a tmp
-dir for every test, so no test can write into a real Fragments folder.
++ ``magent.lockfile`` + ``magent.wt_keys`` (+ ``magent.procs`` in-body) only, no
+cli import. ``fragments_root`` is THE seam for the folder, ``settings_path``
+for Windows Terminal's settings.json and ``terminal_running`` for the process
+check; ``tests/conftest.py`` replaces all three for every test, so no test can
+write into a real Fragments folder or touch a real settings.json.
 """
 
 from __future__ import annotations
@@ -64,10 +83,10 @@ import re
 import stat
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from magent import icons
+from magent import icons, wt_keys
 from magent.lockfile import LockHeld, persistent_lock
 from magent.log import get_logger
 
@@ -75,10 +94,17 @@ APP_NAME = "magent"
 FRAGMENT_FILE = "magent.json"
 PROFILE_PREFIX = "magent: "
 # Keeps the per-project profiles out of Windows Terminal's new-tab menu: they
-# exist only to carry an icon for a tab magent opens itself. Whether `wt -p`
-# still launches a hidden profile is the ONE thing here that needs a live check
-# on a real Windows Terminal; flip this to False if it does not.
+# exist only to carry an icon for a tab magent opens itself. Verified live on
+# Windows Terminal 1.25: `wt -p "<name>"` opens a hidden profile.
 HIDE_PROFILES = True
+# The ``source`` Windows Terminal writes on a stub for one of our profiles: the
+# fragment FOLDER's name.
+STUB_SOURCE = APP_NAME
+TERMINAL_IMAGE = "WindowsTerminal.exe"
+# How long a spawn waits for a running Terminal to load a changed fragment
+# before it gives up on the icon (and passes no ``-p``), and how often it looks.
+RELOAD_WAIT_S = 3.0
+RELOAD_POLL_S = 0.1
 MAX_PROFILES = 256
 MAX_ICON_BYTES = 1_000_000
 BADGE_PX = 48
@@ -150,13 +176,44 @@ _PRUNED_SUFFIXES = frozenset({".png", ".ico", ".tmp"})
 _OWNED_NAMES = frozenset({FRAGMENT_FILE, ICON_CACHE_FILE})
 
 
-# Set when a sync found the lock held; every later sync of the same launch
-# then skips instead of waiting again (``begin_launch`` clears it).
+@dataclass
 class _LaunchState:
-    lock_lost = False
+    """What one launch learned that its later syncs and spawns must honour
+    (``begin_launch`` starts it afresh).
+
+    ``lock_lost``: a sync found the lock held; later syncs skip instead of
+    waiting again. ``reload_lost``: a running Terminal did not load the fragment
+    within ``RELOAD_WAIT_S``; later syncs do not wait again. ``unloaded``:
+    profile names the running Terminal has not confirmed -- ``profile_for``
+    answers None for them, so their tabs open without ``-p``.
+    """
+
+    lock_lost: bool = False
+    reload_lost: bool = False
+    unloaded: set[str] = field(default_factory=set)
 
 
 _launch = _LaunchState()
+
+
+def settings_path() -> Path | None:
+    """Windows Terminal's settings.json, or None when there is none.
+
+    THE seam for that file (``tests/conftest.py`` answers None for every test):
+    the same locator ``magent terminal install`` uses."""
+    return wt_keys.find_settings()
+
+
+def terminal_running() -> bool:
+    """Whether a Windows Terminal process is running now. A process list we
+    could not read counts as "not running": that is how magent behaved before
+    it looked, and a cold start loads the fragment by itself.
+
+    THE seam for the check (``tests/conftest.py`` answers False for every test).
+    """
+    from magent.procs import count_processes  # in-body: a Toolhelp walk
+
+    return (count_processes(TERMINAL_IMAGE) or 0) > 0
 
 
 def fragments_root() -> Path | None:
@@ -196,9 +253,12 @@ def enabled() -> bool:
 
 
 def begin_launch() -> None:
-    """Start a launch with a clean slate: a lock found held by an earlier launch
-    in this process (the interactive menu runs several) must not mute this one."""
+    """Start a launch with a clean slate: a lock found held, or a Terminal that
+    did not reload, during an earlier launch in this process (the interactive
+    menu runs several) must not mute this one."""
     _launch.lock_lost = False
+    _launch.reload_lost = False
+    _launch.unloaded.clear()
 
 
 def profile_name(key: str) -> str:
@@ -280,6 +340,8 @@ class SyncResult:
     changed: bool = False
     error: str | None = None
     skipped: str | None = None
+    # Profile names this sync pushed out of the fragment (``MAX_PROFILES``).
+    dropped: tuple[str, ...] = ()
 
 
 # --- icon sources -------------------------------------------------------------
@@ -567,8 +629,9 @@ def profile_for(key: str) -> str | None:
     """The profile name to open ``key``'s tab with, or None.
 
     None unless the feature is on AND the fragment on disk lists that profile
-    with an icon file that exists -- so ``-p`` never names a profile Windows
-    Terminal cannot see. Never raises.
+    with an icon file that exists AND no running Terminal is still missing it
+    (``_launch.unloaded``, set by ``sync``'s reload wait) -- so ``-p`` never
+    names a profile Windows Terminal cannot see. Never raises.
     """
     if not enabled():
         return None
@@ -576,6 +639,8 @@ def profile_for(key: str) -> str | None:
     if directory is None:
         return None
     name = profile_name(key)
+    if name in _launch.unloaded:
+        return None
     for entry in read_fragment(directory):
         if entry.name == name:
             try:
@@ -649,18 +714,189 @@ def sync(specs: list[IconSpec], *, setting: bool = True) -> SyncResult:
     if directory is None:
         return SyncResult(directory=None, skipped="no LOCALAPPDATA")
     if not setting:
-        return SyncResult(directory=directory, changed=remove(), skipped="disabled")
+        changed = remove()
+        if not directory.is_dir():
+            # The fragment is gone, so every stub Windows Terminal kept for it
+            # is a leftover (a no-op when there are none).
+            remove_stubs(None)
+        return SyncResult(directory=directory, changed=changed, skipped="disabled")
     if _launch.lock_lost:
         return SyncResult(directory=directory, skipped="fragment locked this launch")
     try:
         with persistent_lock(LOCK_NAME, wait_s=LOCK_WAIT_S):
-            return _sync_locked(directory, specs)
+            result = _sync_locked(directory, specs)
     except LockHeld:
         _launch.lock_lost = True
         return SyncResult(directory=directory, error="another magent is updating it")
     except (OSError, ValueError) as exc:
         get_logger("launch").warning("terminal icons: %s", exc)
         return SyncResult(directory=directory, error=str(exc))
+    # Outside the lock: neither step needs the fragment held, and the reload
+    # wait must not keep another magent from syncing. Stubs go first: removing
+    # them rewrites settings.json, which a running Terminal reloads anyway.
+    present = {p.name for p in result.profiles}
+    _drop_stale_stubs(present)
+    needed = [
+        n for n in dict.fromkeys(profile_name(s.key) for s in specs) if n in present
+    ]
+    await_reload(needed, changed=result.changed)
+    return result
+
+
+def _drop_stale_stubs(present: set[str]) -> None:
+    """Remove the stubs of profiles magent dropped: every magent stub whose
+    profile the fragment no longer lists -- the ones this sync evicted
+    (``SyncResult.dropped``) and any an earlier run could not clean up. A stub
+    whose profile is still in the fragment is never touched, and nothing is
+    written when there is no such stub."""
+    path = settings_path()
+    loaded = None if path is None else _loaded_names(path)
+    stale = (loaded or set()) - present
+    if stale:
+        remove_stubs(frozenset(stale))
+
+
+def _bump_mtime(path: Path) -> None:
+    """Make Windows Terminal re-read its settings -- and with them its
+    fragments -- by moving settings.json's modification time forward. Only the
+    timestamp: the bytes are never opened for writing."""
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, max(time.time_ns(), st.st_mtime_ns + 1)))
+
+
+def _loaded_names(path: Path) -> set[str] | None:
+    """The magent profiles a Windows Terminal has recorded in ``path``, or None
+    when the file cannot be read."""
+    doc = wt_keys.read_settings_lenient(path)
+    return None if doc is None else wt_keys.fragment_stub_names(doc, STUB_SOURCE)
+
+
+def await_reload(names: list[str], *, changed: bool) -> None:
+    """Make sure a running Windows Terminal has loaded the profiles ``names``
+    before any tab is opened with them; whatever it has not loaded in time is
+    put in ``_launch.unloaded``, where ``profile_for`` refuses it. Never raises.
+
+    Nothing to do when no Terminal is running (a cold start loads the fragment
+    first, so ``-p`` is safe) or there is no settings.json to watch. Otherwise,
+    when the fragment ``changed`` or a needed profile has no stub yet, the
+    settings file's timestamp is bumped and its stubs polled until every needed
+    name has one or ``RELOAD_WAIT_S`` runs out. A timeout is remembered for the
+    rest of the launch, so N windows cost one wait, not N.
+    """
+    if not names:
+        return
+    _launch.unloaded.difference_update(names)
+    try:
+        if not terminal_running():
+            return
+        path = settings_path()
+        if path is None:
+            return
+        loaded = _loaded_names(path) or set()
+        missing = [n for n in names if n not in loaded]
+        if not changed and not missing:
+            return
+        if missing and _launch.reload_lost:
+            _launch.unloaded.update(missing)
+            return
+        _bump_mtime(path)
+        deadline = time.monotonic() + RELOAD_WAIT_S
+        while missing and time.monotonic() < deadline:
+            time.sleep(RELOAD_POLL_S)
+            loaded = _loaded_names(path) or set()
+            missing = [n for n in missing if n not in loaded]
+    except OSError as exc:
+        get_logger("launch").warning(
+            "terminal icons: could not make Windows Terminal reload: %s", exc
+        )
+        _launch.reload_lost = True
+        _launch.unloaded.update(names)
+        return
+    if missing:
+        get_logger("launch").warning(
+            "terminal icons: Windows Terminal did not load %s within %.0fs; "
+            "those tabs open with the default icon",
+            ", ".join(missing),
+            RELOAD_WAIT_S,
+        )
+        _launch.reload_lost = True
+        _launch.unloaded.update(missing)
+
+
+@dataclass(frozen=True)
+class StubCleanup:
+    """What ``remove_stubs`` did. ``error`` set = the stubs were left alone."""
+
+    path: Path | None
+    removed: tuple[str, ...] = ()
+    backup: Path | None = None
+    error: str | None = None
+
+
+JSONC_REFUSAL = (
+    "settings.json has comments or trailing commas, and magent never rewrites "
+    "such a file; remove the stubs by hand"
+)
+
+
+def remove_stubs(names: frozenset[str] | None) -> StubCleanup:
+    """Remove from settings.json the stubs Windows Terminal kept for magent
+    profiles: exactly those with ``"source": "magent"`` and a name in ``names``
+    -- every magent stub when ``names`` is None. Nothing else in the file is
+    touched. Never raises: a JSONC file or a failed write leaves the stubs
+    where they are, logged, and the answer carries the reason.
+    """
+    path = settings_path()
+    if path is None:
+        return StubCleanup(path=None)
+    try:
+        report = wt_keys.remove_fragment_stubs(path, STUB_SOURCE, names)
+    except wt_keys.SettingsParseError as exc:
+        reason = JSONC_REFUSAL if exc.maybe_jsonc else f"cannot parse it: {exc}"
+        get_logger("launch").warning("terminal icons: %s: %s", path, reason)
+        return StubCleanup(path=path, error=reason)
+    except OSError as exc:
+        get_logger("launch").warning(
+            "terminal icons: could not remove stubs from %s: %s", path, exc
+        )
+        return StubCleanup(path=path, error=str(exc))
+    return StubCleanup(path=path, removed=tuple(report.removed), backup=report.backup)
+
+
+@dataclass(frozen=True)
+class StubStatus:
+    """The magent stubs in settings.json, for ``terminal icons``/``doctor``."""
+
+    path: Path | None
+    names: frozenset[str] = frozenset()
+    # Stubs of profiles the fragment no longer has; ``magent terminal icons
+    # --remove`` clears them unless ``refusal`` says magent will not rewrite
+    # the file.
+    leftover: frozenset[str] = frozenset()
+    refusal: str | None = None
+
+
+def stub_status() -> StubStatus:
+    """Read-only: what settings.json holds for magent. Never raises."""
+    path = settings_path()
+    if path is None:
+        return StubStatus(path=None)
+    names = _loaded_names(path)
+    if names is None:
+        return StubStatus(path=path, refusal="settings.json cannot be read")
+    current = {p.name for p in read_fragment()}
+    leftover = frozenset(names - current)
+    refusal = None
+    if leftover:
+        try:
+            wt_keys.load_settings(path)
+        except wt_keys.SettingsParseError as exc:
+            refusal = JSONC_REFUSAL if exc.maybe_jsonc else str(exc)
+        except OSError as exc:
+            refusal = str(exc)
+    return StubStatus(
+        path=path, names=frozenset(names), leftover=leftover, refusal=refusal
+    )
 
 
 def _apply_spec(
@@ -717,7 +953,9 @@ def _sync_locked(directory: Path, specs: list[IconSpec]) -> SyncResult:
         except (OSError, ValueError) as exc:
             get_logger("launch").warning("terminal icons: %s: %s", spec.key, exc)
     cache.save()
-    profiles = list(entries.values())[-MAX_PROFILES:]
+    ordered = list(entries.values())
+    profiles = ordered[-MAX_PROFILES:]
+    dropped = tuple(p.name for p in ordered[: len(ordered) - len(profiles)])
     text = _manifest_text(profiles).encode("utf-8")
     manifest = directory / FRAGMENT_FILE
     try:
@@ -727,7 +965,12 @@ def _sync_locked(directory: Path, specs: list[IconSpec]) -> SyncResult:
     if changed:
         _atomic_write(manifest, text)
     _prune(directory, {p.icon for p in profiles})
-    return SyncResult(directory=directory, profiles=tuple(profiles), changed=changed)
+    return SyncResult(
+        directory=directory,
+        profiles=tuple(profiles),
+        changed=changed,
+        dropped=dropped,
+    )
 
 
 def _owned(child: Path) -> bool:

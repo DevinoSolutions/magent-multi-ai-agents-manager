@@ -410,6 +410,16 @@ def _check_wt_icons(cfg: MagentConfig | None) -> CheckResult:
                 "to the default icon until the next launch rewrites it"
             ),
         )
+    stubs = wt_profiles.stub_status()
+    if stubs.leftover and stubs.refusal:
+        # magent cannot clear these itself; anything else it clears on its own.
+        return (
+            WARN,
+            (
+                f"{len(stubs.leftover)} leftover magent stub(s) in {stubs.path} -- "
+                f"{stubs.refusal}"
+            ),
+        )
     return (OK, f"{len(profiles)} tab-icon profile(s) in {directory}")
 
 
