@@ -307,6 +307,21 @@ class TestAdd:
             projects.add(str(cfg), "  ")
         assert err.value.code == "invalid_request"
 
+    def test_a_missing_config_is_not_found_unless_create_is_asked(self, tmp_path):
+        missing = tmp_path / "none.config.json"
+        with pytest.raises(projects.ProjectError) as err:
+            projects.add(str(missing), "alpha")
+        assert err.value.code == "not_found"
+        assert not missing.exists()
+        projects.add(str(missing), "alpha", create=True)
+        assert config_io.load_raw(missing)["projects"] == [{"path": "alpha"}]
+
+    def test_base_dir_is_set_in_the_same_write_only_when_unset(self, cfg):
+        projects.add(str(cfg), "alpha", base_dir="D:\\code")
+        assert config_io.load_raw(cfg)["baseDir"] == "D:/code"
+        projects.add(str(cfg), "beta", base_dir="E:/other")
+        assert config_io.load_raw(cfg)["baseDir"] == "D:/code"
+
 
 class TestRemove:
     def test_removes_by_leaf_name(self, cfg):
@@ -316,6 +331,15 @@ class TestRemove:
 
     def test_removes_by_title(self, cfg):
         assert projects.remove(str(cfg), "Site").removed == ["Site"]
+
+    def test_a_match_rule_replaces_the_query_rule(self, cfg):
+        """`magent remove` brings its own exact, case-insensitive rule: the
+        query string alone would match nothing here."""
+        result = projects.remove(
+            str(cfg), "SITE", match=lambda p: p.get("title") == "Site"
+        )
+        assert result.removed == ["Site"]
+        assert [p.name for p in projects.list_projects(str(cfg))] == ["api"]
 
     def test_no_match_is_not_found_and_nothing_changes(self, cfg):
         before = cfg.read_bytes()

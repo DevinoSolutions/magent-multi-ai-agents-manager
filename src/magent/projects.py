@@ -22,7 +22,7 @@ from magent.paths import find_config
 from magent.wire import WireError
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 
 class ProjectError(WireError):
@@ -97,7 +97,8 @@ def _matches(raw: dict[str, object], query: str) -> bool:
 
 def _config_file(config_path: str | None) -> Path:
     """The config file to change. A missing file is ``not_found`` on purpose:
-    nothing here creates a config (``magent --init`` does), and an API caller
+    nothing here creates a config (``magent --init`` does, and ``magent new``
+    through ``add(create=True)``), and an API caller
     pointed at a machine with no config should learn that, not get an empty
     project list it can append to."""
     path = find_config(config_path)
@@ -161,10 +162,17 @@ def add(
     host: str | None = None,
     windows: int | None = None,
     node: str | None = None,
+    base_dir: str | None = None,
+    create: bool = False,
 ) -> Project:
     """Append a project and save. Refused, file untouched, when its session
     name is already taken (``conflict``, ``duplicate_session``) or the result
     would not load, e.g. an unknown node (``invalid_request``).
+
+    Two opt-ins for ``magent new``, off for the API: ``create`` starts a
+    missing config from ``config.default_config`` instead of answering
+    ``not_found``, and ``base_dir`` sets ``baseDir`` in the same write when
+    the config has none yet (a ``baseDir`` already set is never replaced).
 
     The duplicate check is stricter than the loader's
     ``config._check_session_names`` on purpose: it counts every project,
@@ -186,10 +194,17 @@ def add(
     ):
         if value:
             entry[key] = value
-    config_file = _config_file(config_path)
+    config_file = find_config(config_path) if create else _config_file(config_path)
     new = _project(entry)
     with _locked():
-        data = _load(config_file)
+        if config_file.exists():
+            data = _load(config_file)
+        else:
+            from magent.config import default_config
+
+            data = default_config([])
+        if base_dir and not _str(data.get("baseDir")):
+            data["baseDir"] = base_dir.replace("\\", "/")
         clash = [
             p.path for p in map(_project, _entries(data)) if p.session == new.session
         ]
@@ -209,9 +224,18 @@ def add(
     return new
 
 
-def remove(config_path: str | None, query: str, *, stop: bool = False) -> RemoveResult:
+def remove(
+    config_path: str | None,
+    query: str,
+    *,
+    stop: bool = False,
+    match: Callable[[dict[str, object]], bool] | None = None,
+) -> RemoveResult:
     """Remove every project answering to ``query``; with ``stop``, stop
-    their sessions first through the verifying shutdown path.
+    their sessions first through the verifying shutdown path. ``match``
+    replaces the name/leaf/path rule for a caller that has already chosen
+    its entries (``magent remove``'s exact, case-insensitive matching); it
+    is applied to both reads.
 
     The sessions are stopped BEFORE the config lock is taken (a verified
     shutdown can take seconds, and every other writer would wait on it or be
@@ -227,8 +251,9 @@ def remove(config_path: str | None, query: str, *, stop: bool = False) -> Remove
     takes down, and one queued behind reads a config without the project, so
     no start can bring a session back between the stop and the write."""
     config_file = _config_file(config_path)
+    picks = match or (lambda p: _matches(p, query))
     with control.FLEET_LOCK if stop else nullcontext():
-        doomed = [p for p in _entries(_load(config_file)) if _matches(p, query)]
+        doomed = [p for p in _entries(_load(config_file)) if picks(p)]
         if not doomed:
             raise ProjectError("not_found", f"no project matching {query!r}")
         stopped: list[str] = []
@@ -237,7 +262,7 @@ def remove(config_path: str | None, query: str, *, stop: bool = False) -> Remove
         with _locked():
             data = _load(config_file)
             entries = _entries(data)
-            doomed = [p for p in entries if _matches(p, query)]
+            doomed = [p for p in entries if picks(p)]
             if not doomed:
                 raise ProjectError("not_found", f"no project matching {query!r}")
             data["projects"] = [p for p in entries if p not in doomed]

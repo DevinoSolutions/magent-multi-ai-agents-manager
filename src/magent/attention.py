@@ -239,7 +239,10 @@ class AttentionEngine:
         agent (``settle``). The folder record a session-aware hook wrote
         beside it is the same event twice, so it is dropped; a folder record
         NEWER than every session record for that folder came from an agent
-        outside any session, and stays."""
+        outside any session, and stays. An agent that works across folders
+        leaves a record in each while its session record follows it: those
+        carry its id and are not newer than its session record, so they are
+        dropped as well, wherever they are."""
         now = self._now()
         views: list[SessionView] = []
         agents = self._live_agents(now)
@@ -249,6 +252,8 @@ class AttentionEngine:
         # its own session record.
         folder_records = agent_state.all_states()
         covered: dict[str, float] = {}
+        # When each agent last wrote from a session, by agent session id.
+        wrote: dict[str, float] = {}
         session_records = agent_state.all_session_states()
         self._owners = agent_state.session_owners(session_records)
         for rec in session_records:
@@ -260,14 +265,24 @@ class AttentionEngine:
                 views.append(view)
                 written = _record_ts(rec)
                 covered[view.cwd] = max(covered.get(view.cwd, written), written)
+                if view.session_id is not None:
+                    wrote[view.session_id] = max(
+                        wrote.get(view.session_id, written), written
+                    )
         folder_views: dict[str, SessionView] = {}
         for rec in folder_records:
             view = self._view(rec, now)
             if view is None:
                 continue
             folder_views[view.cwd] = view
-            if _record_ts(rec) > covered.get(view.cwd, -1.0):
-                views.append(view)
+            written = _record_ts(rec)
+            if written <= covered.get(view.cwd, -1.0):
+                continue
+            if view.session_id is not None and written <= wrote.get(
+                view.session_id, -1.0
+            ):
+                continue
+            views.append(view)
         self._folder_views = folder_views
         if self._extra_stores is not None:
             for label, key, _root, records in self._read_node_stores(
