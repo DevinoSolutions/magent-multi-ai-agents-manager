@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Both take `--json`, and the menu gains **New project** (`n`) and **Remove a
   project** (`r`).
 
+### Fixed
+
+- **An agent that works across folders is one row, not one per folder.** A
+  session's agent reports whichever folder it is in, and each folder it left
+  kept a record that `magent watch` and the attention daemon listed as a
+  session of its own, logging `new -> working` on every move. A folder record
+  carrying the id of an agent that has since written from a session is that
+  session's and is no longer listed; a record newer than the session's (the
+  same agent resumed outside any session) still is.
+
 ## [3.22.2] - 2026-11-30
 
 ### Fixed
