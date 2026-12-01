@@ -166,6 +166,10 @@ class _Serve:
         env["MAGENT_PSMUX_BOOST"] = "0"
         env["MAGENT_NODE_SYNC"] = "0"
         env["MAGENT_IDLE_REAP"] = "0"
+        # ...and the relay link, whose reach is the internet.
+        env["MAGENT_LINK"] = "0"
+        env["MAGENT_EVENTS"] = "0"
+        env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
         env["MAGENT_WT_ICONS"] = "0"
         # ...and a real serve supervises the attention daemon: it must never
         # start a real `attention -d` that no teardown knows the pid of.

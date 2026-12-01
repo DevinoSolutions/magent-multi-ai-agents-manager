@@ -26,6 +26,7 @@ _EVENTS: tuple[str, ...] = (
     "UserPromptSubmit",
     "PostToolUse",
     "Stop",
+    "StopFailure",
     "Notification",
     "SessionStart",
     "SessionEnd",

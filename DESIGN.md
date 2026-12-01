@@ -24,7 +24,11 @@ convention-following.
 ```
 pure leaves:  grid · paths · style · titles · log · terminals · agent_state · config
                           ^
-subsystems:   tiling · platform/ · sessions/ · discover · init_config · launch · upload_server · hotkey
+subsystems:   tiling · platform/ · sessions/ · discover · init_config · launch · hotkey
+                          ^
+/api/v1:      wire · fleetview · events · control · config_io · projects · uploads · api
+                          ^
+server:       upload_server  (delegates /api/v1/* to api.handle)
                           ^
 cli/ command modules:  app · config_io · ui · background · config_editor · menu · attach · docs · mobile · session_picker · status
                           ^
@@ -127,8 +131,8 @@ None of these imports any other `magent` module (`style.py` imports
   `ProjectConfig`/`LayoutConfig`/`SSHConfig`), one envelope factory
   (`default_config`), one pair of serializers (`layout_to_dict`/
   `settings_to_dict`) that every config generator delegates through, a pure
-  `load_config` reader, and `migrate_config_file` as the single disk-writing
-  function in the module. `DEFAULT_TOOLS` is the one dict of built-in
+  `load_config` reader, and the pure `migrate_config_text` (no function in
+  the module writes to disk). `DEFAULT_TOOLS` is the one dict of built-in
   tool commands (`claude`, `codex`, `cursor-agent`, `agy`); `Settings.tools`'
   default factory and `_parse_settings`'s fallback both copy it
   (`dict(DEFAULT_TOOLS)`) rather than sharing one mutable dict (LS-B-002).
@@ -249,6 +253,38 @@ None of these imports any other `magent` module (`style.py` imports
   `_attach_markers` scans for and the command a pane actually runs cannot
   drift apart.
 
+### The `/api/v1` layer (2026-10-08)
+
+Lifted out of the cli shells and the upload handler so the HTTP API and the CLI
+`--json` shells call the same functions. None of these
+imports the cli package (LS-A-001); none prints, prompts or exits (MD001).
+
+- **`wire.py`** — the envelope (`ok`/`error`/`from_exc`), `ErrorCode`, the
+  code->HTTP status map, and `WireError`, which every leaf's own error
+  (`ControlError`, `ProjectError`, `UploadError`) subclasses.
+- **`fleetview.py`** — the one `SessionRow`: `hook_state` (the agent-state
+  vocabulary, through `AttentionEngine`) and `pane_state` (the pane
+  classifier's) side by side and never merged. `rows()`/`row_for()`; the
+  only `AttentionEngine(` call (MD012); `to_legacy()` keeps `sessions --json`.
+- **`events.py`** — `EventBus` (ring of 1024, ids `<epoch>:<n>`, `since`
+  answers `reset` on a foreign epoch or an evicted id, `wait` for long-poll)
+  and `EventPoller`, which diffs `fleetview.rows` into `session.*` and
+  `attention` events: hooks every second, panes every fifth, subscribed pane
+  tails on hash change. It only ticks while somebody listens.
+- **`control.py`** — the verbs as frozen results, exact socket ids only.
+  `send`, `choose`, `interrupt` and `set_model` refuse node and cloud rows with
+  `conflict`; `read_pane` reads a live node pane over one bounded ssh capture,
+  and `start`/`stop` drive node sessions too. `choose` refuses unless the pane
+  reads `dialog` and presses the digit alone.
+- **`config_io.py` / `projects.py`** — the one config write (validate, back
+  up, atomic replace) under `config_io.locked()`: a thread lock, then the
+  persistent `config.lock` sidecar with a 2 s wait; MD011.
+- **`uploads.py`** — the upload save + one-shot paste with its three states,
+  lifted out of `upload_server._handle_post` with the contract unchanged.
+- **`api.py`** — `handle(ApiRequest, ApiContext) -> ApiResponse | ApiStream`,
+  the route table, `PREFIX` (MD009), and `guard()`; the SSE generator holds a
+  bus subscription for exactly as long as its connection.
+
 ### `cli/` command modules
 
 Each imports `main` from `cli/app.py` (to attach its own commands) plus
@@ -335,12 +371,13 @@ The two paths are the fix, not the disease. Anyone who "deduplicates" the
 editor onto `load_config`/a typed writer will cause silent data loss for any
 hand-added or forward-compatible config key.
 
-**`load_config` never writes; `migrate_config_file` is the only writer
-(R10).** `load_config` is a pure read: on a schema version below current, it
+**`load_config` never writes; nothing in `config.py` does (R10).**
+`load_config` is a pure read: on a schema version below current, it
 prints `Warning: config schema v<N> < v<CURRENT>; run: magent config
 migrate` to stderr and returns in-memory data — it never touches the file.
 Persisting a migration (or backfilled colors) requires `magent config
-migrate` (or a save through the config editor's raw path). A load that
+migrate`, which migrates in memory (`migrate_config_text`) and writes through
+`config_io.save` under the config lock. A load that
 rewrites the file as a side effect was one of the audited defects; do not
 reintroduce it.
 
@@ -352,6 +389,17 @@ collision-avoidance within a config), so a colorless project shows the SAME
 color every run (P3-07); `magent config migrate` (or a config-editor save)
 still persists it into the file so external readers see it and it becomes
 editable. This keeps `load_config` a pure read; run `migrate` once to pin.
+
+**Old schemas migrate at startup, outside the loader.** The group callback
+(`cli/app.py::_auto_migrate_config`) calls `config_io.auto_migrate` before any
+subcommand but `config` (which reads and writes the file itself, `config
+migrate` included). It is the `config migrate` write -- under the config lock,
+validated, atomic -- plus a `premigrate-<hash8>-v<N>-` copy of the untouched
+file, named outside the `config-<hash8>-` rotation so twenty later saves never
+evict the one copy an older magent can read. `load_config` stays pure: the
+write lives in the cli layer, and a migration that cannot run (lock held, disk
+error, a migrated file the loader would refuse) leaves the file and the
+loader's warning.
 
 **The dotenv file is `~/.magent/.env` (`env.ENV_FILE`) — never the
 CWD's `.env`.** magent is a launcher: it is run from arbitrary project
@@ -2238,12 +2286,25 @@ Windows must never be able to stop an ordinary desktop launch.
 **One policy function, two enforcement altitudes.** `launch.session0_disposition`
 is the only place the question is answered (`run` / `handoff` / `refuse`,
 per `MAGENT_SESSION0_POLICY`). The COMMAND shells hand off: `up` and
-`serve --ensure`, the two things `magent attach` fires on a host. The CHOKE
-POINT -- `psmux.launch_verified`, which every session magent creates passes
-through -- only ever REFUSES, and that asymmetry is deliberate. Reaching the
-choke point in Session 0 means a path that did not hand off (`--go`, the menu's
-`u`, `revive`), and the honest outcome there is a loud failure naming the cause
-rather than a subsystem quietly writing scheduled tasks. The three "N session(s)
+`serve --ensure`, the two things `magent attach` fires on a host, and the launch
+a person types by hand over ssh (`--go`, `-a`, `-g`, the menu, the menu's `u`).
+That last one is asked BEFORE the project checklist, so a refused launch never
+makes the user answer a prompt; the menu and checklist then run in the ssh
+terminal (they are only UI) and what is handed off is the concrete answer --
+`--go`/`--retile-all`/`-g`/`--all`/`--allow-dirty` plus a hidden, repeatable
+`--only NAME` carrying the checklist's selection, because the desktop copy's
+stdin is NUL and it shows neither. That holds even for a launch with no
+directive flag (`magent`, `magent -a`): the menu gate asks
+`console.human_at_console()`, not a raw `isatty()`, because Windows reports NUL
+as a tty and the desktop copy would otherwise paint the menu, hit EOF and die
+"Aborted!" with nothing launched. Tiling therefore only ever runs in the
+desktop copy. A `--dry-run` creates and moves nothing and is left to run in
+place. The CHOKE POINT -- `psmux.launch_verified`, which every session magent
+creates passes through -- only ever REFUSES, and that asymmetry is deliberate.
+Reaching the choke point in Session 0 means a path that did not hand off
+(`revive`, or a future caller that skipped `launch.session0_gate`), and the
+honest outcome there is a loud failure naming the cause rather than a subsystem
+quietly writing scheduled tasks. The three "N session(s)
 failed to come up" printers add `launch.session0_note()` so the casualty list
 never arrives without its reason -- last time a user read 40 failed names and
 had to find `launch.log` to learn nothing had been attempted.
@@ -3194,6 +3255,178 @@ member), `tests/unit/test_node_onboard.py`, `tests/unit/test_node_ready_gate.py`
 `tests/unit/test_node_token_renewal.py`, `tests/unit/test_config_node_pin.py`,
 `tests/unit/test_node_sync_lifetime.py`, and `tests/e2e/test_nodes_real.py`
 D7 (the session starts on the node, the folder trusted).
+
+### The API is a pure function, and only a browser is judged by its Host (2026-10-08)
+
+`upload_server` grew one route at a time on a handler class whose state lived
+in class attributes, so nothing but a socket could test a route. `/api/v1` is
+the opposite: `api.handle` takes an `ApiRequest` and an `ApiContext` and
+returns data, and the handler's whole job for it is one method (`_serve_api`)
+that builds the request and writes the answer. The CLI `--json` shells call the same leaves,
+and a parity test holds the two to one JSON.
+
+The origin guard closes two holes the loopback + Tailscale bind never closed:
+DNS rebinding (a page whose name resolves to 127.0.0.1 reads the fleet) and
+CSRF on the GET side effects (`<img src=/api/flash>`, `/focus`). Host,
+Origin and `Sec-Fetch-Site` are checked on every route, legacy included.
+The Host allowlist applies only to a request that looks like a browser (an
+Origin, any `Sec-Fetch-*` header, or a `Mozilla/` User-Agent). Origin and
+`Sec-Fetch-*` are set by the browser, and page script cannot drop them. The
+User-Agent is a weaker tell, since page script can set it, so it can add a
+check but never remove one. Rebinding needs a browser, a non-browser client can
+send any Host it likes, and the remote Alt+V listener posts to whatever ssh
+name `magent attach` was given -- an alias the server cannot know. Writes
+(`POST/PATCH/DELETE`) also need `X-Magent-Client`, which a form or an `<img>`
+cannot send, and the write verbs answer only a caller whose peer AND Host are
+loopback: the tailnet bind stays read-only plus upload, as it always was.
+
+### The link dials out, one serve per machine runs it, and a device writes only with remote control (2026-10-17)
+
+`magent link` pairs this machine with the magent app; `magent serve` then
+holds the link on its `magent-relay-link` thread (`link.LINK_THREAD`). The
+link is outbound only: one HTTPS connection from this machine to the relay,
+nothing listening here, so it needs no open port and no tailnet. Session
+rows, events, command results and uploaded files are sealed per paired
+device, and `link.py` is the only module that opens that connection (lint
+rule MD013). A device's command reaches the daemon through the same
+`api.handle` as a local `/api/v1` request, as a `linked` caller, so the link
+can never do more than the API already allows.
+
+**One serve per machine.** Serve is per port, and two link runners on one
+host token would each run a command (typed twice into a session) and paste
+an upload twice. So the thread runs under the machine-wide `link.LINK_LOCK`;
+a second serve logs once and stands by, retrying every `IDLE_RECHECK_S`,
+until the holder exits. The holder names itself in `~/.magent/link-serve.json`
+(pid, port, and the config file it reads), which is how `magent link
+--status`, `status` and `doctor` say which serve runs the link. The lock, not
+the record, is the truth: a record left by a dead serve means nothing once
+the lock is free, and every reader probes the lock first.
+
+**Remote control is read from the file the CLI resolves.** The write gate
+`settings.link.remoteControl` is read from `paths.find_config(<serve's
+--config>)`, the file `magent link --remote-control` writes, re-read whenever
+that file changes. It is off by default and off whenever the file cannot be
+read or the value is not a boolean: an unreadable config never opens writes.
+When the serve that runs the link reads another file than the CLI resolves
+(or found none), `status`, `doctor` and the `--remote-control` note WARN,
+because a flip in the CLI's file would not reach that serve.
+
+**Decrypted pulls never outlive the process that made them.** Each pull has
+its own folder in `uploads/.incoming` (`<uploadId>.<token>`), removed when the
+pull ends. One is left only by a process that died mid-pull, and it holds a
+decrypted file, so a serve sweeps them when it takes the link (before its
+first runner, so no puller of its own owns one) and `magent unlink` sweeps
+them while the lock is free. A stop waits for a pull in flight only
+`UPLOAD_JOIN_S`: a serve that is shutting down can still be finishing one
+when the next serve sweeps, that pull fails, and the relay sends the upload
+again.
+
+**A device always learns what became of its command or upload.** An answer
+too large for the relay to take (over its cap on one sealed blob, or refused
+with a 413) is replaced by a small sealed `502 result_too_large`, so the
+device is told why instead of waiting out its command. An upload state the
+relay could not take for now (no reply, a 5xx, a 429) is kept, the latest per
+upload, and sent again when the runner reconnects and, meanwhile, after a
+backoff while it stays connected: once `pulled` has reached the relay it
+never offers that upload again, so only the host can still report the paste.
+Re-reporting an upload the relay replays runs on the puller's thread, never
+the runner's, where a 429 waited out would hold up the commands.
+
+**The log is a record, not a firehose.** A relay that replays junk, a pane
+cut on every capture, or a fleet too big for one snapshot would each write a
+line per occurrence. Those lines go through `link._LogBudget`: one per kind
+per `LOG_QUIET_S`, and the next one says how many it held back. A failing
+LinkHost logs its traceback on the first failure of a streak and one line
+after, the same rule the event forwarder already kept.
+
+### A session's state is its own, and the agent settles it (2026-11-29)
+
+The picker's status column was wrong often enough to be ignored. Measured on a
+host with 53 live sessions and 727 state records:
+
+- *A directory is not a session.* The store was keyed by working directory. 22
+  sessions pinned to explicit conversations shared one home folder and one
+  record, so a session that was busy showed the last writer's state. An agent
+  that moved into a worktree, and every subagent started in one, wrote records
+  under paths nobody reads: 677 of the 727 records said `working`.
+- *A hook reports events, and some endings fire none.* A user interrupt fires
+  no `Stop`. An API error fires `StopFailure`, which was not wired. Either way
+  the record said `working` until it aged out thirty minutes later, then went
+  blank.
+
+Two changes, one per cause.
+
+**The writer names its session.** psmux exports `PSMUX_SESSION` into every
+pane and a hook inherits it wherever the agent has moved, so
+`state_hook.multiplexer_session` reads it and `agent_state.write_state` writes
+a second record, the same keys plus `session`, under `state/sessions/`. The
+cwd record is still written, with its pinned key set: `watch`, the attention
+daemon, node mirrors and an older magent read exactly the files they always
+did, and `read_store(STATE_DIR)` never lists the new ones. Readers that list
+sessions (`fleetview.session_states`, the reaper's R7, revive) ask for the
+session's own record first and fall back to the folder's.
+
+**The reader asks the agent.** Claude Code keeps its own registry of live
+sessions (`~/.claude/sessions/<pid>.json`), already read for the reaper with
+pid and creation time verified. Each file carries a `status` and, under a
+multiplexer, the session it runs in. `fleetview.settle` uses it as the
+tie-breaker: `busy` is working whatever the last event said and does not age
+out (it stays `busy` while background subagents run, which is the case the
+`background_tasks` guard on `Stop` exists for); `waiting` needs input; `idle`
+turns a `working`/`needs-input` record that is not newer than it into `done`.
+A record newer than the agent's `idle` wins, because the hook fires before the
+agent updates its status. A `working` record that outlives its staleness
+window beside an idle agent reads `done` rather than blank, for the same
+reason. No verified live agent means no verdict, and the
+record stands alone, as it does for Codex and for nodes.
+
+The registry is not documented by Claude Code. Reading it is safe in one
+direction only: every field is optional to the settle, an unknown status word
+is ignored, and with nothing readable the column is what the hooks wrote.
+The settle lives in `attention.settle`, so the picker's and `status`'s column,
+`watch`, the daemon and `/api/v1`'s `hook_state` all give one answer.
+
+The attention engine reads the session records too (`AttentionEngine.poll`).
+A session's own record is one view, named by its project and settled against
+its live agent; transitions and debounce are keyed by the session
+(`SessionView.key`), so two sessions in one folder badge and notify apart.
+The folder record a session-aware hook wrote beside it is the same event
+twice and is dropped. A folder record newer than every session record for
+that folder came from an agent outside any session, and is still a view.
+`fleetview` joins a row to its own session's view first and to its folder's
+otherwise, so a session that has written nothing no longer borrows a
+neighbour's state. A session with no record of its own (its hooks have not
+fired since session records shipped) still reads its folder's, with one
+check: the record names the agent session that wrote it and the registry names
+the ones live in each multiplexer session, so a folder record another agent
+wrote is not this session's (`attention.is_foreign`). Then the agent's own
+word is all there is: busy is working, waiting needs input, idle is blank.
+A session record also says which session an agent writes from
+(`agent_state.session_owners`), which settles it when the asking session has
+no live agent. The picker's column applies the same check.
+
+Two orderings keep one event from notifying twice. `write_state` writes the
+session record before the folder record and `poll` reads the folder store
+before the session store, so a write landing mid-poll never shows a folder
+record newer than its session's. And an agent missing from one read of the
+registry (its file caught mid-write) keeps its last status for
+`AGENT_HOLD_S`, so a settled state does not fall back to the raw record for
+a tick. Node mirrors carry folder records
+only, as before.
+
+**The picker stops re-probing the fleet.** One paint cost a psmux client per
+configured session plus a second pass over every miss, about 1.8s for 84
+sessions of which 31 are always down. The picker now reuses a sweep for 45
+seconds (`session_picker._live_sessions`), probes the one chosen target before
+attaching when the list came from that cache, and re-probes only the misses
+the previous sweep saw live. The retry exists because a probe can flap and
+hide a running session; a session that was already down is not hidden by
+staying down. `status` and `down` still sweep in full, every time.
+
+The larger delay was not the picker's: `sentry_sdk.init` imports every
+framework it finds installed to see whether to hook it (about 1,700 modules,
+1.7s, on every command, when a DSN is set). `auto_enabling_integrations=False`
+turns that off; magent uses none of them.
 
 ## 3. Known debt
 

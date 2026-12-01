@@ -55,6 +55,7 @@ DOWN = "\x1b[B"
 UP = "\x1b[A"
 ESC = "\x1b"
 ENTER = "\r"
+END = "\x1b[F"
 
 
 def _child_env(home: Path) -> dict[str, str]:
@@ -84,6 +85,10 @@ def _child_env(home: Path) -> dict[str, str]:
     env["MAGENT_PSMUX_BOOST"] = "0"
     env["MAGENT_NODE_SYNC"] = "0"
     env["MAGENT_IDLE_REAP"] = "0"
+    # ...and the relay link, whose reach is the internet.
+    env["MAGENT_LINK"] = "0"
+    env["MAGENT_EVENTS"] = "0"
+    env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
     env["MAGENT_WT_ICONS"] = "0"
     # ...and the Session-0 hand-off must never fire from a test: a runner
     # (or an ssh-driven leg) is legitimately non-interactive, and the
@@ -100,12 +105,19 @@ def _child_env(home: Path) -> dict[str, str]:
     return env
 
 
-def _spawn(env: dict[str, str], cwd: Path, *args: str) -> Pty:
+def _spawn(
+    env: dict[str, str],
+    cwd: Path,
+    *args: str,
+    dimensions: tuple[int, int] | None = None,
+) -> Pty:
+    extra = {} if dimensions is None else {"dimensions": dimensions}
     return Pty(
         [sys.executable, "-m", "magent", *args],
         env=env,
         cwd=str(cwd),
         budget=Budget(PICKER_BUDGET_S),
+        **extra,
     )
 
 
@@ -335,6 +347,60 @@ class TestTheSessionSwitcherFiltersTheSameWay:
             f"{_recorded_debug(rec_dir)}\n--- transcript ---\n{pty.transcript}"
         )
         assert attach == ["-L", "gamma-webdocs", "attach"], (
+            f"attached to the wrong session: {attach}\n{pty.transcript}"
+        )
+        assert status == 0, f"did not exit cleanly\n{pty.transcript}"
+
+
+class TestALongSessionListFitsTheTerminal:
+    def test_the_list_scrolls_and_end_reaches_the_last_session(self, tmp_path):
+        """Forty sessions in a 24-row terminal: the switcher shows a window of
+        them with a ``more`` counter instead of running off the top, End
+        scrolls to the last one and marks it, and Enter attaches THAT session
+        -- proven by the argv the recording psmux received."""
+        home = tmp_path / "home"
+        home.mkdir()
+        work = tmp_path / "work"
+        work.mkdir()
+        bin_dir = tmp_path / "bin"
+        rec_dir = tmp_path / "rec"
+        _write_shim(bin_dir, rec_dir)
+
+        names = [f"proj-{i:02d}" for i in range(1, 41)]
+        projects = []
+        for name in names:
+            path = tmp_path / "projects" / name
+            path.mkdir(parents=True)
+            projects.append((name, path))
+        cfg = tmp_path / "magent.config.json"
+        cfg.write_text(_config_json(projects), encoding="utf-8")
+
+        env = _child_env(home)
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+
+        pty = _spawn(env, work, "--config", str(cfg), dimensions=(24, 120))
+        try:
+            pty.expect("Open session switcher")
+            pty.send_line("s")
+            pty.expect("psmux sessions")
+            pty.expect("more")  # the list was cut to fit, and says so
+            pty.send_keys(END)
+            pty.expect("> q   Back")  # End is the last row: Back
+            pty.send_keys(UP)
+            pty.expect("> 40   proj-40")
+            pty.send_keys(ENTER)
+            attach = _await_attach(pty, rec_dir, 30.0)
+            pty.send_line("q")
+            pty.send_line("q")
+            status = pty.wait_exit()
+        finally:
+            pty.close()
+
+        assert attach is not None, (
+            f"nothing ever attached\n--- recorded psmux calls ---\n"
+            f"{_recorded_debug(rec_dir)}\n--- transcript ---\n{pty.transcript}"
+        )
+        assert attach == ["-L", "proj-40", "attach"], (
             f"attached to the wrong session: {attach}\n{pty.transcript}"
         )
         assert status == 0, f"did not exit cleanly\n{pty.transcript}"

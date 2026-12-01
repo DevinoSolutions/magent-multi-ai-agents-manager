@@ -32,6 +32,7 @@ class _SessionFile(NamedTuple):
     kind: str
     status: str
     status_ts: float
+    mux_session: str | None
 
 
 # claude.exe caps an encoded project-dir name at 200 UTF-16 units and makes the
@@ -275,6 +276,11 @@ def _parse_session_file(stem: str, text: str) -> _SessionFile | None:
         status_ts = updated / 1000.0
     except OverflowError:  # past any float: no clock reads that
         return None
+    # Optional: "<session>:@<window>.%<pane>", written when claude runs under
+    # a multiplexer. A session name holds no ":" (psmux.session_name), so the
+    # first one ends it. Anything else is simply "names none", never unusable.
+    tmux = raw.get("tmux")
+    mux_session = tmux.partition(":")[0] if isinstance(tmux, str) else ""
     return _SessionFile(
         pid=pid,
         session_id=sid,
@@ -283,6 +289,7 @@ def _parse_session_file(stem: str, text: str) -> _SessionFile | None:
         kind=kind,
         status=status,
         status_ts=status_ts,
+        mux_session=mux_session or None,
     )
 
 
@@ -358,6 +365,7 @@ def read_session_files(config_dir: Path) -> SessionScan | None:
             status_ts=parsed.status_ts,
             kind=parsed.kind,
             quiet=parsed.status == "idle",
+            mux_session=parsed.mux_session,
         )
     return SessionScan(out, frozenset(unusable))
 

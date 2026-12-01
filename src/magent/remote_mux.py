@@ -53,7 +53,7 @@ from magent import json_depth, node_auth, node_scripts, nodes, psmux
 # find_ssh is the seam every remote_mux test fakes (fake_ssh repoints it).
 from magent.attach_client import SSH_MISSING_RC, SSH_TRANSPORT_RC, TMUX_SOCKET
 from magent.attach_client import find_ssh as _find_ssh_client
-from magent.env import git_child_env
+from magent.env import git_child_env, spawn_child_env
 from magent.log import get_logger
 
 # pullable_sid is re-exported: its one owner is nodes.py (a leaf that must not
@@ -113,13 +113,14 @@ BRING_UP_TIMEOUT_S = 600.0
 PAYLOAD_SENTINEL = "__MAGENT_PAYLOAD__"
 
 # The Claude Code lifecycle events the node's state hook is wired into: the
-# same six `magent hooks install` wires on this PC. A src module may not import
+# same seven `magent hooks install` wires on this PC. A src module may not import
 # the cli package (LS-A-001), so this is a copy -- drift-pinned against
 # cli/hooks_cmd._EVENTS by tests/unit/test_node_provision.py.
 HOOK_EVENTS = (
     "UserPromptSubmit",
     "PostToolUse",
     "Stop",
+    "StopFailure",
     "Notification",
     "SessionStart",
     "SessionEnd",
@@ -529,8 +530,9 @@ def _spawn(
     """One bounded child -- the shared body of ``run`` and the local git reads
     (``ignored_paths``, ``git_state``). ``shown`` is what an error and a log line may say
     about the command; ``label`` opens every log line, naming who spawned it.
-    ``env`` None is the plain inherited environment (every ssh call); only
-    the local git reads pass one (``_local_git``). ``quiet`` drops every one
+    ``env`` None is the plain inherited environment; ``run`` passes
+    ``spawn_child_env()`` for every ssh call, and the local git reads pass
+    ``git_child_env()`` (``_local_git``). ``quiet`` drops every one
     of those log lines; the RemoteError is raised exactly the same.
 
     Bounded in time AND in memory: stdout is read as it arrives, and a child
@@ -659,7 +661,16 @@ def run(
     argv, this PC's client path included: a caller must not log it.
     ``quiet`` drops the per-call log line, for a caller that reports the
     outcome itself (the sync daemon logs once per state change, not once per
-    tick)."""
+    tick).
+
+    The client runs with ``env.spawn_child_env()``, the seam every local
+    agent-hosting spawn uses, because ssh forwards part of ITS environment:
+    Debian's openssh 1:10.0p1-1 (Ubuntu 26.04, Debian 13) ships
+    ``SendEnv``/``AcceptEnv LANG LC_* COLORTERM NO_COLOR`` by default, so a
+    launcher's ``NO_COLOR`` reached the node's tmux server and every agent it
+    started rendered monochrome. Scrubbed here, the node user's own profile is
+    the authority over a node pane's colour, as a local pane's is; LANG, LC_*
+    and COLORTERM still cross, as the distro intends."""
     tail = _ssh_tail(node, argv_remote, tty=False)
     shown = _run_shown(node, argv_remote, input_bytes)
     return _spawn(
@@ -669,6 +680,7 @@ def run(
         check=check,
         shown=shown,
         label="node call",
+        env=spawn_child_env(),
         quiet=quiet,
         max_stdout_bytes=max_stdout_bytes,
     )

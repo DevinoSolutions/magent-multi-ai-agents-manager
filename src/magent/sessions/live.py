@@ -24,7 +24,9 @@ SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 class LiveSession(NamedTuple):
     """One agent process the probe verified is alive. ``created`` is the FILETIME
     creation time (identity), ``quiet`` is the tool's own 'idle' verdict,
-    ``status_ts`` is when the tool last set that status (epoch seconds)."""
+    ``status_ts`` is when the tool last set that status (epoch seconds).
+    ``mux_session`` is the multiplexer session the tool says it runs in, None
+    when it names none."""
 
     pid: int
     created: int
@@ -35,6 +37,7 @@ class LiveSession(NamedTuple):
     status_ts: float
     kind: str
     quiet: bool
+    mux_session: str | None = None
 
 
 class SessionScan(NamedTuple):
