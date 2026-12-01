@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, NoReturn
 import click
 
 from magent import config_io
+from magent.cli import project_cmd
 from magent.cli.app import main
 from magent.cli.config_io import (
     _as_dict,
@@ -38,6 +39,7 @@ from magent.cli.config_io import (
     _sublist,
     _validate_config_text,
 )
+from magent.cli.project_cmd import ProjectError, remove_project, report_removed
 from magent.cli.ui import (
     _banner,
     _confirm_change,
@@ -703,18 +705,30 @@ def config_add(
 
 @config.command("remove")
 @click.argument("path")
+@click.option(
+    "--stop",
+    is_flag=True,
+    help="Stop its running session first, without asking",
+)
 @click.pass_context
-def config_remove(ctx: click.Context, path: str) -> None:
-    """Remove a project by path (or leaf name)."""
-    from magent import projects  # heavy subsystem: in-body per policy
+def config_remove(ctx: click.Context, path: str, stop: bool) -> None:
+    """Remove a project by path, folder name or title. Never deletes its folder.
 
+    The same removal as `magent remove`, exact matches only: a running
+    session is stopped first (asked at a terminal, or pass --stop).
+    """
+    config_file = find_config(ctx.obj.get("config_path"))
     try:
-        result = projects.remove(ctx.obj.get("config_path"), path)
-    except projects.ProjectError as e:
-        _project_error_exit(e, path)
-    click.echo(
-        f"  Removed {len(result.removed)} project(s) matching {style(path, fg='cyan')}"
-    )
+        gone = remove_project(
+            config_file,
+            path,
+            stop=stop,
+            interactive=project_cmd._can_prompt(),
+        )
+    except ProjectError as exc:
+        click.echo(f"  {exc}", err=True)
+        sys.exit(1)
+    report_removed(gone)
 
 
 @config.command("enable")
