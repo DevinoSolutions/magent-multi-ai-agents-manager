@@ -985,6 +985,10 @@ def _upload(call: Call) -> ApiResponse:
             f"no live session named {session!r}",
             {"reason": "unknown_session"},
         )
+    # A cloud pane's agent runs in a VM that cannot read this PC's uploads,
+    # and the paste would land in the viewer's shell: refused before a byte
+    # is written, with the drive verbs' own ``conflict``.
+    control.refuse_cloud_pane(ctx.config_path, session)
     result = uploads.save(
         files.get("file", []),
         session,
@@ -1018,6 +1022,7 @@ def _upload_staged(call: Call) -> ApiResponse:
             f"no live session named {staged.session!r}",
             {"reason": "unknown_session"},
         )
+    control.refuse_cloud_pane(ctx.config_path, staged.session)
     result = uploads.save(
         [(staged.name, staged.path.read_bytes())],
         staged.session,

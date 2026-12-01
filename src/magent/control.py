@@ -204,18 +204,44 @@ def _row(config_path: str | None, session: str) -> fleetview.SessionRow:
     return dataclasses.replace(row, live=True, pane_state=None)
 
 
+def cloud_conflict(session: str) -> ControlError:
+    """The ONE refusal for a verb that would type into a cloud pane (send,
+    choose, interrupt, set_model -- here and in the CLI shells). The pane is
+    only a viewer onto a cloud session; what is typed there reaches a shell,
+    where the one command that works, ``claude --cloud``, starts another
+    billed session."""
+    return ControlError(
+        "conflict",
+        f"{session} runs on a cloud session; it cannot be driven from this host",
+        {"reason": "cloud"},
+    )
+
+
+def refuse_cloud_pane(config_path: str | None, session: str) -> None:
+    """``cloud_conflict`` when ``session`` is a cloud pane, for a write that
+    types into a pane without going through ``_writable`` (an upload's
+    paste). Asked of the config alone, first row per id deciding
+    (``psmux.cloud_pane_ids``), as ``/upload`` and ``/api/cloud-panes`` ask."""
+    try:
+        rows = psmux.config_sessions(config_path)
+    except (ValueError, OSError) as exc:
+        raise ControlError("unavailable", f"config: {exc}") from exc
+    if session in psmux.cloud_pane_ids(rows):
+        raise cloud_conflict(session)
+
+
 def _writable(config_path: str | None, session: str) -> str:
     """The psmux binary, once ``session`` is proven a live LOCAL session.
     Node and cloud sessions are refused with ``conflict`` (they are driven
     elsewhere); a configured session that is not running is ``not_found``."""
     row = _row(config_path, session)
     if row.node is not None:
-        cloud = node_is_cloud(row.node)
-        where = "a cloud session" if cloud else f"node {row.node}"
+        if node_is_cloud(row.node):
+            raise cloud_conflict(session)
         raise ControlError(
             "conflict",
-            f"{session} runs on {where}; it cannot be driven from this host",
-            {"reason": "cloud" if cloud else "node"},
+            f"{session} runs on node {row.node}; it cannot be driven from this host",
+            {"reason": "node"},
         )
     binary = psmux.find_psmux()
     if not binary:
