@@ -635,8 +635,13 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
             "refused, never created; a window that is already open is focused "
             "instead of duplicated. Only the new window is tiled, into the "
             "first free slot. Starts no server, wires no Alt+V listener, "
-            "sweeps no priorities. Exit codes: 0 opened or focused, 1 config "
-            "unreadable, 3 cannot open here, 5 not found; never 2. `--json` "
+            "sweeps no priorities. A window it opens is verified: psmux must "
+            "show a new client on the session within 5 s "
+            "(`MAGENT_OPEN_ATTACH_TIMEOUT_S`), or the command fails instead of "
+            "reporting opened, and never retries the attach. Exit codes: 0 "
+            "opened or focused, 1 config unreadable, 3 cannot open here, 4 "
+            "launched but no client attached in time (`details.reason` "
+            "`window_closed` / `attach_timeout`), 5 not found; never 2. `--json` "
             "prints one `/api/v1` envelope on stdout."
         ),
     ),

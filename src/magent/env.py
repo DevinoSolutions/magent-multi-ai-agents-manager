@@ -92,6 +92,13 @@ class MagentEnv(BaseSettings):
     # settable -- the e2e tier drives a real revive twice and would otherwise
     # have to sit out the production default to prove the second one.
     upload_respawn_cooldown_s: float | None = None
+    # Seconds `magent open` waits for psmux to show the attach client it just
+    # spawned a window for (default: open_cmd.ATTACH_VERIFY_TIMEOUT_S). The
+    # knob exists because the verdict is a deadline, not a fact: the first
+    # Windows Terminal launch after boot can take longer than the default to
+    # put a client on the session, and a slow box should be able to say so
+    # instead of being told its window failed.
+    open_attach_timeout_s: float | None = None
     # Whether `magent serve` keeps the attention daemon alive (see
     # cli/attention_cmd.AttentionDaemonSupervisor) -- the other half of the
     # mutual supervision above. On by default: after a restart the bring-up
@@ -424,6 +431,18 @@ def _is_mux_nesting_marker(key: str) -> bool:
     if upper.endswith(_MUX_KEEP_SUFFIX):
         return False
     return upper in _MUX_NESTING_VARS or upper.startswith(_MUX_NESTING_PREFIX)
+
+
+def inherited_mux_nesting_markers() -> list[str]:
+    """The NAMES (never the values) of the psmux/tmux nesting markers this
+    process inherited, sorted. Empty means it was started outside a multiplexer.
+
+    The same predicate ``spawn_child_env`` strips by, so the two can never
+    disagree about what "inside a session" means. ``attach_client_env`` keeps
+    these markers on purpose (attaching from inside a pane IS nesting, and
+    psmux's guard is right to fire), which is why a caller that wants to
+    explain such a refusal asks here."""
+    return sorted(key for key in os.environ if _is_mux_nesting_marker(key))
 
 
 # The AGENT-HARNESS session markers, by exact name. Same doctrine as

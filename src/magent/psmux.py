@@ -270,6 +270,80 @@ def has_session(
         return result.returncode == 0
 
 
+# One ``list-clients`` call's own budget. It only has to be longer than a healthy
+# psmux's answer; ``await_new_client`` clamps it to what is left of its deadline.
+CLIENT_LIST_TIMEOUT_S = 3.0
+
+
+def client_count(
+    name: str, psmux: str | None = None, *, timeout: float = CLIENT_LIST_TIMEOUT_S
+) -> int | None:
+    """How many clients psmux lists for the session on socket ``name``.
+
+    ``None`` is "could not say" (no binary, a spawn error, a timeout, a
+    non-zero exit) and is never the same answer as 0: a caller deciding whether
+    an attach worked must not read a psmux that did not answer as "no client".
+
+    The count is only meaningful as a DELTA. A fresh detached session already
+    reports one pseudo-client of its own (pinned live by
+    ``tests/platform/test_real_psmux.py``), so "no clients" is not the state
+    before an attach -- ``await_new_client`` compares against a baseline taken
+    first. ``-L <name>`` names the socket, and magent runs one session per
+    socket, so no ``-t`` is needed to say which session is meant.
+    """
+    binary = psmux or find_psmux()
+    if not binary:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "-L", name, "list-clients"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            creationflags=_SPAWN_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    text = result.stdout.decode("utf-8", errors="replace")
+    return sum(1 for line in text.splitlines() if line.strip())
+
+
+def await_new_client(
+    name: str,
+    baseline: int,
+    psmux: str | None = None,
+    *,
+    timeout_s: float,
+    interval_s: float = 0.25,
+) -> bool:
+    """True once the session on socket ``name`` lists MORE clients than
+    ``baseline``, checked until ``timeout_s`` runs out.
+
+    This is psmux's own truth about an attach: whether the terminal window
+    exists says nothing about whether the ``attach`` inside it was accepted
+    (psmux refuses a nested one and the window closes ~0.1s later). Polled
+    rather than awaited because the client appears some time after the spawn.
+    Always checks at least once, a call that fails to answer counts as "not
+    yet", and a call is clamped to what is left of the deadline so the whole
+    wait stays bounded by roughly ``timeout_s``. Never retries the attach.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        count = client_count(
+            name,
+            psmux,
+            timeout=max(0.2, min(CLIENT_LIST_TIMEOUT_S, remaining)),
+        )
+        if count is not None and count > baseline:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval_s)
+
+
 def _probe_live(names: list[str], binary: str, timeout: float | None) -> set[str]:
     """One fan-out pass: which of ``names`` answer ``has-session -t``.
 
