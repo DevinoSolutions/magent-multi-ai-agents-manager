@@ -373,7 +373,7 @@ input keeps the plain line-based prompt.
 
 **Find a session by what was said in it.** In the `magent sessions` switcher,
 typing also searches your Claude Code conversations. Type words you remember
-from a chat (`voicelabs billing`, `stripe webh` — every word counts as the start
+from a chat (`invoice retry`, `stripe webh` — every word counts as the start
 of a word) and, once you pause, the sessions where they were said are listed
 after the ones whose names match, each with the line it was said in:
 

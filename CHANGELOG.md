@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Find a session by what was said in it.** In `magent sessions`, typing now
   also searches your Claude Code conversations: type words you remember from a
-  chat (`voicelabs billing`, `stripe webh`) and, once you pause, the sessions
+  chat (`invoice retry`, `stripe webh`) and, once you pause, the sessions
   where they were said are listed after the ones whose names match, each with
   a one-line snippet of the message. A chat counts for a session when its agent
   runs in that session now, or when it started in the session's project folder
