@@ -128,6 +128,13 @@ def default_config_dir() -> Path:
     return Path.home() / ".claude"
 
 
+def projects_root(config_dir: Path | None = None) -> Path:
+    """The folder holding every project's conversations in this store:
+    ``<config dir>/projects`` (the default ``~/.claude`` store when None)."""
+    root = config_dir if config_dir is not None else default_config_dir()
+    return root / "projects"
+
+
 def _projects_dir(config_dir: Path | None, project_dir: str) -> Path:
     """Where this store keeps ``project_dir``'s conversations.
 
@@ -137,8 +144,7 @@ def _projects_dir(config_dir: Path | None, project_dir: str) -> Path:
     that config dir is the profile, not ``~``. None means the default store, so
     every caller that names no account reads exactly the path it always did.
     """
-    root = config_dir if config_dir is not None else default_config_dir()
-    return root / "projects" / encode_claude_project_path(project_dir)
+    return projects_root(config_dir) / encode_claude_project_path(project_dir)
 
 
 def has_claude_session(project_dir: str, config_dir: Path | None = None) -> bool:

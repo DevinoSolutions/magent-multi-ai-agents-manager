@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Find a session by what was said in it.** In `magent sessions`, typing now
+  also searches your Claude Code conversations: type words you remember from a
+  chat (`voicelabs billing`, `stripe webh`) and, once you pause, the sessions
+  where they were said are listed after the ones whose names match, each with
+  a one-line snippet of the message. A chat counts for a session when its agent
+  runs in that session now, or when it started in the session's project folder
+  and no other session shares that folder; older chats that belong to no
+  listed session are not shown yet. The index (`~/.magent/search/chats.db`,
+  built with Python's own SQLite, no extra install) catches up in the
+  background each time the switcher opens, and magent only reads the
+  transcripts. The first build can take a minute; until then the switcher
+  matches names only and says so. An empty query, row numbers, `q` and piped
+  input behave exactly as before.
 - **Every magent Windows Terminal tab can wear its own icon.** Windows Terminal
   has no per-tab icon flag; the icon is the profile's, and magent opened every
   tab with the default one. A launch (`--go`, `attach`, node windows) now

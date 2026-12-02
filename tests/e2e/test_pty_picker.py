@@ -352,6 +352,81 @@ class TestTheSessionSwitcherFiltersTheSameWay:
         assert status == 0, f"did not exit cleanly\n{pty.transcript}"
 
 
+class TestTheSessionSwitcherFindsWhatWasSaid:
+    def test_a_word_from_a_chat_finds_its_session(self, tmp_path):
+        """Type a word that is in no session's name, only in one session's
+        conversation: that session is listed under the content heading with
+        the line it was said in, marked, and Enter attaches it. The index is
+        built beforehand into the child's tmp home, so the background first
+        build has nothing left to do and the answer does not race it."""
+        from magent import chat_search
+        from magent.sessions.claude import encode_claude_project_path
+
+        home = tmp_path / "home"
+        home.mkdir()
+        work = tmp_path / "work"
+        work.mkdir()
+        bin_dir = tmp_path / "bin"
+        rec_dir = tmp_path / "rec"
+        _write_shim(bin_dir, rec_dir)
+
+        names = ["alpha-api", "beta-web", "gamma-webdocs"]
+        projects = []
+        for name in names:
+            path = tmp_path / "projects" / name
+            path.mkdir(parents=True)
+            projects.append((name, path))
+        cfg = tmp_path / "magent.config.json"
+        cfg.write_text(_config_json(projects), encoding="utf-8")
+
+        target = projects[2][1]
+        root = home / ".claude" / "projects"
+        transcript = (
+            root
+            / encode_claude_project_path(str(target))
+            / "0f0f0f0f-1111-2222-3333-444444444444.jsonl"
+        )
+        transcript.parent.mkdir(parents=True)
+        record = {
+            "type": "user",
+            "cwd": str(target),
+            "message": {"role": "user", "content": "the zebrafish import times out"},
+        }
+        transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        db = home / ".magent" / "search" / "chats.db"
+        assert chat_search.update(db=db, root=root) is not None
+
+        env = _child_env(home)
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+
+        pty = _spawn(env, work, "--config", str(cfg), dimensions=(30, 120))
+        try:
+            pty.expect("Open session switcher")
+            pty.send_line("s")
+            pty.expect("psmux sessions")
+            pty.expect("gamma-webdocs")  # the unfiltered list painted
+            pty.send_keys("zebra")
+            pty.expect("said in a conversation")
+            pty.expect("> 3   gamma-webdocs")
+            pty.expect("zebrafish import")
+            pty.send_keys(ENTER)
+            attach = _await_attach(pty, rec_dir, 30.0)
+            pty.send_line("q")
+            pty.send_line("q")
+            status = pty.wait_exit()
+        finally:
+            pty.close()
+
+        assert attach is not None, (
+            f"nothing ever attached\n--- recorded psmux calls ---\n"
+            f"{_recorded_debug(rec_dir)}\n--- transcript ---\n{pty.transcript}"
+        )
+        assert attach == ["-L", "gamma-webdocs", "attach"], (
+            f"attached to the wrong session: {attach}\n{pty.transcript}"
+        )
+        assert status == 0, f"did not exit cleanly\n{pty.transcript}"
+
+
 class TestALongSessionListFitsTheTerminal:
     def test_the_list_scrolls_and_end_reaches_the_last_session(self, tmp_path):
         """Forty sessions in a 24-row terminal: the switcher shows a window of
