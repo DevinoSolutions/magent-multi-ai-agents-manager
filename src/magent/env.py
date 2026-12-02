@@ -352,6 +352,16 @@ def editor_command() -> str:
     return os.environ.get("EDITOR", "xdg-open")
 
 
+def claude_config_dir() -> Path | None:
+    """Claude Code's ``CLAUDE_CONFIG_DIR``, or None when unset or empty.
+
+    Host-infrastructure, not magent config: Claude Code reads it, and with it
+    set its global config file is ``<dir>/.claude.json`` instead of
+    ``~/.claude.json``. magent only ever READS that file (folder trust)."""
+    value = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    return Path(value).expanduser() if value.strip() else None
+
+
 def local_username() -> str:
     """The login name of the user running magent: USERNAME on Windows, USER on
     POSIX, "" when neither is set.

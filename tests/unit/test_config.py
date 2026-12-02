@@ -456,7 +456,7 @@ class TestTextWithNoUtf8FormIsRefusedAtLoad:
         path, _ = _deep_config(tmp_path, '"ok"')
         assert load_config(path).projects[0].path == "api"
         assert capsys.readouterr().err == (
-            "Warning: unknown config key: projects[0].note\n"
+            'Warning: unknown config key: projects[0].note (did you mean "node"?)\n'
         )
 
     @pytest.mark.parametrize(
@@ -870,3 +870,73 @@ class TestIdleReapSettings:
 
         d = settings_to_dict(Settings())
         assert d["idleReap"] == {"enabled": True, "afterMinutes": 120}
+
+
+class TestAnUnknownKeySuggestsTheOneMeant:
+    """The unknown-key warning keeps its wording and stream, and adds a "did
+    you mean" when a valid key at that level is the likely intent: a known
+    confusion first (``name`` for ``title``), then the closest spelling."""
+
+    def _warnings(self, tmp_config, capsys, **extra) -> list[str]:
+        payload: dict[str, object] = {
+            "version": SCHEMA_VERSION,
+            "projects": [{"path": "api"}],
+        }
+        payload.update(extra)
+        load_config(tmp_config(payload))
+        captured = capsys.readouterr()
+        assert "unknown config key" not in captured.out
+        return [ln for ln in captured.err.splitlines() if "unknown config key" in ln]
+
+    def test_a_project_name_is_pointed_at_title(self, tmp_config, capsys):
+        warnings = self._warnings(
+            tmp_config, capsys, projects=[{"path": "api", "name": "API"}]
+        )
+        assert warnings == [
+            'Warning: unknown config key: projects[0].name (did you mean "title"?)'
+        ]
+
+    def test_a_window_title_is_pointed_at_name(self, tmp_config, capsys):
+        warnings = self._warnings(
+            tmp_config,
+            capsys,
+            projects=[{"path": "api", "windows": [{"title": "left"}]}],
+        )
+        assert warnings == [
+            (
+                "Warning: unknown config key: projects[0].windows[0].title"
+                ' (did you mean "name"?)'
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        ("key", "meant"),
+        [("titel", "title"), ("cloud_task", "cloudTask"), ("CloudTask", "cloudTask")],
+    )
+    def test_a_misspelling_gets_the_closest_valid_key(
+        self, tmp_config, capsys, key, meant
+    ):
+        warnings = self._warnings(
+            tmp_config, capsys, projects=[{"path": "api", key: "Fix it"}]
+        )
+        assert warnings == [
+            f'Warning: unknown config key: projects[0].{key} (did you mean "{meant}"?)'
+        ]
+
+    def test_a_settings_typo_is_matched_at_its_own_level(self, tmp_config, capsys):
+        warnings = self._warnings(tmp_config, capsys, settings={"defaultTol": "x"})
+        assert warnings == [
+            (
+                "Warning: unknown config key: settings.defaultTol"
+                ' (did you mean "defaultTool"?)'
+            )
+        ]
+
+    def test_nothing_close_keeps_the_plain_warning(self, tmp_config, capsys):
+        warnings = self._warnings(
+            tmp_config, capsys, projects=[{"path": "api", "zzzqqq": 1}]
+        )
+        assert warnings == ["Warning: unknown config key: projects[0].zzzqqq"]
+
+    def test_a_confusion_never_leaks_to_another_level(self):
+        assert config_module._key_hint("name", {"columns", "rows"}, "layout") is None
