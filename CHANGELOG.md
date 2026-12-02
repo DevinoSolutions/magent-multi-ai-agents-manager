@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.23.0] - 2026-12-01
+
 ### Added
 
 - **Every magent Windows Terminal tab can wear its own icon.** Windows Terminal
@@ -2387,6 +2389,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.23.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.3...v3.23.0
 [3.22.3]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.2...v3.22.3
 [3.22.2]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.1...v3.22.2
 [3.22.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.0...v3.22.1
