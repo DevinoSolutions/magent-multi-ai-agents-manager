@@ -28,6 +28,7 @@ import functools
 import io
 import ipaddress
 import json
+import os
 import socket
 import threading
 import time
@@ -37,6 +38,7 @@ from urllib.parse import unquote
 
 from magent import control, events, fleetview, link_staged, projects, uploads, wire
 from magent.log import get_logger, log_safe
+from magent.paths import find_config
 from magent.sessions import upload_limit_text
 from magent.wire import WireError
 
@@ -304,6 +306,13 @@ class Meta:
     write_allowed: bool
     limits: Limits
     link: LinkInfo
+    # The config file this serve reads, for a desktop app that must hand the
+    # SAME file to `magent --config <p> open` (a serve started with --config X
+    # or from another directory is invisible to a process the app spawns from
+    # its own cwd). Present only for a LOOPBACK caller, decided by the socket
+    # peer through `caller_for`: a path can carry the user's name, so a tailnet
+    # or linked (relay) caller gets null.
+    config_path: str | None
 
 
 @dataclass(frozen=True)
@@ -761,8 +770,21 @@ def _meta(call: Call) -> ApiResponse:
             write_allowed=write_refusal(call.caller) is None,
             limits=Limits(call.ctx.upload_max_bytes, control.PANE_LINES_MAX),
             link=LinkInfo(state=_link_state()),
+            config_path=_config_path_for(call),
         )
     )
+
+
+def _config_path_for(call: Call) -> str | None:
+    """The config path as an ABSOLUTE path, for a loopback caller only
+    (``Meta``). ``find_config`` returns ``--config`` unresolved, so a serve
+    started with a relative one must be made absolute here -- a client in
+    another working directory cannot use ``magent.config.json``. Same
+    ``os.path.abspath`` upload_server applies to the config it hands its
+    children."""
+    if call.caller.kind != "loopback":
+        return None
+    return os.path.abspath(find_config(call.ctx.config_path))
 
 
 def _health(call: Call) -> ApiResponse:

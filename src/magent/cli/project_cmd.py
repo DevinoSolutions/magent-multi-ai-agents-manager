@@ -45,7 +45,7 @@ from magent.cli.config_io import (
     _sublist,
     _validate_config_text,
 )
-from magent.config import default_config
+from magent.config import MagentConfig, default_config
 from magent.paths import find_config
 from magent.style import style
 from magent.titles import get_leaf_name
@@ -328,6 +328,18 @@ def create_project(
 def _open_only(config_file: Path, name: str) -> int:
     """Bring up ONLY ``name`` through the normal launch path -- the project
     checklist's own selection (``RunOpts.only``). No fleet-wide re-tile."""
+    return _open_one(_load_config_or_exit(config_file), config_file, name)
+
+
+def _open_one(
+    cfg: MagentConfig, config_file: Path, name: str, *, services: bool = True
+) -> int:
+    """The single-window launch both ``magent new --open`` and ``magent open``
+    drive: ``name`` only, into the first free tile, nothing else moved.
+
+    Returns the launch's exit code. ``services=False`` (``magent open``) skips
+    the serve ensure, the Alt+V listener wiring and the psmux priority sweep --
+    see ``RunOpts.services``; the default keeps every other caller as it was."""
     from magent import nodes  # heavy subsystem: in-body per policy
     from magent.cli.node_onboard import ready_gate
     from magent.launch import (  # heavy subsystem: in-body per policy
@@ -335,7 +347,6 @@ def _open_only(config_file: Path, name: str) -> int:
         run_magent,
     )
 
-    cfg = _load_config_or_exit(config_file)
     only = frozenset({name})
     # The same node-readiness gate the menu's and `--go`'s launch path runs.
     cfg = ready_gate(
@@ -349,6 +360,7 @@ def _open_only(config_file: Path, name: str) -> int:
             config_path=str(config_file),
             only=only,
             fill_free_slot=True,
+            services=services,
         ),
     )
 
