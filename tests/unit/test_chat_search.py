@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 from pathlib import Path
 
@@ -466,3 +467,17 @@ class TestChatSearch:
             chat_search.index_path() == Path.home() / ".magent" / "search" / "chats.db"
         )
         assert str(chat_search.index_path()).startswith(str(Path.home()))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_the_index_is_private_to_the_user(tmp_path):
+    # The index holds full conversation text: dir 0700, file 0600, set
+    # explicitly because hosted-runner homes carry ACLs that ignore umask.
+    import stat
+
+    db = tmp_path / "search" / "chats.db"
+    root = tmp_path / "claude" / "projects"
+    root.mkdir(parents=True)
+    chat_search.update(db=db, root=root)
+    assert stat.S_IMODE(db.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db.stat().st_mode) == 0o600

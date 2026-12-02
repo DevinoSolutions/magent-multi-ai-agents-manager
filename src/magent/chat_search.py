@@ -221,6 +221,10 @@ def _check_version(conn: sqlite3.Connection) -> None:
 
 def _open_writer(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        # The index holds full conversation text. Hosted-runner homes carry
+        # POSIX ACLs that ignore umask, so chmod explicitly.
+        db.parent.chmod(0o700)
     conn = sqlite3.connect(db, timeout=_WRITE_TIMEOUT_S)
     try:
         _check_version(conn)
@@ -229,6 +233,8 @@ def _open_writer(db: Path) -> sqlite3.Connection:
         conn.executescript(_SCHEMA)
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         conn.commit()
+        if os.name == "posix":
+            db.chmod(0o600)
     except BaseException:
         conn.close()
         raise
