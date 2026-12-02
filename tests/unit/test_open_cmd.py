@@ -1,0 +1,480 @@
+"""`magent open` -- attach ONE existing local session by its exact id.
+
+The desktop app's Attach button spawns `magent --config <p> open --json -- <id>`.
+Everything here runs on a `FakePlatform` plus a real on-disk fake `psmux`
+binary (the liveness probe is a genuine subprocess); nothing opens a window,
+reads a real config or touches a real `~/.magent`.
+
+The exit codes are a contract with the app: 0 / 1 / 3 / 5, and NEVER 2 -- 2 is
+Click's usage error, which on a magent that predates `open` is the only thing
+an unknown command can answer, so the app reads 2 as "update magent".
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from magent import cli, launch, psmux
+from tests.conftest import FakePlatform
+from tests.unit._fake_psmux import make_fake_psmux
+
+
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    """A config with two local projects, a cloud pane and a disabled one; a
+    fake psmux where ONLY `caramel` is live; a FakePlatform that supports
+    psmux; spies on the three machine-wide side effects."""
+    for name in ("caramel", "other", "Mixed"):
+        (tmp_path / name).mkdir()
+    fake = make_fake_psmux(tmp_path, live=["caramel", "cloudy", "Mixed"])
+    monkeypatch.setattr(psmux, "find_psmux", lambda: fake.path)
+
+    plat = FakePlatform(supports_psmux=True, supports_hotkey=True)
+    monkeypatch.setattr("magent.launch.get_platform", lambda: plat)
+    real_attach = plat.attach_psmux
+
+    def _attach(session_name, title, *rest, **kw):
+        real_attach(session_name, title, *rest, **kw)
+        plat._register_window(title)
+
+    monkeypatch.setattr(plat, "attach_psmux", _attach)
+    monkeypatch.setattr(
+        psmux,
+        "has_session",
+        lambda name, psmux=None, timeout=None: (
+            name in plat.psmux_sessions or name in ("caramel", "Mixed")
+        ),
+    )
+
+    side_effects: dict[str, list[object]] = {"serve": [], "hotkey": [], "boost": []}
+    monkeypatch.setattr(
+        launch, "ensure_upload_server", lambda *a, **k: side_effects["serve"].append(a)
+    )
+    monkeypatch.setattr(
+        launch,
+        "start_hotkey_listener",
+        lambda *a, **k: side_effects["hotkey"].append(a) or 4242,
+    )
+    monkeypatch.setattr(
+        psmux, "boost_priority", lambda: side_effects["boost"].append(1) or 0
+    )
+    monkeypatch.setattr(launch.tailnet, "ip4", lambda: None)
+
+    def write(**settings: object) -> str:
+        cfg = {
+            "version": 4,
+            "projects": [
+                {"path": str(tmp_path / "caramel"), "title": "caramel"},
+                {"path": str(tmp_path / "other"), "title": "other"},
+                {"path": str(tmp_path / "Mixed"), "title": "Mixed"},
+                {"path": str(tmp_path / "gone"), "title": "gone"},
+                {"path": str(tmp_path / "off"), "title": "off", "enabled": False},
+                {"path": str(tmp_path / "cloudy"), "title": "cloudy", "node": "cloud"},
+            ],
+            "layout": {"columns": 3, "rows": 1},
+            "settings": {
+                "psmux": True,
+                "uploadServer": True,
+                "uploadPort": 9911,
+                "tools": {"claude": "claude"},
+                "defaultTool": "claude",
+                **settings,
+            },
+        }
+        path = tmp_path / "magent.config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(path)
+
+    class Desk:
+        pass
+
+    d = Desk()
+    d.plat = plat
+    d.fake = fake
+    d.write = write
+    d.side_effects = side_effects
+    d.tmp = tmp_path
+    return d
+
+
+def _run(runner, cfg: str, *args: str):
+    return runner.invoke(cli.main, ["--config", cfg, "open", *args])
+
+
+def _envelope(result) -> dict:
+    """stdout must be exactly ONE JSON document -- nothing else on it."""
+    return json.loads(result.stdout)
+
+
+class TestOpening:
+    def test_a_live_session_without_a_window_is_opened(self, runner, desk):
+        cfg = desk.write()
+        result = _run(runner, cfg, "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result) == {
+            "ok": True,
+            "data": {"opened": True, "already_open": False},
+        }
+        assert [c[0] for c in desk.plat.attached_psmux] == ["caramel"]
+        assert desk.plat.focused == []
+
+    def test_the_window_is_titled_through_make_title_and_tiled_alone(
+        self, runner, desk
+    ):
+        desk.plat._windows.update({"magent:a": 11, "magent:b": 12})
+        cfg = desk.write()
+        result = _run(runner, cfg, "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        # The title is the grammar's, not a hand-built string.
+        assert [c[1] for c in desk.plat.attached_psmux] == ["magent:caramel"]
+        # Only the new window moved, into the first free tile (2 of 3 held).
+        assert [h for h, _ in desk.plat.moved] == [desk.plat._windows["magent:caramel"]]
+        assert desk.plat.moved[0][1].x == 1280
+
+    def test_the_launch_is_called_with_services_off_and_the_row_name(
+        self, runner, desk, monkeypatch
+    ):
+        seen: list[tuple] = []
+
+        def _spy(cfg, config_file, name, *, services=True):
+            seen.append((name, services, str(config_file)))
+            return 0
+
+        monkeypatch.setattr("magent.cli.open_cmd._open_one", _spy)
+        cfg = desk.write()
+        result = _run(runner, cfg, "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert seen == [("caramel", False, cfg)]
+
+    def test_a_session_id_is_the_sanitized_name_but_the_project_name_launches(
+        self, runner, desk, monkeypatch
+    ):
+        # `config_sessions` rows carry name AND the psmux-safe `session`; the id
+        # the app sends is the latter, `RunOpts.only` keys on the former.
+        (desk.tmp / "my.proj").mkdir()
+        cfg_path = desk.write()
+        raw = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        raw["projects"].append({"path": str(desk.tmp / "my.proj"), "title": "my.proj"})
+        Path(cfg_path).write_text(json.dumps(raw), encoding="utf-8")
+        monkeypatch.setattr(
+            psmux, "live_sessions", lambda names, psmux=None, **k: list(names)
+        )
+        seen: list[str] = []
+        monkeypatch.setattr(
+            "magent.cli.open_cmd._open_one",
+            lambda cfg, f, name, *, services=True: seen.append(name) or 0,
+        )
+        result = _run(runner, cfg_path, "--json", "--", "my-proj")
+        assert result.exit_code == 0, result.output
+        assert seen == ["my.proj"]
+
+    def test_human_mode_says_so_on_stdout(self, runner, desk):
+        result = _run(runner, desk.write(), "caramel")
+        assert result.exit_code == 0, result.output
+        assert "opened caramel" in result.stdout
+
+
+class TestAlreadyOpenIsFocusedNeverDuplicated:
+    def test_prefix_on_focuses_the_magent_window(self, runner, desk, monkeypatch):
+        desk.plat._windows["magent:caramel"] = 77
+        called: list[object] = []
+        monkeypatch.setattr(
+            "magent.cli.open_cmd._open_one", lambda *a, **k: called.append(a) or 0
+        )
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"] == {"opened": False, "already_open": True}
+        assert desk.plat.focused == [77]
+        assert called == []  # run_magent was never reached
+        assert desk.plat.attached_psmux == []
+
+    def test_a_badged_title_still_matches_under_the_prefix(self, runner, desk):
+        desk.plat._windows["magent:[!] caramel"] = 78
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"]["already_open"] is True
+        assert desk.plat.focused == [78]
+
+    def test_prefix_off_matches_the_bare_title_exactly(self, runner, desk, monkeypatch):
+        desk.plat._windows["caramel"] = 79
+        called: list[object] = []
+        monkeypatch.setattr(
+            "magent.cli.open_cmd._open_one", lambda *a, **k: called.append(a) or 0
+        )
+        result = _run(
+            runner, desk.write(windowTitlePrefix=False), "--json", "--", "caramel"
+        )
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"] == {"opened": False, "already_open": True}
+        assert desk.plat.focused == [79]
+        assert called == []
+
+    def test_prefix_off_does_not_mistake_a_substring_title_for_the_window(
+        self, runner, desk
+    ):
+        desk.plat._windows["caramel-notes"] = 80  # someone else's window
+        result = _run(
+            runner, desk.write(windowTitlePrefix=False), "--json", "--", "caramel"
+        )
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"] == {"opened": True, "already_open": False}
+        assert desk.plat.focused == []
+
+    def test_a_refused_focus_falls_back_to_flashing_the_window(
+        self, runner, desk, monkeypatch
+    ):
+        desk.plat._windows["magent:caramel"] = 81
+        monkeypatch.setattr(desk.plat, "focus_window", lambda _h: False)
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert desk.plat.flashed == [81]
+        assert _envelope(result)["data"]["already_open"] is True
+
+
+class TestExactMatchOnly:
+    @pytest.mark.parametrize("wrong", ["cara", "aramel", "Caramel", "CARAMEL", "c"])
+    def test_a_substring_prefix_or_other_case_attaches_nothing(
+        self, runner, desk, monkeypatch, wrong
+    ):
+        called: list[object] = []
+        monkeypatch.setattr(
+            "magent.cli.open_cmd._open_one", lambda *a, **k: called.append(a) or 0
+        )
+        result = _run(runner, desk.write(), "--json", "--", wrong)
+        assert result.exit_code == 5
+        error = _envelope(result)["error"]
+        assert (error["code"], error["details"]["reason"]) == (
+            "not_found",
+            "unknown_session",
+        )
+        assert called == []
+        assert desk.plat.attached_psmux == []
+
+    def test_the_case_sensitive_id_with_capitals_opens(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "Mixed")
+        assert result.exit_code == 0, result.output
+        assert [c[0] for c in desk.plat.attached_psmux] == ["Mixed"]
+
+    def test_a_disabled_project_is_unknown(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "off")
+        assert result.exit_code == 5
+        assert _envelope(result)["error"]["details"]["reason"] == "unknown_session"
+
+    def test_an_id_that_looks_like_an_option_is_data_after_the_separator(
+        self, runner, desk
+    ):
+        result = _run(runner, desk.write(), "--json", "--", "-x")
+        assert result.exit_code == 5  # not Click's usage error
+        assert _envelope(result)["error"]["details"]["reason"] == "unknown_session"
+
+
+class TestRefusals:
+    def test_a_dead_session_is_refused_and_never_created(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "other")
+        assert result.exit_code == 5
+        error = _envelope(result)["error"]
+        assert (error["code"], error["details"]["reason"]) == ("not_found", "not_live")
+        # run_magent would have CREATED a fresh agent session for it.
+        assert desk.plat.launched_psmux == []
+        assert desk.plat.attached_psmux == []
+
+    def test_a_cloud_pane_is_refused_by_name(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "cloudy")
+        assert result.exit_code == 5
+        error = _envelope(result)["error"]
+        assert (error["code"], error["details"]["reason"]) == (
+            "not_found",
+            "cloud_pane",
+        )
+        assert desk.plat.attached_psmux == []
+
+    def test_a_missing_folder_is_not_reported_as_opened(
+        self, runner, desk, monkeypatch
+    ):
+        # `run_magent` prints "SKIP: ... not found" and still returns 0.
+        monkeypatch.setattr(
+            psmux, "live_sessions", lambda names, psmux=None, **k: list(names)
+        )
+        result = _run(runner, desk.write(), "--json", "--", "gone")
+        assert result.exit_code == 3
+        assert _envelope(result)["error"]["details"]["reason"] == "path_missing"
+        assert desk.plat.attached_psmux == []
+
+    def test_not_windows_is_unavailable(self, runner, desk, monkeypatch):
+        plain = FakePlatform(supports_psmux=False)
+        monkeypatch.setattr("magent.launch.get_platform", lambda: plain)
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 3
+        error = _envelope(result)["error"]
+        assert error["code"] == "unavailable"
+        assert error["details"]["reason"] == "unsupported_platform"
+        assert "Windows" in error["message"]
+
+    def test_no_psmux_is_unavailable_not_a_silent_success(
+        self, runner, desk, monkeypatch
+    ):
+        monkeypatch.setattr(psmux, "find_psmux", lambda: None)
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 3
+        assert _envelope(result)["error"]["details"]["reason"] == "psmux_missing"
+        assert desk.plat.attached_psmux == []
+
+    def test_a_missing_wt_is_unavailable(self, runner, desk, monkeypatch):
+        def _no_wt(*_a, **_k):
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+
+        monkeypatch.setattr(desk.plat, "attach_psmux", _no_wt)
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 3
+        assert _envelope(result)["error"]["details"]["reason"] == "launch_failed"
+
+    def test_a_launch_that_returns_nonzero_is_unavailable(
+        self, runner, desk, monkeypatch
+    ):
+        monkeypatch.setattr("magent.cli.open_cmd._open_one", lambda *a, **k: 2)
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 3
+        error = _envelope(result)["error"]
+        assert error["code"] == "unavailable"
+        assert error["details"] == {"reason": "launch_failed", "launch_rc": 2}
+
+    def test_a_non_interactive_logon_session_is_refused_not_handed_off(
+        self, runner, desk, monkeypatch
+    ):
+        headless = FakePlatform(
+            supports_psmux=True, interactive_session=False, supports_handoff=True
+        )
+        monkeypatch.setattr("magent.launch.get_platform", lambda: headless)
+        monkeypatch.setenv("MAGENT_SESSION0_POLICY", "refuse")
+        monkeypatch.setattr("magent.env._cached_env", None)
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 3
+        assert _envelope(result)["error"]["details"]["reason"] == "session0"
+        assert headless.attached_psmux == []
+        assert headless.handoffs == []  # a click never starts a scheduled task
+
+
+class TestBrokenConfig:
+    def test_an_unreadable_config_is_exit_1_with_an_object_error(self, runner, desk):
+        cfg = desk.write()
+        Path(cfg).write_text("{ this is not json", encoding="utf-8")
+        result = _run(runner, cfg, "--json", "--", "caramel")
+        assert result.exit_code == 1
+        error = _envelope(result)["error"]
+        assert isinstance(error, dict)  # the app trusts {code, message}, not a string
+        assert error["code"] == "unavailable"
+        assert error["details"]["reason"] == "invalid_config"
+        assert desk.plat.attached_psmux == []
+
+    def test_a_missing_config_is_exit_1_too(self, runner, desk):
+        result = _run(
+            runner, str(desk.tmp / "nope" / "magent.config.json"), "--json", "--", "x"
+        )
+        assert result.exit_code == 1
+        error = _envelope(result)["error"]
+        assert error["details"]["reason"] == "invalid_config"
+
+    def test_the_error_code_is_in_the_closed_wire_vocabulary(self, runner, desk):
+        from magent import wire
+
+        cfg = desk.write()
+        Path(cfg).write_text("[]", encoding="utf-8")
+        result = _run(runner, cfg, "--json", "--", "caramel")
+        code = _envelope(result)["error"]["code"]
+        assert code in wire.STATUS
+
+
+class TestNeverExitsTwo:
+    """2 is Click's usage error -- the app's "this magent has no `open`"."""
+
+    @pytest.mark.parametrize(
+        "session", ["caramel", "other", "cloudy", "nope", "gone", "off"]
+    )
+    def test_no_outcome_of_open_is_exit_2(self, runner, desk, session):
+        result = _run(runner, desk.write(), "--json", "--", session)
+        assert result.exit_code in (0, 1, 3, 5)
+
+    def test_a_missing_argument_is_Clicks_own_usage_error(self, runner, desk):
+        result = _run(runner, desk.write(), "--json")
+        assert result.exit_code == 2  # the only way to get a 2, and not ours
+
+
+class TestJsonStdoutIsOneEnvelope:
+    def test_the_launch_paths_chatter_goes_to_stderr(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert result.stdout.count("\n") == 1  # exactly one line: the envelope
+        json.loads(result.stdout)
+        # run_magent's own human text did get printed -- on the other stream.
+        assert "screen(s)" in result.stderr or "tile" in result.stderr
+
+    def test_a_failure_prints_only_the_envelope_on_stdout(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "nope")
+        assert result.stdout.count("\n") == 1
+        assert _envelope(result)["ok"] is False
+
+    def test_human_mode_errors_go_to_stderr(self, runner, desk):
+        result = _run(runner, desk.write(), "nope")
+        assert result.exit_code == 5
+        assert result.stdout == ""
+        assert "no configured local session" in result.stderr
+
+
+class TestOpenStartsNoServerNoListenerNoSweep:
+    """The safety pin. A click must not change machine-wide state: no serve
+    ensure, no Alt+V listener (re)wiring (it kills and respawns a live one
+    whose target differs), no psmux priority sweep. Every one of these tests
+    fails if `open` stops passing `services=False`, or if a fourth effect is
+    added to the phase without the switch."""
+
+    def _nothing(self, desk) -> None:
+        assert desk.side_effects == {"serve": [], "hotkey": [], "boost": []}
+
+    def test_a_fresh_open_runs_none_of_the_three(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"]["opened"] is True
+        assert [c[0] for c in desk.plat.attached_psmux] == [
+            "caramel"
+        ]  # real launch ran
+        self._nothing(desk)
+
+    def test_an_already_open_open_runs_none_of_the_three(self, runner, desk):
+        desk.plat._windows["magent:caramel"] = 90
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"]["already_open"] is True
+        self._nothing(desk)
+
+    def test_a_refused_open_runs_none_of_the_three(self, runner, desk):
+        result = _run(runner, desk.write(), "--json", "--", "other")
+        assert result.exit_code == 5
+        self._nothing(desk)
+
+    def test_the_same_launch_through_new_open_still_runs_all_three(self, runner, desk):
+        """Control: the spies work, and `magent new --open`'s path is intact."""
+        from magent.cli.project_cmd import _open_only
+
+        assert _open_only(Path(desk.write()), "caramel") == 0
+        assert [len(desk.side_effects[k]) for k in ("serve", "hotkey", "boost")] == [
+            1,
+            1,
+            1,
+        ]
+
+
+class TestTheCommandIsRegistered:
+    def test_help_names_the_contract(self, runner):
+        result = runner.invoke(cli.main, ["open", "--help"])
+        assert result.exit_code == 0
+        for needle in ("exact", "--json", "0 opened", "5 not found"):
+            assert needle in result.output.replace("\n", " ").replace("  ", " ")

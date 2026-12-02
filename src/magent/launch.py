@@ -1068,6 +1068,16 @@ class RunOpts:
     # now". A plain launch tiles its new windows from slot 0, which is right
     # for a fresh grid and lands on top of the first window in a live one.
     fill_free_slot: bool = False
+    # The three machine-wide side effects `_start_psmux_and_upload` runs after
+    # it attaches: ensure `magent serve`, (re)aim the system-wide Alt+V
+    # listener at it, and sweep psmux process priorities by image name. A
+    # launch the USER asked for wants all three, so True is the default and
+    # every existing caller is unchanged. `magent open` -- one click on a
+    # desktop app's Attach button -- passes False: it attaches, syncs the tab
+    # profile and tiles into a free slot, and must never start a server, kill
+    # and respawn a live keyboard hook whose target differs, or touch
+    # processes it did not spawn.
+    services: bool = True
 
 
 @dataclass
@@ -2558,10 +2568,13 @@ def _start_psmux_and_upload(
         # psmux SERVER is a grandchild forked by the one-shot client, and a
         # Windows priority class is not inherited across that. Failure is never
         # this path's problem -- the sessions are up either way.
-        try:
-            psmux.boost_priority()
-        except OSError as exc:
-            get_logger("launch").warning("psmux boost: priority sweep failed (%s)", exc)
+        if opts.services:
+            try:
+                psmux.boost_priority()
+            except OSError as exc:
+                get_logger("launch").warning(
+                    "psmux boost: priority sweep failed (%s)", exc
+                )
         click.echo(
             f"\n  {style('#', fg='yellow')} psmux: {style(str(len(psmux_windows)), fg='yellow', bold=True)} sessions"
             f" {style('(synced with mobile)', dim=True)}"
@@ -2570,6 +2583,9 @@ def _start_psmux_and_upload(
             f"  {style('From SSH:', dim=True)} {style('psmux -L <name> attach', fg='cyan')}"
             f" {style('or', dim=True)} {style('magent sessions', fg='cyan')}"
         )
+
+        if not opts.services:
+            return
 
         # The sessions above were refused at the psmux choke point in Session
         # 0; the server and listener below would be refused at theirs, so say

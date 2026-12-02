@@ -275,6 +275,17 @@
         },
         "link": {
           "$ref": "#/$defs/LinkInfo"
+        },
+        "config_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Config Path"
         }
       },
       "required": [
@@ -284,7 +295,8 @@
         "caps",
         "write_allowed",
         "limits",
-        "link"
+        "link",
+        "config_path"
       ],
       "title": "Meta",
       "type": "object",

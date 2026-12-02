@@ -627,6 +627,20 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
         ),
     ),
     (
+        "magent open [--json] -- <session>",
+        (
+            "Open ONE running local session in its own terminal window -- what "
+            "the desktop app's Attach button runs. The id is matched exactly "
+            "(case-sensitive, no fuzzy match); a session that is not running is "
+            "refused, never created; a window that is already open is focused "
+            "instead of duplicated. Only the new window is tiled, into the "
+            "first free slot. Starts no server, wires no Alt+V listener, "
+            "sweeps no priorities. Exit codes: 0 opened or focused, 1 config "
+            "unreadable, 3 cannot open here, 5 not found; never 2. `--json` "
+            "prints one `/api/v1` envelope on stdout."
+        ),
+    ),
+    (
         "magent peek <session>",
         (
             "Print the last lines of a session's pane, a read-only glance (`-n` for "
