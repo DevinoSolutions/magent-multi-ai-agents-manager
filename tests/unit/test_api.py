@@ -412,6 +412,61 @@ class TestMetaHealthStatus:
         assert "choose" in data["caps"]
         assert data["link"] == {"state": "disabled"}  # MAGENT_LINK=0 (conftest)
 
+    def test_meta_hands_a_loopback_caller_the_config_path_serve_reads(self, ctx, cfg):
+        data = assert_wire(api.handle(make_req(), ctx), "Meta")
+        assert data["config_path"] == str(cfg)
+
+    def test_meta_resolves_the_default_config_when_serve_was_given_none(
+        self, ctx, tmp_path, monkeypatch
+    ):
+        # `serve` with no --config reads find_config(None): the cwd's file.
+        # The app must get THAT path, not null, or it cannot reach the config.
+        (tmp_path / "magent.config.json").write_text("{}", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        bare = api.ApiContext(**{**ctx.__dict__, "config_path": None})
+        data = assert_wire(api.handle(make_req(), bare), "Meta")
+        assert data["config_path"] == str(tmp_path / "magent.config.json")
+
+    def test_meta_makes_a_relative_config_path_absolute(
+        self, ctx, cfg, tmp_path, monkeypatch
+    ):
+        # `magent --config magent.config.json serve` hands the server a
+        # RELATIVE path; the app only accepts an absolute one.
+        monkeypatch.chdir(cfg.parent)
+        rel = api.ApiContext(**{**ctx.__dict__, "config_path": cfg.name})
+        data = assert_wire(api.handle(make_req(), rel), "Meta")
+        assert data["config_path"] == str(cfg)
+        assert Path(str(data["config_path"])).is_absolute()
+
+    def test_a_relative_config_path_is_still_null_for_a_tailnet_caller(
+        self, ctx, cfg, monkeypatch
+    ):
+        monkeypatch.chdir(cfg.parent)
+        rel = api.ApiContext(**{**ctx.__dict__, "config_path": cfg.name})
+        req = make_req(host=f"{MAGICDNS}:{PORT}", peer="100.64.0.9", bind="100.64.0.7")
+        assert assert_wire(api.handle(req, rel), "Meta")["config_path"] is None
+
+    def test_meta_withholds_the_config_path_from_a_tailnet_caller(self, ctx):
+        # A path can carry the user's name: a remote peer gets null.
+        req = make_req(host=f"{MAGICDNS}:{PORT}", peer="100.64.0.9", bind="100.64.0.7")
+        data = assert_wire(api.handle(req, ctx), "Meta")
+        assert data["config_path"] is None
+        assert data["write_allowed"] is False
+
+    def test_a_remote_peer_claiming_a_loopback_host_still_gets_null(self, ctx):
+        # `caller_for` judges the SOCKET peer as well as the Host header.
+        req = make_req(host=f"127.0.0.1:{PORT}", peer="100.64.0.9", bind="100.64.0.7")
+        data = assert_wire(api.handle(req, ctx), "Meta")
+        assert data["config_path"] is None
+
+    @pytest.mark.parametrize("remote_control", [True, False])
+    def test_meta_withholds_the_config_path_from_a_linked_caller(
+        self, ctx, remote_control
+    ):
+        caller = api.Caller("linked", remote_control=remote_control)
+        data = assert_wire(api.handle(make_req(), ctx, caller), "Meta")
+        assert data["config_path"] is None
+
     def test_health_mirrors_the_legacy_route(self, ctx):
         data = assert_wire(api.handle(make_req(path="/api/v1/health"), ctx), "Health")
         assert data["pid"] == 4321

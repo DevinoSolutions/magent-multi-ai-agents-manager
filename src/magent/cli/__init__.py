@@ -22,6 +22,7 @@ from magent.cli import (  # noqa: F401  # reason: side-effect import — runs ea
     mobile,
     node_cmd,
     node_onboard,
+    open_cmd,
     project_cmd,
     session_picker,
     status,
