@@ -120,7 +120,7 @@ jobs:
               sys.exit(1)
           print(f"tag {tag} matches the built version {built}")
           PY
-      - uses: DevinoSolutions/artifact/upload@44df16680dcb504375db03d284d75808db18e4ed  # v1.2.1
+      - uses: DevinoSolutions/artifact/upload@67676f30bcd9a876562aafa007f19c2eb2fe148d  # v1.2.2
         with:
           name: dist
           path: dist/
