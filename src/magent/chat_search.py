@@ -607,7 +607,9 @@ class ChatSearch:
             return None
         try:
             self._conn = sqlite3.connect(
-                f"{self.db.as_uri()}?mode=rw", uri=True, timeout=_READ_TIMEOUT_S
+                f"{self.db.absolute().as_uri()}?mode=rw",
+                uri=True,
+                timeout=_READ_TIMEOUT_S,
             )
         except sqlite3.Error:
             return None

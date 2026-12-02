@@ -451,6 +451,16 @@ class TestChatSearch:
         assert not finder.ready()
         finder.close()
 
+    def test_a_relative_index_path_still_answers(self, store, monkeypatch):
+        root, db = store
+        _write(root, "C--work-api", SID_A, _user("ledger export"))
+        monkeypatch.chdir(db.parent.parent)
+        rel = Path(db.parent.name) / db.name
+        assert chat_search.update(db=rel, root=root) is not None
+        finder = chat_search.ChatSearch(db=rel, root=root, config_dir=root.parent)
+        assert [h.row for h in finder.find("ledger", {"api": "/work/api"})] == ["api"]
+        finder.close()
+
     def test_the_index_lives_under_magent_home_resolved_per_call(self, tmp_path):
         assert (
             chat_search.index_path() == Path.home() / ".magent" / "search" / "chats.db"
