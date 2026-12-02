@@ -132,6 +132,7 @@ def _child_env(home, extra_path: str | None = None) -> dict[str, str]:
     env["MAGENT_LINK"] = "0"
     env["MAGENT_EVENTS"] = "0"
     env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
+    env["MAGENT_WT_ICONS"] = "0"
     # ...and the Session-0 hand-off must never fire from a test: a runner
     # (or an ssh-driven leg) is legitimately non-interactive, and the
     # default policy would create a REAL scheduled task on somebody's

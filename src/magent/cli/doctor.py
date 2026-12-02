@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from magent.config import MagentConfig
+    from magent.config import MagentConfig, ProjectConfig
 
 OK = "ok"
 WARN = "warn"
@@ -92,6 +93,113 @@ def _check_agent_tools(cfg: MagentConfig | None) -> CheckResult:
     if missing:
         return (WARN, f"tool command(s) not on PATH: {', '.join(missing)}")
     return (OK, "every configured agent tool resolves on PATH")
+
+
+def _cloud_config_problems(cfg: MagentConfig, cloud: list[ProjectConfig]) -> list[str]:
+    """What the create paths would refuse for ``cloud`` from config alone. Per
+    project, ``launch.cloud_command``'s FIRST reason (tool, task, then the
+    command it would type -- the one ladder ``up`` and ``--go`` both read), then
+    ``--go``'s own skip when it has no psmux pane to put the project in: ``up``
+    ignores ``settings.psmux``, so that is a second surface's problem, said
+    after the first rather than hiding it. No git, no push set, no records, no
+    live-session probe: those are the gate's to ask at create time. Then the
+    pairs for one folder where the first enabled project owns the session name,
+    so the other is never started -- the words `status` uses."""
+    from magent import launch, nodes  # heavy subsystem: in-body per policy
+    from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+    go_has_psmux = launch.launch_uses_psmux(cfg, get_platform())
+    problems: list[str] = []
+    for proj in cloud:
+        name = nodes.project_name(proj)
+        tool = proj.tool or cfg.settings.default_tool
+        _cmd, why = launch.cloud_command(
+            tool, cfg.settings.tools.get(tool), proj.cloud_task
+        )
+        if why:
+            problems.append(f"{name}: {why}")
+        if not go_has_psmux:
+            problems.append(f"{name}: --go skips it: {launch.CLOUD_NEEDS_PSMUX}")
+    for kind, shadows in (
+        ("cloud", launch.shadowed_cloud_projects(cfg)),
+        ("local", launch.shadowed_local_projects(cfg)),
+    ):
+        problems.extend(
+            f"{kind} project {proj.path} is never started: "
+            f"{launch.twin_session_refusal(sid)}"
+            for proj, sid in shadows
+        )
+    return problems
+
+
+def _claude_cloud_problem() -> str | None:
+    """Why this PC's ``claude`` cannot start a cloud session, or None: not on
+    PATH, would not run, or its help does not list ``--cloud``."""
+    from magent import node_auth  # heavy subsystem: in-body per policy
+
+    exe = node_auth.find_claude()
+    if exe is None:
+        return "cloud projects need the claude CLI on PATH"
+    try:
+        result = subprocess.run(
+            [exe, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # The class only: the OS's own words carry an absolute path.
+        return f"could not run claude --help ({type(exc).__name__})"
+    if "--cloud" not in (result.stdout or ""):
+        return "this claude has no --cloud: update Claude Code (claude update)"
+    return None
+
+
+def _cloud_trust_problems(cfg: MagentConfig, cloud: list[ProjectConfig]) -> list[str]:
+    """Each cloud project folder Claude Code has positively not trusted (nor
+    any folder above it): its first create would wait on Claude's trust prompt
+    in a pane nothing types into. Read-only, and silent when Claude Code's
+    global config cannot be read -- uncertainty is never a warning."""
+    from magent import launch, nodes  # heavy subsystem: in-body per policy
+
+    notes = launch.cloud_session_trust_notes(cfg, [nodes.node_sid(p) for p in cloud])
+    return [f"{sid}: {note}" for sid, note in notes.items()]
+
+
+def _check_cloud(cfg: MagentConfig | None) -> CheckResult:
+    """Spec section 18: asked only when an ENABLED cloud project exists, WARN at
+    worst. Reports what the create gate cannot see from here (does this claude
+    have ``--cloud``) and the static config problems it would refuse with, then
+    states the account facts a user must know before the first create. A paused
+    or reclaimed cloud VM is never a failure, and nothing here calls it dead."""
+    from magent.config import is_cloud  # heavy subsystem: in-body per policy
+
+    cloud = [p for p in (cfg.projects if cfg else ()) if p.enabled and is_cloud(p)]
+    if cfg is None or not cloud:
+        return (OK, "no cloud projects")
+    problems = _cloud_config_problems(cfg, cloud)
+    claude_problem = _claude_cloud_problem()
+    if claude_problem:
+        problems.append(claude_problem)
+    problems.extend(_cloud_trust_problems(cfg, cloud))
+    if problems:
+        return (WARN, "; ".join(problems))
+    return (
+        OK,
+        (
+            "claude has --cloud; node push hands the push set off by hand.\n"
+            "--cloud needs a claude.ai login (a setup-token does not authorize it) and is "
+            "unavailable on Bedrock, Vertex or third-party providers, or when the "
+            "allow_remote_sessions policy is off.\n"
+            "Run /login and /web-setup once from a desktop terminal: a Session-0 pane "
+            "cannot show the browser. An idle cloud session pauses and is reclaimed "
+            "later; that is not a failure."
+        ),
+    )
 
 
 def _check_terminal() -> CheckResult:
@@ -373,6 +481,54 @@ def _check_wt_keys() -> CheckResult:
             f"in a pane. Repair: {REPAIR_HINT}"
         ),
     )
+
+
+def _check_wt_icons(cfg: MagentConfig | None) -> CheckResult:
+    """Will each magent tab carry its own icon? WARN at worst, like `wt-keys`: a
+    tab on the default icon is a cosmetic gap, never a broken fleet. A feature
+    that is off is a choice, so it is OK and names the gate -- through
+    ``terminal_cmd.icons_off_reason``, the translation `terminal status` reads."""
+    from magent import wt_profiles  # heavy subsystem: in-body per policy
+    from magent.cli.terminal_cmd import icons_off_reason
+    from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+    if not get_platform().supports_wt_profiles():
+        return (OK, "tab icons not applicable on this OS (Windows Terminal only)")
+    reason = icons_off_reason(cfg.settings.terminal_icons if cfg else True)
+    if reason:
+        return (OK, f"tab icons off ({reason})")
+    directory = wt_profiles.fragment_dir()
+    if directory is None:
+        return (
+            WARN,
+            "no %LOCALAPPDATA% -- Windows Terminal's fragments folder cannot be located",
+        )
+    profiles = wt_profiles.read_fragment(directory)
+    if not profiles:
+        return (
+            OK,
+            "no tab-icon profiles yet -- written when a project window launches",
+        )
+    missing = [p.key for p in profiles if not (directory / p.icon).is_file()]
+    if missing:
+        return (
+            WARN,
+            (
+                f"icon file missing for {', '.join(missing)} -- those tabs fall back "
+                "to the default icon until the next launch rewrites it"
+            ),
+        )
+    stubs = wt_profiles.stub_status()
+    if stubs.leftover and stubs.refusal:
+        # magent cannot clear these itself; anything else it clears on its own.
+        return (
+            WARN,
+            (
+                f"{len(stubs.leftover)} leftover magent stub(s) in {stubs.path} -- "
+                f"{stubs.refusal}"
+            ),
+        )
+    return (OK, f"{len(profiles)} tab-icon profile(s) in {directory}")
 
 
 def _writable(d: Path) -> bool:
@@ -695,6 +851,7 @@ def _run_checks(config_file: Path) -> list[dict[str, str]]:
     rest: list[tuple[str, Callable[[], CheckResult]]] = [
         ("env", _check_env),
         ("agent tools", lambda: _check_agent_tools(cfg)),
+        ("cloud", lambda: _check_cloud(cfg)),
         ("terminal", _check_terminal),
         ("psmux wedge", _check_psmux_wedge),
         ("psmux-session0", _check_psmux_session0),
@@ -703,6 +860,7 @@ def _run_checks(config_file: Path) -> list[dict[str, str]]:
         ("hotkey", lambda: _check_hotkey(cfg)),
         ("attention", _check_attention),
         ("wt-keys", _check_wt_keys),
+        ("wt-icons", lambda: _check_wt_icons(cfg)),
         ("logs dir", _check_logs_dir),
         ("state dir", _check_state_dir),
         ("sentry", _check_sentry),

@@ -101,6 +101,7 @@ _PIN_LAWS = {
     "MAGENT_SESSION0_POLICY": "allow",
     "MAGENT_MCP_RELAY": "0",
     "MAGENT_ACCOUNT_ROUTING": "0",
+    "MAGENT_WT_ICONS": "0",
 }
 # The pins tests/conftest.py also sets for every test: one source of truth.
 _CONFTEST_PINS = (
@@ -112,6 +113,7 @@ _CONFTEST_PINS = (
     "MAGENT_IDLE_REAP",
     "MAGENT_LINK",
     "MAGENT_LINK_URL",
+    "MAGENT_WT_ICONS",
 )
 
 

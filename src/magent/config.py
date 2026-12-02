@@ -15,6 +15,7 @@ interactive editor — lives in ``config_io.py``; the two paths never overlap.
 from __future__ import annotations
 
 import colorsys
+import difflib
 import hashlib
 import json
 import re
@@ -142,6 +143,7 @@ class Settings:
     upload_server: bool = False
     upload_port: int = 8033
     window_title_prefix: bool = True
+    terminal_icons: bool = True
     ssh: SSHConfig = field(default_factory=SSHConfig)
     attention: AttentionSettings = field(default_factory=AttentionSettings)
     nodes: dict[str, NodeConfig] = field(default_factory=dict)
@@ -174,6 +176,8 @@ class ProjectConfig:
     windows: list[WindowConfig] | None = None
     node: str | None = None
     push: list[str] | None = None
+    icon: str | None = None
+    cloud_task: str | None = None
 
 
 def is_cloud(proj: ProjectConfig) -> bool:
@@ -469,6 +473,7 @@ def _parse_settings(raw: dict[str, object] | None) -> Settings:
         upload_server=_bool(raw, "uploadServer", False),
         upload_port=_int(raw, "uploadPort", 8033),
         window_title_prefix=_bool(raw, "windowTitlePrefix", True),
+        terminal_icons=_bool(raw, "terminalIcons", True),
         ssh=_parse_ssh(_obj(raw, "ssh")),
         attention=_parse_attention(_obj(raw, "attention")),
         nodes=_parse_nodes(_obj(raw, "nodes")),
@@ -508,6 +513,7 @@ def settings_to_dict(settings: Settings) -> dict[str, object]:
         "uploadServer": settings.upload_server,
         "uploadPort": settings.upload_port,
         "windowTitlePrefix": settings.window_title_prefix,
+        "terminalIcons": settings.terminal_icons,
         "ssh": {"shell": settings.ssh.shell},
         "attention": {
             "badge": settings.attention.badge,
@@ -567,6 +573,8 @@ def _parse_project(raw: dict[str, object]) -> ProjectConfig:
         windows=_windows(raw),
         node=_str_or_none(raw, "node"),
         push=_str_list_or_none(raw, "push"),
+        icon=_str_or_none(raw, "icon"),
+        cloud_task=_str_or_none(raw, "cloudTask"),
     )
 
 
@@ -649,6 +657,7 @@ _ALLOWED_SETTINGS_KEYS = {
     "uploadServer",
     "uploadPort",
     "windowTitlePrefix",
+    "terminalIcons",
     "ssh",
     "attention",
     "nodes",
@@ -685,6 +694,8 @@ _ALLOWED_PROJECT_KEYS = {
     "windows",
     "node",
     "push",
+    "icon",
+    "cloudTask",
 }
 _ALLOWED_WINDOW_KEYS = {"name", "tool", "command"}
 # The two reserved nicks. `"node": "auto"` is the placement request, not a
@@ -705,10 +716,37 @@ NODE_PLACEMENTS = (NODE_AUTO, NODE_CLOUD)
 _POOLLESS_PLACEMENTS = (NODE_CLOUD,)
 
 
+# Keys people reach for that the schema spells differently, by level (``[N]``
+# indices folded to ``[]``). Checked before the fuzzy match: ``name`` is not
+# close to ``title`` by spelling, only by meaning.
+_KEY_CONFUSIONS: dict[tuple[str, str], str] = {
+    ("projects[]", "name"): "title",
+    ("projects[]", "dir"): "path",
+    ("projects[]", "folder"): "path",
+    ("projects[].windows[]", "title"): "name",
+}
+_INDEX_RE = re.compile(r"\[\d+\]")
+
+
+def _key_hint(key: str, allowed: set[str], path: str) -> str | None:
+    """The valid key at this level that ``key`` was most likely meant to be:
+    a known confusion first, then the closest spelling (case ignored)."""
+    known = _KEY_CONFUSIONS.get((_INDEX_RE.sub("[]", path), key))
+    if known in allowed:
+        return known
+    by_lower = {a.lower(): a for a in allowed}
+    if key.lower() in by_lower:
+        return by_lower[key.lower()]
+    close = difflib.get_close_matches(key.lower(), list(by_lower), n=1, cutoff=0.75)
+    return by_lower[close[0]] if close else None
+
+
 def _warn_unknown_keys(raw: dict[str, object], allowed: set[str], path: str) -> None:
     for key in sorted(set(raw) - allowed):
         field_path = f"{path}.{key}" if path else key
-        click.echo(f"Warning: unknown config key: {field_path}", err=True)
+        hint = _key_hint(key, allowed, path)
+        suffix = f' (did you mean "{hint}"?)' if hint else ""
+        click.echo(f"Warning: unknown config key: {field_path}{suffix}", err=True)
 
 
 def _parse_layout(raw: dict[str, object]) -> LayoutConfig:
@@ -889,6 +927,66 @@ def _check_node_projects(
             )
 
 
+# A cloud project's task text reaches `claude --cloud "<task>"` through TWO
+# parsers: psmux types `cmd /c <command>` into pwsh, then cmd.exe reads it. So
+# the charset admits no metacharacter of either ($ ` " ' % ^ & | < > ; ( ) ! #)
+# and no leading '-' (it would read as a flag). One rule, no quoting layer.
+CLOUD_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ,._/:-]{0,199}")
+# `claude --cloud <arg>` ATTACHES when <arg> is a session id (`session_...` or
+# `cse_...`) or a claude.ai/code URL -- such a task would never create
+# anything. Public: sessions/claude.py checks the same rule at command-build
+# time, so the two cannot drift.
+CLOUD_ID_LIKE = re.compile(r"^(?:session_|cse_)|://")
+
+
+def _check_cloud_projects(projects: list[ProjectConfig], default_tool: str) -> None:
+    """Spec §18.1: a cloud project runs claude, and a task it names is safe.
+
+    Only a task that is unsafe to type into a shell is a hard error. A cloud
+    project with NO task, or whose tool is not claude, still loads (configs the
+    nodes release accepted must keep loading) and ``launch.cloud_refusal``
+    refuses to create its session."""
+    for i, proj in enumerate(projects):
+        label = f"projects[{i}]"
+        if not is_cloud(proj):
+            if proj.cloud_task is not None:
+                click.echo(
+                    f'Warning: {label}.cloudTask is ignored: the project has no "node": "cloud"',
+                    err=True,
+                )
+            continue
+        tool = proj.tool or default_tool
+        if tool != "claude":
+            click.echo(
+                f"Warning: {label} is a cloud project but its tool is {tool!r}; "
+                "a cloud project runs claude --cloud, and magent will refuse to "
+                "create it until its tool is claude",
+                err=True,
+            )
+        task = proj.cloud_task
+        if task is not None:
+            if CLOUD_ID_LIKE.search(task):
+                raise ConfigError(
+                    f"{label}.cloudTask must not be a session id or URL: "
+                    "claude would attach, not create"
+                )
+            if not CLOUD_TASK_RE.fullmatch(task):
+                raise ConfigError(
+                    f"{label}.cloudTask must be 1-200 characters of letters, digits, "
+                    "spaces and , . _ / : -, starting with a letter or digit"
+                )
+        # An explicit `happy: false` is already what a cloud project does, so
+        # only a setting that asks for something is "ignored".
+        for key, ignored in (
+            ("windows", proj.windows is not None),
+            ("happy", bool(proj.happy)),
+        ):
+            if ignored:
+                click.echo(
+                    f"Warning: {label}.{key} is ignored on a cloud project", err=True
+                )
+
+
 def _check_session_names(projects: list[ProjectConfig], default_tool: str) -> None:
     """A node project's session id is its own (PR-D).
 
@@ -987,6 +1085,7 @@ def load_config(path: str) -> MagentConfig:
     _backfill_colors(projects)
     settings = _parse_settings(settings_raw)
     _check_node_projects(projects, settings.nodes)
+    _check_cloud_projects(projects, settings.default_tool)
     _check_session_names(projects, settings.default_tool)
 
     return MagentConfig(

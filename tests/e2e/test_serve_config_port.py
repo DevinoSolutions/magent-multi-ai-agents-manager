@@ -170,6 +170,7 @@ class _Serve:
         env["MAGENT_LINK"] = "0"
         env["MAGENT_EVENTS"] = "0"
         env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
+        env["MAGENT_WT_ICONS"] = "0"
         # ...and a real serve supervises the attention daemon: it must never
         # start a real `attention -d` that no teardown knows the pid of.
         env["MAGENT_ATTENTION_SUPERVISOR"] = "0"

@@ -44,8 +44,9 @@ _PROJECT_FIELD_DOCS: list[tuple[str, str, str, str]] = [
             "the lowest load score over the sync daemon's last 30 minutes of "
             "samples (a node under 10% free memory is skipped while another is "
             "above it), and the project stays there until that node leaves "
-            '`settings.nodes`; `magent node plan` shows the choice. `"cloud"` is '
-            "reserved in this release and runs as an ordinary local session."
+            '`settings.nodes`; `magent node plan` shows the choice. `"cloud"` runs '
+            "the project as a Claude cloud session (`claude --cloud`) hosted in a "
+            "local pane; see `cloudTask`."
         ),
     ),
     (
@@ -57,6 +58,29 @@ _PROJECT_FIELD_DOCS: list[tuple[str, str, str, str]] = [
             "on top of the auto-detected gitignored `.env*`, "
             "`.claude/settings.local.json`, `CLAUDE.local.md` and `.mcp.json`. A "
             "missing file is a warning, not an error."
+        ),
+    ),
+    (
+        "icon",
+        "string",
+        "auto",
+        (
+            "Image shown on this project's Windows Terminal tab: a PNG or ICO "
+            "(at most 1 MB), relative to the project or absolute. Without it "
+            "magent uses a logo the repo already ships (a favicon or app icon) "
+            "and otherwise draws a badge in the project's tab color. An "
+            "unreadable file is skipped with a warning. Windows Terminal 1.24+."
+        ),
+    ),
+    (
+        "cloudTask",
+        "string",
+        "none",
+        (
+            'The task a `"node": "cloud"` project\'s Claude cloud session starts '
+            "on (1-200 chars; letters, digits, spaces, `, . _ / : -`). A cloud "
+            "project runs the `claude` tool; with another tool, or without a "
+            "task, it loads but its cloud session is never created."
         ),
     ),
 ]
@@ -107,6 +131,18 @@ _SETTINGS_FIELD_DOCS: list[tuple[str, str, str, str]] = [
             "falls back to exact-title matching. `magent attach` windows always keep "
             "the prefix: there the title carries the psmux session id (P3-01), so it "
             "is load-bearing, not cosmetic."
+        ),
+    ),
+    (
+        "terminalIcons",
+        "boolean",
+        "`true`",
+        (
+            "Give every magent tab a real image icon (Windows Terminal 1.24+): "
+            "magent keeps a hidden profile per project in its own settings "
+            "fragment and opens the tab with it. Set `false` to remove the "
+            "fragment and get Windows Terminal's default icon back. "
+            "`magent terminal status` shows what is installed."
         ),
     ),
     (
@@ -498,7 +534,19 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
     ),
     (
         "magent terminal status",
-        "Report whether those keybindings are installed, conflicting or missing.",
+        (
+            "Report whether those keybindings are installed, conflicting or "
+            "missing, then list the tab-icon profiles in magent's fragment."
+        ),
+    ),
+    (
+        "magent terminal icons",
+        (
+            "Show the per-project Windows Terminal tab icons magent writes "
+            "(each profile and whether its icon is the config's, the repo's own "
+            "logo or a generated badge). `--remove` deletes the fragment; the "
+            "next launch writes it again unless `settings.terminalIcons` is off."
+        ),
     ),
     ("magent sessions", "List active psmux sessions, pick one to attach."),
     ("magent sessions <name>", "Attach directly to a psmux session by name."),
@@ -682,7 +730,7 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
         "magent node push <project>",
         (
             "Re-ship a project's non-git files (`.env*` etc.) to its running node "
-            "session."
+            "session. A cloud project: hand the push set off by hand."
         ),
     ),
     (
@@ -691,7 +739,8 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
             "Bring a node session home (`--local` prints the `claude --resume` "
             "to run after a `git pull`) or move it to another node and resume it "
             "there. Pulls once more first; a node that does not answer is "
-            "reported, not fatal."
+            "reported, not fatal. A cloud session comes home by teleport "
+            "(`--local`)."
         ),
     ),
     ("magent config show", "Display current config."),
