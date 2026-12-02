@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,7 +36,7 @@ from magent.cli.config_io import (
 )
 from magent.cli.mobile import _configured_upload_port
 from magent.cli.ui import _banner, _divider, _print_session_overview
-from magent.config import DEFAULT_TOOLS
+from magent.config import DEFAULT_TOOLS, load_config
 from magent.grid import compute_grid
 from magent.log import get_logger
 from magent.paths import find_config
@@ -754,6 +755,40 @@ def _annotate_dead_windows(up: Sequence[dict[str, object]]) -> None:
         )
 
 
+def _ensure_attach_profiles(sids: Sequence[str], config_path: str | None) -> None:
+    """Make the Windows Terminal fragment carry a profile for every attach
+    window about to open, so ``spawn_attach_window`` / ``_attach_nomux`` can
+    pass ``wt -p`` (they look the profile up by session id themselves).
+
+    A remote session has no local project directory to find a logo in and the
+    host's colours are not in its status reply, so each gets the generated
+    badge in its derived colour -- but only where nothing else has described
+    that window yet (``only_if_missing``): a host session that shares its name
+    with one of THIS machine's projects must not take that tab's icon away from
+    the launch's. Reads THIS machine's ``settings.terminalIcons`` tolerantly (no
+    config means "on", like every other default) and, with it off, does what
+    `run_magent` does: removes the fragment, so no `wt -p` is passed from a
+    stale one. One sync for the whole batch. Never raises.
+    """
+    from magent import wt_profiles  # heavy subsystem: in-body per policy
+    from magent.platform import get_platform  # heavy subsystem: in-body per policy
+
+    if not sids or not get_platform().supports_wt_profiles():
+        return
+    wt_profiles.begin_launch()
+    config_file = find_config(config_path)
+    if config_file.exists():
+        try:
+            if not load_config(str(config_file)).settings.terminal_icons:
+                wt_profiles.sync([], setting=False)
+                return
+        except (ValueError, OSError):
+            pass  # an unreadable config is "no opinion", not a reason to skip
+    wt_profiles.sync(
+        [wt_profiles.IconSpec(key=sid, label=sid, only_if_missing=True) for sid in sids]
+    )
+
+
 def _spawn_windows(
     target: str,
     sids: Sequence[str],
@@ -1071,6 +1106,7 @@ def _attach_flow(
     group: str | None = None,
     yes: bool = False,
     reconnect: bool = True,
+    config_path: str | None = None,
 ) -> None:
     """Remote-PC attach: bring the host's sessions up, then open local windows.
 
@@ -1144,6 +1180,13 @@ def _attach_flow(
     _warn_version_skew(target, status)
 
     if no_mux:
+        _ensure_attach_profiles(
+            [
+                _as_str(p.get("session")) or _as_str(p.get("name"))
+                for p in _project_dicts(status)
+            ],
+            config_path,
+        )
         _attach_nomux(target, status)
         return
 
@@ -1217,6 +1260,7 @@ def _attach_flow(
     # sessions come back out of the spawn loop below; the rest just go away.
     open_already = _sweep_dead_windows(sids)
 
+    _ensure_attach_profiles([s for s in sids if s not in open_already], config_path)
     titles = _spawn_windows(
         target, sids, open_already, _SPAWN_STAGGER_S, reconnect=reconnect
     )
@@ -1290,12 +1334,32 @@ def _attach_nomux(target: str, status: dict[str, object]) -> None:
     to, and dialing back in would silently start a SECOND agent on a
     conversation the user thinks is still running. Reconnect is a psmux
     feature because psmux is what makes the far side outlive the connection.
+
+    A CLOUD pane is refused by name, whatever its command says: its ``cmd`` is
+    ``claude --cloud "<task>"``, and running that straight over ssh would start
+    a NEW billed cloud session (one the CLI can neither list nor stop) on every
+    attach -- there is no pane here whose single typing could be remembered.
+    The row's ``node`` decides, never a parse of the command text; every other
+    project of the host still opens.
     """
 
     projects = _project_dicts(status)
     if not projects:
         click.echo(f"  {style('x', fg='red')} No eligible projects in the host config.")
         sys.exit(1)
+
+    cloud_rows = [p for p in projects if p.get("node") == "cloud"]
+    for p in cloud_rows:
+        click.echo(
+            f"  {style('x', fg='red')} {_as_str(p.get('name')) or _as_str(p.get('session'))}: "
+            "a cloud pane is not attachable with --no-mux: each run would start a "
+            "new cloud session; attach without --no-mux, or open claude.ai/code"
+        )
+    if cloud_rows:
+        projects = [p for p in projects if p.get("node") != "cloud"]
+        if not projects:
+            sys.exit(1)
+        click.echo()
 
     click.echo(
         f"  {style(str(len(projects)), fg='green', bold=True)} project(s) "
@@ -1308,6 +1372,7 @@ def _attach_nomux(target: str, status: dict[str, object]) -> None:
 
     # heavy subsystem: in-body per policy (magent.env pulls pydantic in).
     from magent.env import attach_client_env
+    from magent.wt_profiles import profile_for
 
     titles: list[str] = []
     for sid, p in zip(sids, projects, strict=True):
@@ -1323,22 +1388,20 @@ def _attach_nomux(target: str, status: dict[str, object]) -> None:
         click.echo(f"  {style('o', fg='cyan')} {title}")
         # Same seam as the supervised panes above: strip only a harness-leaked
         # colour override, keep everything else, `None` for a human's shell.
-        subprocess.Popen(
+        wt_args = ["wt", "-w", "new", "--title", title, "--suppressApplicationTitle"]
+        profile = profile_for(sid)
+        if profile:
+            wt_args.extend(["-p", profile])
+        wt_args.extend(
             [
-                "wt",
-                "-w",
-                "new",
-                "--title",
-                title,
-                "--suppressApplicationTitle",
                 "--",
                 attach_client.ssh_program(),
                 "-t",
                 target,
                 f"cd {remote_dir} && {cmd}",
-            ],
-            env=attach_client_env(),
+            ]
         )
+        subprocess.Popen(wt_args, env=attach_client_env())
         titles.append(title)
         time.sleep(_SPAWN_STAGGER_S)
 
@@ -1427,12 +1490,14 @@ def up_cmd(
     from magent.launch import (  # heavy subsystem: in-body per policy
         SESSION0_UP_TIMEOUT_S,
         bring_up_psmux,
+        cloud_session_trust_notes,
         decorate_psmux_sessions,
         decorate_psmux_sessions_async,
         node_session_ids,
         psmux_status,
         relay_handoff,
         report_bring_up_casualties,
+        report_cloud_trust_notes,
         revive_psmux,
         session0_disposition,
         session0_refusal,
@@ -1467,6 +1532,28 @@ def up_cmd(
     # moments ago by bring_up_psmux may still be booting its agent, and typing
     # into that pane would double-launch.
     live_ids = [_as_str(d.get("session")) or _as_str(d.get("name")) for d in up]
+    # A cloud pane is branded `@cloud`, and every decoration here re-writes the
+    # status line: one without the nick would overwrite the brand. The nicks are
+    # passed ONLY when a cloud project exists, so every other call stays the
+    # positional one the existing tests fake (`lambda names: names`).
+    # A LIVE pane counts as cloud too: a local project sharing a cloud pane's
+    # session name (`up -g b` while the cloud project's group is not selected)
+    # has no cloud row in `projects`, yet the pane it names carries the brand.
+    nicks = {
+        _as_str(p.get("session")): "cloud"
+        for p in [*projects, *up]
+        if p.get("node") == "cloud"
+    }
+    decorate_async = (
+        partial(decorate_psmux_sessions_async, nicks=nicks)
+        if nicks
+        else decorate_psmux_sessions_async
+    )
+    decorate_sync = (
+        partial(decorate_psmux_sessions, nicks=nicks)
+        if nicks
+        else decorate_psmux_sessions
+    )
 
     if as_json:
         # `up --json` is a pure read by default (attach polls it repeatedly);
@@ -1494,7 +1581,7 @@ def up_cmd(
         # 120s one and re-ran the whole thing. A status query must never wait on
         # a cosmetic status bar; the async variant fires and returns, throttled
         # by a stamp so attach's repeated polls can't pile up processes.
-        decorate_psmux_sessions_async(live_ids)
+        decorate_async(live_ids)
         # deferred: resolving __version__ costs an importlib.metadata import,
         # and only the JSON envelope needs it (see cli/ui.py::_banner).
         from magent import __version__
@@ -1528,6 +1615,8 @@ def up_cmd(
                             "group": p["group"],
                             "resolved": p["resolved"],
                             "cmd": p["cmd"],
+                            # "cloud" for a cloud pane, else None (additive).
+                            "node": p.get("node"),
                         }
                         for p in projects
                     ],
@@ -1542,6 +1631,14 @@ def up_cmd(
     )
     _divider()
     click.echo()
+    # A live pane that owns a name this selection's project shares: say whose
+    # it is, so "All N session(s) already up" is not the whole story.
+    for entry in up:
+        if entry.get("note"):
+            click.echo(
+                f"  {style('+', fg='green')} {_as_str(entry.get('name'))}: "
+                f"{_as_str(entry.get('note'))}"
+            )
 
     targets = (
         None
@@ -1576,6 +1673,9 @@ def up_cmd(
             f"  {style('+', fg='green')} Brought up {style(str(len(created)), fg='green', bold=True)}"
             f" session(s): {style(', '.join(created) or '(none)', dim=True)}"
         )
+        # A cloud pane just created in a folder Claude Code has never trusted
+        # waits on its trust prompt: nothing types into it, so say so.
+        report_cloud_trust_notes(cloud_session_trust_notes(cfg, created))
         # `created` now means "the verify proved it is up", so the sessions it
         # does NOT contain have to be named -- this line is what `magent attach`
         # relays from the host, and a silent casualty there reads as success.
@@ -1611,7 +1711,7 @@ def up_cmd(
     # branch above does the same for its live sessions. Same host-side `code`
     # probe as there: one for the batch, not one per session. Node sessions
     # are left out: they live on their node and were decorated there at birth.
-    decorate_psmux_sessions([*live_ids, *(s for s in created if s not in node_sids)])
+    decorate_sync([*live_ids, *(s for s in created if s not in node_sids)])
 
     if cfg.settings.upload_server:
         _maybe_start_upload_server(cfg.settings.upload_port, str(config_file))
@@ -1659,7 +1759,14 @@ def attach_cmd(
     Each pane survives a dropped connection and reattaches on its own once the
     host is reachable again; --no-reconnect restores the old one-shot ssh pane.
     """
-    _attach_flow(host, no_mux=no_mux, group=group, yes=yes, reconnect=not no_reconnect)
+    _attach_flow(
+        host,
+        no_mux=no_mux,
+        group=group,
+        yes=yes,
+        reconnect=not no_reconnect,
+        config_path=ctx.obj.get("config_path"),
+    )
 
 
 @main.command("hotkey")

@@ -445,6 +445,13 @@ def _emit_sessions_json(config_path: str | None) -> None:
     config that names a pool node also gets a typed load for the node rows,
     and one that fails validation answers the ``{"ok": false, "error": ...}``
     envelope with exit 1 instead of an array.
+
+    Every row carries ``node``: ``"cloud"`` for a cloud pane (``None`` for a
+    local one, a node's name on a node row). A LIVE cloud pane is a shell onto a
+    cloud session, so its pane is not read -- ``classify_state`` would call any
+    quiet shell "idle", the one thing a cloud pane never is -- and its state is
+    ``"cloud"``; the drive verbs (``send``/``model``/``choose``/``interrupt``)
+    refuse it.
     """
     import json
 

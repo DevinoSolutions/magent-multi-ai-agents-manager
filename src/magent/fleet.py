@@ -148,6 +148,43 @@ def read_state(name: str, *, psmux_bin: str | None = None) -> dict[str, object]:
     return {"state": classify_state(capture.text), "model": model, "effort": effort}
 
 
+# --- The cloud pane's one marker ---------------------------------------------
+# A successful `claude --cloud "<task>"` prints, then returns to the shell:
+#   Created cloud session: <title>
+#   View: https://claude.ai/code/session_...?from=cli&m=0
+#   Resume with: claude --teleport session_...
+# That text is the only record of what the create did. It is read for status
+# wording and a refusal's hint ONLY -- never to classify a cloud pane as idle or
+# busy (a cloud pane is a viewer; see ``psmux.cloud_pane_ids``).
+_CLOUD_CREATED_RE = re.compile(r"Created cloud session:[ \t]*(?P<title>[^\r\n]*)")
+_CLOUD_SESSION_ID_RE = re.compile(
+    r"(?:--teleport\s+|claude\.ai/code/)(?P<id>session_[A-Za-z0-9]+)"
+)
+
+
+def parse_cloud_created(pane: str) -> tuple[str, str | None] | None:
+    """``(title, session id)`` from the LAST "Created cloud session:" line in
+    ``pane`` (the id is None when no ``session_...`` follows it), or None when
+    the pane shows no such line."""
+    matches = list(_CLOUD_CREATED_RE.finditer(pane or ""))
+    if not matches:
+        return None
+    last = matches[-1]
+    found = _CLOUD_SESSION_ID_RE.search(pane, last.end())
+    return last.group("title").strip(), found.group("id") if found else None
+
+
+def read_cloud_created(
+    name: str, *, psmux_bin: str | None = None
+) -> tuple[str, str | None] | None:
+    """``parse_cloud_created`` over one capture of ``name``'s pane; None when
+    the pane cannot be read or shows no create (text only, no state)."""
+    capture = psmux.read_pane(name, psmux=psmux_bin)
+    if capture.timed_out:
+        return None
+    return parse_cloud_created(capture.text)
+
+
 # --- Name resolution --------------------------------------------------------
 
 

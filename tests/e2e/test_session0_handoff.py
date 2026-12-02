@@ -121,6 +121,7 @@ def _child_env(home: Path, bin_dir: Path, **extra: str) -> dict[str, str]:
     env["MAGENT_LINK"] = "0"
     env["MAGENT_EVENTS"] = "0"
     env["MAGENT_LINK_URL"] = "http://127.0.0.1:9"
+    env["MAGENT_WT_ICONS"] = "0"
     home.mkdir(parents=True, exist_ok=True)
     home_s = str(home)
     drive, tail = os.path.splitdrive(home_s)

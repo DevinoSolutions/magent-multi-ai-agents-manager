@@ -415,6 +415,147 @@ def install(path: Path, now: float | None = None) -> InstallReport:
     return report
 
 
+# --- fragment profile stubs ---------------------------------------------------
+# When Windows Terminal loads a fragment it records one small stub per fragment
+# profile in settings.json, under ``profiles.list``:
+# ``{"guid": ..., "hidden": true, "name": <profile name>, "source": <fragment
+# folder name>}`` -- and nothing ever removes it. ``magent.wt_profiles`` reads
+# these to learn whether a running Terminal has loaded its profiles, and asks
+# ``remove_fragment_stubs`` to drop the ones for profiles it no longer has.
+
+
+def _strip_jsonc(text: str) -> str:
+    """``text`` with ``//``/``/* */`` comments and trailing commas removed,
+    string literals left exactly as they were. Feeds a READ only: a file this
+    had to repair is never written back (see ``SettingsParseError``)."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i : j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif ch in "]}":
+            # A comma followed only by whitespace before this bracket is trailing.
+            k = len(out) - 1
+            while k >= 0 and out[k].isspace():
+                k -= 1
+            if k >= 0 and out[k] == ",":
+                del out[k]
+            out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def read_settings_lenient(path: Path) -> dict[str, object] | None:
+    """settings.json as a dict, reading past comments and trailing commas the
+    way Windows Terminal does, or None when it cannot be read at all. For
+    READING only -- every writer goes through ``load_settings``, which refuses
+    such a file."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+    for candidate in (text, _strip_jsonc(text)):
+        try:
+            data = json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _profile_list(doc: dict[str, object]) -> list[object] | None:
+    """The list profile entries live in: ``profiles.list`` (every current
+    schema) or a bare ``profiles`` array (the oldest)."""
+    profiles = doc.get("profiles")
+    if isinstance(profiles, dict):
+        entries = profiles.get("list")
+        return entries if isinstance(entries, list) else None
+    return profiles if isinstance(profiles, list) else None
+
+
+def fragment_stub_names(doc: dict[str, object], source: str) -> set[str]:
+    """The ``name`` of every profile stub whose ``source`` is exactly ``source``."""
+    found: set[str] = set()
+    for entry in _profile_list(doc) or ():
+        if isinstance(entry, dict) and entry.get("source") == source:
+            name = entry.get("name")
+            if isinstance(name, str):
+                found.add(name)
+    return found
+
+
+@dataclass
+class StubReport:
+    """What ``remove_fragment_stubs`` did. ``backup is None`` = nothing written."""
+
+    path: Path
+    removed: list[str] = field(default_factory=list)
+    backup: Path | None = None
+
+
+def remove_fragment_stubs(
+    path: Path,
+    source: str,
+    names: frozenset[str] | None,
+    now: float | None = None,
+) -> StubReport:
+    """Drop the profile stubs whose ``source`` is exactly ``source`` AND whose
+    ``name`` is in ``names`` (every stub of that source when ``names`` is None).
+
+    Nothing else in the file is touched: an entry of any other source, an entry
+    without a string name, and every other key keep their place and value. The
+    write is the same one ``install`` makes -- a timestamped backup first, then
+    an atomic replace -- and happens only when a stub really goes.
+
+    Raises ``SettingsParseError`` when the file is not strict JSON (a JSONC file
+    is never rewritten) and ``OSError`` when it cannot be read or written.
+    """
+    doc = load_settings(path)
+    report = StubReport(path=path)
+    entries = _profile_list(doc)
+    if entries is None:
+        return report
+    keep: list[object] = []
+    for entry in entries:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if (
+            isinstance(entry, dict)
+            and entry.get("source") == source
+            and isinstance(name, str)
+            and (names is None or name in names)
+        ):
+            report.removed.append(name)
+        else:
+            keep.append(entry)
+    if not report.removed:
+        return report
+    backup = backup_path(path, now)
+    # Two cleanups in one second must not overwrite the first, older backup.
+    for n in range(1, 100):
+        if not backup.exists():
+            break
+        backup = backup_path(path, now).with_suffix(f".{n}.bak")
+    report.backup = backup
+    backup.write_bytes(path.read_bytes())
+    entries[:] = keep  # in place: the list keeps its position in the document
+    _write_settings(path, doc)
+    return report
+
+
 def manual_snippet(schema: str = SCHEMA_SPLIT) -> str:
     """The exact JSON to paste when magent refuses to edit the file itself."""
     doc: dict[str, object] = {}

@@ -1908,6 +1908,130 @@ other key still installing, the no-op rerun, the backup contents, and the
 off-Windows message. `tests/unit/test_doctor.py::TestCheckWtKeys` pins the
 check's four states and that it never fails a doctor run.
 
+### The tab icon is a profile, and the profile is magent's (2026-10-02)
+
+**Problem.** Every magent tab wore Windows Terminal's default `>_`, so the
+tab strip and the Alt+Tab switcher told twenty projects apart by title text
+alone. There is no per-tab icon flag: the icon belongs to the PROFILE a tab was
+opened with, and `wt` is told which with `-p`.
+
+**Decision.** Per-project hidden profiles shipped in a Windows Terminal
+*fragment* (`%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\magent\`),
+opened with `wt -p "magent: <window>"`. Rejected: writing profiles into the
+user's `settings.json` (the `wt_keys` machinery exists only because that file
+is the user's, JSONC and backed up on every write; icons would have made every
+launch a settings edit), and ANSI/OSC title tricks (no icon channel exists).
+A fragment is the one extension point Windows Terminal gives an app for
+exactly this, and a folder magent owns outright needs no round-trip law.
+magent writes only that folder -- but Windows Terminal itself reaches back into
+`settings.json` (the stubs below), so the file is not left exactly as it was.
+
+**The laws, all in `wt_profiles.py`.**
+
+- *Never the reason a launch fails.* Every write is guarded and a failure logs
+  and returns; the spawn site then passes no `-p` and the tab opens as before.
+- *`-p` only for a profile on disk.* `profile_for(key)` reads the manifest the
+  spawn is about to rely on AND requires the icon file to exist, so no tab is
+  opened against a profile Windows Terminal cannot find.
+- *The key is the window's identity.* A launch writes under the psmux session
+  name or the raw title (what `tile_key` is) and hands the name to the spawn
+  through `TerminalLaunchOpts.profile` / `attach_psmux(profile=)`; the attach
+  paths (`attach_client.spawn_attach_window`, `_attach_nomux`) look it up by
+  sid with `profile_for`, after `cli/attach._ensure_attach_profiles` has
+  synced the sessions about to open. No dispatcher signature changed, and an
+  old fake platform that does not take `profile=` is never handed one.
+- *One sync per launch phase, and a held lock is not paid per window.* The
+  psmux windows, the node windows and the attach batch each sync once with
+  every spec (the profile name is still looked up per window). Another magent
+  holding the fragment lock costs one `LOCK_WAIT_S` (1s) wait, after which
+  icons are skipped for the rest of that launch (`begin_launch()` resets it).
+- *Merge, never replace.* An attach to a host adds its sessions beside a local
+  launch's, and an attach spec is `only_if_missing` so a host session that
+  shares a name with a local project cannot swap that tab's icon; an existing
+  entry keeps its place in the manifest and only a new or changed one counts as
+  recent, so a repeated sync leaves the bytes and mtime alone. The oldest fall
+  off at `MAX_PROFILES`. Content-named icon files
+  (a changed logo is a new path) defeat Windows Terminal's icon cache, and an
+  unchanged icon is not rewritten, so the sync is cheap enough for every launch.
+  Writes are atomic under `persistent_lock`.
+- *`-p` goes in through `args.extend`.* MD006 wants `--suppressApplicationTitle`
+  inside the `wt` literal next to the `"wt"` token; the profile is inserted
+  before the `--` that ends `wt`'s own options at all four spawn sites.
+- *A running Terminal is made to reload, and `-p` waits for its word.*
+  Measured on 1.25.3131: a Windows Terminal process that is already running
+  never sees a fragment written after it started, and `wt -w new -p <name>`
+  then opens the DEFAULT profile without a word -- hidden or visible profile
+  alike. Moving `settings.json`'s LastWriteTime (content untouched) makes it
+  reload, after which the names resolve. So `sync` ends in `await_reload`:
+  when a `WindowsTerminal.exe` is running (`terminal_running`, a Toolhelp
+  count) and the fragment changed or a needed profile has no stub yet, it
+  `os.utime`s the file (never opens it for writing) and polls, every
+  `RELOAD_POLL_S` up to `RELOAD_WAIT_S` (3s), for a `"source": "magent"` stub
+  per profile name that spawn needs. A name not confirmed in time goes into
+  `_launch.unloaded`, `profile_for` answers None for it, and the tab opens
+  without `-p` on the default icon; the timeout is remembered for the rest of
+  the launch so N windows cost one wait. No running Terminal = no wait: a cold
+  start reads the fragment before it opens the first tab. The stub is the
+  only signal Windows Terminal gives that it has loaded a profile.
+  Residual: a stub that predates this reload (left by an earlier failed
+  cleanup) counts as loaded although the running Terminal may not have the
+  profile yet; the cleanup below keeps that rare.
+- *The stubs Windows Terminal leaves are magent's to remove.* Loading a
+  fragment makes Windows Terminal write `{"guid", "hidden": true, "name",
+  "source": "<fragment folder>"}` per profile into `profiles.list`, and nothing
+  removes them. After every sync, every `source == "magent"` stub whose name
+  the fragment no longer lists (an eviction past `MAX_PROFILES`, or an earlier
+  run that could not clean up) is removed; `terminal icons --remove` and
+  `terminalIcons: false` remove every `source == "magent"` stub once the
+  fragment is gone. The match is exact on both keys, a stub of any other
+  source and every other key are left as they were, and the write is
+  `wt_keys.remove_fragment_stubs` -- the `terminal install` writer: strict
+  JSON only (a JSONC file is refused, logged, and `terminal icons`/`doctor`
+  name the leftovers), timestamped backup first, atomic replace. Reading the
+  stubs (to confirm a reload, or to count them) tolerates JSONC through
+  `wt_keys.read_settings_lenient`, which no writer uses.
+
+**Icon source, first match wins:** `projects[].icon`; a logo the repo ships
+(27 fixed relative candidates, so a bounded number of stat calls, validated by
+magic bytes, roughly square, capped at 1 MB); a generated badge
+(`icons.render_badge`: the project's tab colour, its initial in a stroke font
+with signed-distance antialiasing so it stays crisp at 16 px and at high DPI).
+Profile names have `;` (Windows Terminal's command separator) and quotes
+replaced, and a name that sanitizing changed (or emptied) gets a short hash
+suffix so two keys can never collide on one profile. Discovery reads and
+hashes a candidate only when its (path, size, mtime_ns) changed, via an
+`icon-cache.dat` sidecar in the fragment folder (deliberately not `.json`:
+Windows Terminal reads every `.json` there as a fragment). PNG/ICO
+validation checks the whole structure, not just the magic bytes, and an
+unreadable or malformed icon file falls through to the next source.
+
+**Switches.** `settings.terminalIcons` (default on; turning it off makes the
+next `--go` or `attach` remove what magent wrote, under the lock, leaving
+any file that is not magent's and saying so, and then every magent stub) and
+`MAGENT_WT_ICONS=0`. The env var is a test-isolation opt-out and, like the
+others, is a law and not a preference: a fragment is read by the user's real
+Windows Terminal, which no HOME redirect contains. Two layers hold it:
+`tests/conftest.py` pins it to 0 for every tier and every fixture that builds
+an explicit child `env=` carries it (`test_child_env_pins.py` fails the gate
+otherwise), and autouse guards replace the three seams --
+`wt_profiles.fragments_root` (the folder), `settings_path` (Windows
+Terminal's settings.json) and `terminal_running` (the process check) -- so no
+test writes a real fragment, rewrites or bumps a real settings.json, or waits
+on a real Terminal. `tests/unit/test_home_isolation.py` pins them.
+
+**Verified live on Windows Terminal 1.25.3131.** `wt -p` opens a
+profile marked `hidden: true`, so `HIDE_PROFILES` stays True; the 48 px badge
+reads fine at 16 px; a running Terminal needs the reload above, and leaves the
+stubs above. Relative `icon` paths in fragments resolve against the fragment
+folder from Windows Terminal 1.24; older versions honour only URLs, so
+`terminal icons` says so.
+
+**Proof.** `tests/unit/test_wt_profiles.py` (fragment merge/prune/atomicity,
+discovery, naming), `test_icons.py` (the badge), `test_wt_profile_spawn.py` (all
+four argv shapes with and without a profile), `test_launch_tab_icons.py` and
+`test_attach_tab_icons.py` (which windows get one), `test_terminal_icons_cmd.py`
+(the command, the status section, the doctor row).
+
 ### Native local paste is opt-in; the pipeline is the default everywhere (2026-08-31)
 
 The Alt+V capture/upload/inject pipeline exists to move an image between
@@ -3170,6 +3294,50 @@ member), `tests/unit/test_node_onboard.py`, `tests/unit/test_node_ready_gate.py`
 `tests/unit/test_node_sync_lifetime.py`, and `tests/e2e/test_nodes_real.py`
 D7 (the session starts on the node, the folder trusted).
 
+### The cloud pane is typed once (2026-09-24)
+
+A `"node": "cloud"` project is a LOCAL psmux pane running `claude --cloud
+"<cloudTask>"`. Every `--cloud` with a task creates a new cloud session, so a
+re-typed command is a second session, not a retry. The pane is therefore typed
+exactly once: `PsmuxWindowOpts.resend=False`, `revive` skips it, `attach
+--no-mux` refuses it, and the idle reaper never parks it (`reap._scope` never
+selects a cloud pane as a candidate, but it still counts one for the
+shared-folder veto, so a local agent in the same folder is not parked from
+under it). `launch.cloud_refusal` is the only create gate. It refuses, in this
+order, a project the one ladder `launch.cloud_command(tool, base_cmd, task)`
+has no pane command for (a tool that is not `claude`, no `cloudTask`, a
+command a pane cannot safely be typed; `--go`, `up`'s
+`psmux.eligible_projects`, the gate and `doctor` all read that ladder, so no
+surface words a refusal differently), a checkout the cloud could not clone or
+push back (no GitHub remote, a detached HEAD, uncommitted or unpushed work),
+and a push set that has not been handed off yet (spec §18.11).
+`psmux.bring_up` runs it only for a cloud session that is not live, so a live
+pane is never second-guessed; liveness is asked through `psmux.live_sessions`
+(one call for the cloud and twin session ids together), never a per-project
+probe. A refusal is one more entry in `bring_up`'s `failed` dict, so it
+reaches the user on the line that already reports casualties.
+
+A session name has one owner, first-wins: `psmux.cloud_pane_ids(rows)` is the
+one answer to "which panes are cloud", `launch.project_for_session(cfg, sid)`
+is the first ENABLED project that owns a name, and `status` and `doctor` name
+the project the dedupe leaves out (`launch.shadowed_cloud_projects`,
+`launch.shadowed_local_projects`). Every surface that would type into a pane
+refuses a live cloud one: `serve` answers 409 (`cloud: true`) and Alt+V
+narrates `cloud-pane`; `send`, `model`, `choose` and `interrupt` exit 2, and
+their `/api/v1` routes and `/api/v1/uploads` answer `conflict` with reason
+`cloud`, all from the one `control.cloud_conflict`; `attach --no-mux` refuses
+the row by name. `down` closes the pane and says the cloud session keeps
+running, because the CLI cannot stop it. An idle cloud VM pauses and is later
+reclaimed, so no surface calls a cloud row dead. magent keeps no record of
+what it typed, so a live cloud pane at a bare shell reads "cloud, start
+unconfirmed" in `status`, never idle.
+
+Proof: `tests/unit/test_cloud.py` (`TestBringUpGatesTheCloudCreate`,
+`TestTheCreateGate`, `TestTheCloudPaneIsAPsmuxSession`,
+`TestReviveNeverRetypesACloudPane`, `TestTheIdleReaperNeverParksACloudPane`,
+`TestACloudPaneStillCountsTowardsASharedFolder`,
+`TestAttachNoMuxNeverTypesACloudCommand`, `TestEveryDriveVerbRefusesACloudPane`).
+
 ### The API is a pure function, and only a browser is judged by its Host (2026-10-08)
 
 `upload_server` grew one route at a time on a handler class whose state lived
@@ -3554,6 +3722,112 @@ counted created", is closed: a refusal is now final, see §2.)
    outcome: return the unsure names beside the refusals, and have
    `report_bring_up_casualties` name them on their own line ("may not have its
    agent") without counting them as failed.
+
+**The CLI cannot list, stop, archive or delete a cloud session (2026-09-24):**
+Claude Code has no command for it, so `down` closes only the local pane and
+prints that the cloud session keeps running. The user archives or deletes it
+at claude.ai/code. magent never pretends otherwise (spec §18.14).
+
+**Each cloud create is a new cloud session (2026-09-24):** magent types
+`claude --cloud "<cloudTask>"`, which always creates; it never reattaches the
+pane by session id. A killed pane followed by `up` starts a second session,
+and the first keeps running until the user archives it. The create gate and
+`resend=False` make this rare; they cannot make it impossible. The sharpest
+case is a psmux server dying: its cloud pane goes with it, the next `up` sees
+the cloud session as not live, and the gate lets a NEW one through, because
+magent cannot list cloud sessions to see that the first still runs. Check
+claude.ai/code before `magent up` after a crash. Two `magent up` runs racing
+from separate processes can each find the session not live and both create,
+because no lock is held across a bring-up; the window is narrow (between the
+`live_sessions` probe and the create) and it is the same residual as magent
+being unable to list cloud sessions.
+
+**Alt+V and the phone page refuse a cloud pane (2026-09-24):** the image would
+land on this PC, not in the cloud VM. `serve` answers 409 and Alt+V narrates
+`cloud-pane`. Uploading into a cloud session needs a channel Claude Code does
+not offer.
+
+**`send` and `model` refuse a cloud pane (2026-09-24):** the pane is a local
+viewer, so typing into it does not reach the agent. Both exit 2; `send` names
+`claude -p "<msg>" --cloud <session-id>` as the channel, and magent does not
+drive it.
+
+**Cloud projects need psmux (2026-09-24):** without psmux a plain terminal
+would re-type `claude --cloud` on every launch and create a new session each
+time, so the plain-terminal path skips a cloud project with a reason. `up`
+always goes through psmux; `--go` and the menu launch use it only when
+`settings.psmux` is on and the platform supports psmux
+(`launch.launch_uses_psmux`, worded once as `launch.CLOUD_NEEDS_PSMUX`), and
+otherwise skip the project.
+
+**`--cloud` needs a claude.ai login (2026-10-02):** a `claude setup-token`
+token does not authorize it, and it is unavailable on Bedrock, Vertex and
+third-party providers or when `allow_remote_sessions` is off. magent cannot
+see which of these applies from the PC, so `doctor`'s `cloud` check states
+them and checks only what this PC can see: that `claude` is on PATH and lists
+`--cloud`, and the config problems the create would refuse (a tool that is not
+`claude`, no `cloudTask`, a command a pane cannot safely be typed, a project
+left out by a shared session name), with a warning for a project `--go` would
+skip for lack of `settings.psmux`.
+
+**Cloud projects are unrouted if per-project account routing merges (2026-09-24):**
+account routing is not on main yet. The cloud session runs under the claude.ai
+account the local `claude` is signed in to, and routing has no local
+`CLAUDE_CONFIG_DIR` to give a cloud pane, so when routing lands its planner
+must treat a cloud project as unrouted without a refusal.
+
+**cloud: J0 findings (2026-09-24):** the user-run J0 probe has not been run,
+so every item U1-U13 reads "not probed".
+
+**Sealed hand-off is not built yet (2026-10-02):** phase 2 waits on the
+user-run J0-B probe (whether a synced plugin's or a repo-committed
+SessionStart hook runs in a hosted cloud session, and whether a carrier ref
+can be pushed and fetched). Until it passes, `magent node push` hands every
+cloud push set off by hand.
+
+**A cloud pane at a bare shell is "start unconfirmed" (2026-10-02):** `claude
+--cloud` hands the work to the cloud and returns, so a healthy cloud pane sits
+at a bare shell, and so does one the command never reached (the pane was
+created and the first type failed; `up` will not revive a cloud pane). magent
+keeps no record of what it typed, so the two cannot be told apart. `magent
+status` therefore words a live cloud pane at a shell "cloud, start
+unconfirmed", never idle or healthy, and `sessions --json` gives it the state
+`"cloud"` without reading the pane. A record written after the send would
+settle it; none is kept today. Narrowed 2026-12-01: a create that worked
+prints "Created cloud session: <title>" (then the `session_...` id), so
+`status` captures each live cloud pane once (`fleet.read_cloud_created`) and
+a shell under that line reads "cloud, created: <title> (<id>)". It is a text
+read of one marker line for wording only: it never classifies the pane idle
+or busy, and `sessions --json` still does not read it. Once the line has
+scrolled off the visible pane the old wording stands.
+
+**A cloud create can wait on Claude's folder-trust prompt (2026-12-01):** in a
+folder Claude Code has never trusted, `claude --cloud` asks "Is this a project
+you created or one you trust?" before it creates anything, and a cloud pane is
+never typed into. magent does not answer or pre-accept it: the user must.
+The create paths (`--go`, `up`, the menu's bring-up) and `doctor` read Claude
+Code's global config READ-ONLY (`sessions.claude.untrusted_folders`; a folder
+or any ancestor with `hasTrustDialogAccepted: true` is trusted) and add
+`launch.CLOUD_TRUST_NOTE`. Never written, because Claude Code (and an account
+switcher) rewrites that file constantly; never a note on uncertainty, so a
+missing or unreadable file says nothing.
+
+**`node push` name display under-lists, with one residual shape (2026-10-02):**
+`node push` prints `.env` NAMES only, masked, and its parser would rather
+leave a line out than print a slice of a value: a line that could belong to a
+multi-line value is withheld and counted as `(N line(s) not shown)`. One shape
+can still show a value fragment as a name: a two-line UNQUOTED multi-line
+value (`KEY=AAAA`, then `bbbb=`), which is not valid dotenv anyway. The digest
+and the hand-off file are unaffected, so the create gate and what the user
+pastes are right; only the printed list can be wrong.
+
+**`attach --no-mux` against an older host cannot tell a cloud row (2026-10-02):**
+a host older than this branch reports no `node` field, so the refusal has
+nothing to read. That is safe: such a host never builds a `--cloud` command.
+
+**The cloud gate's `live_sessions` probe has no overall timeout bound (2026-10-02):**
+the same as the existing sweeps (`status`, `down`, the session picker), which
+call the same function.
 
 **Attach-pane reconnect is only reachable from a Windows client (2026-08-09):**
 `attach_client.py` itself is OS-agnostic (stdlib + click; the `Popen` in

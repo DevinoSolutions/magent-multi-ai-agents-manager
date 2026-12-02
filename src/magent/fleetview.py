@@ -136,7 +136,8 @@ class SessionRow:
             "state": self.pane_state if self.live else "dead",
             "model": self.model,
             "effort": self.effort,
-            "node": None,
+            # None for a local pane, "cloud" for a cloud pane.
+            "node": self.node,
         }
 
 
@@ -389,6 +390,8 @@ def _local_rows(
     if only is not None:
         dicts = [d for d in dicts if psmux.socket_id(d) in only]
     names = [psmux.socket_id(d) for d in dicts]
+    # First row per id decides, as everywhere a cloud pane is told apart.
+    cloud = psmux.cloud_pane_ids(dicts)
     binary = psmux.find_psmux()
     live = (
         set(
@@ -401,6 +404,10 @@ def _local_rows(
     )
     resolved = {psmux.socket_id(d): str(d.get("resolved") or "") for d in dicts}
     live_names = [n for n in names if n in live]
+    # A LIVE cloud pane is a shell onto a cloud session: its pane is not read
+    # (``classify_state`` would call any quiet shell "idle", the one thing a
+    # cloud pane never is) and its pane state is ``cloud``.
+    read_names = [n for n in live_names if n not in cloud]
     # The hook join needs a cwd for every LIVE session; only then is a missing
     # folder worth a pane_cwd probe. The legacy path (views None) never probes.
     cwds = dict(resolved)
@@ -415,9 +422,9 @@ def _local_rows(
         return fleet.read_state(name, psmux_bin=binary), time.time()
 
     panes: dict[str, tuple[dict[str, object], float]] = {}
-    if include_pane and live_names:
+    if include_pane and read_names:
         with ThreadPoolExecutor(max_workers=_PANE_WORKERS) as pool:
-            panes = dict(zip(live_names, pool.map(_pane, live_names), strict=True))
+            panes = dict(zip(read_names, pool.map(_pane, read_names), strict=True))
 
     out: list[SessionRow] = []
     for d, name in zip(dicts, names, strict=True):
@@ -433,7 +440,9 @@ def _local_rows(
         is_live = name in live
         pane, pane_ts = panes.get(name, ({}, None))
         pane_state: PaneState | None = "dead"
-        if is_live:
+        if is_live and name in cloud:
+            pane_state = "cloud"
+        elif is_live:
             pane_state = PANE_STATES.get(str(pane.get("state"))) if pane else None
         else:
             pane_ts = None
@@ -446,7 +455,7 @@ def _local_rows(
                 group=_str_or_none(d.get("group")),
                 tool=_str_or_none(d.get("tool")),
                 enabled=True,
-                node=_str_or_none(d.get("node")),
+                node="cloud" if name in cloud else None,
                 live=is_live,
                 hook_state=hook.state,
                 hook_state_ts=hook.ts,

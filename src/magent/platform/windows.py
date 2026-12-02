@@ -740,6 +740,9 @@ class WindowsPlatform(Platform):
     def supports_wt_keybindings(self) -> bool:
         return True
 
+    def supports_wt_profiles(self) -> bool:
+        return True
+
     def supports_attach_windows(self) -> bool:
         return True
 
@@ -797,6 +800,10 @@ class WindowsPlatform(Platform):
         ]
         if opts.color:
             args.extend(["--tabColor", opts.color])
+        if opts.profile:
+            # Appended, not in the literal above: the profile is optional and
+            # only ever names one wt_profiles wrote (see profile_for).
+            args.extend(["-p", opts.profile])
 
         if opts.ssh_host:
             remote_dir = opts.ssh_remote_dir or opts.cwd
@@ -1075,12 +1082,21 @@ class WindowsPlatform(Platform):
         console-helper spawn when a pane passed the tree stages), not a
         round-trip per session: a full batch would otherwise serialize five.
 
+        A window marked ``resend=False`` never enters the pending set: its
+        command may run only once (a cloud pane's ``claude --cloud`` starts a
+        new cloud session per typing), so it is not probed and never re-typed,
+        and it does not shield its neighbours from the verification.
+
         Never raises. A pane that stays bare through every attempt is logged
         and left as-is -- at worst exactly what it was before this pass -- so
         one stuck pane cannot cost the wave its remaining sessions.
         """
         log = get_logger("platform")
-        pending = {w.window_name: w for w in batch}
+        # A pane whose command may run only once (a cloud pane) is never
+        # re-typed, whatever its shell reading says -- spec §18.5.
+        pending = {w.window_name: w for w in batch if w.resend}
+        if not pending:
+            return
         sends = 1  # the caller already typed the command once
         while True:
             time.sleep(_SEND_VERIFY_SETTLE_S)
@@ -1163,7 +1179,7 @@ class WindowsPlatform(Platform):
                     cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                 )
                 for w in batch
-                for cmd in decoration_argv(w.window_name, psmux, code_hint)
+                for cmd in decoration_argv(w.window_name, psmux, code_hint, nick=w.nick)
             ]
         except OSError as exc:
             get_logger("platform").warning("status-line decoration failed: %s", exc)
@@ -1183,6 +1199,7 @@ class WindowsPlatform(Platform):
         title: str,
         color: str | None = None,
         config_path: str | None = None,
+        profile: str | None = None,
     ) -> None:
         psmux = find_psmux()
         if not psmux:
@@ -1200,6 +1217,8 @@ class WindowsPlatform(Platform):
         ]
         if color:
             args.extend(["--tabColor", color])
+        if profile:
+            args.extend(["-p", profile])
         args.extend(["--", *attach_argv(psmux, session_name)])
         # heavy subsystem: in-body per policy (magent.env pulls pydantic in).
         from magent.env import attach_client_env

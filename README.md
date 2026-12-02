@@ -306,7 +306,7 @@ A project's `"node": "second"` runs its session on that machine. The node holds 
 `"node": "auto"` lets magent pick the machine. It reads each node's load over the last 30 minutes, which the sync daemon samples, never a single reading, so a box used in bursts is not mistaken for an idle one. It penalizes load spikes and low free memory, skips a node under 10% free memory while another is above it, and spreads your own sessions out. A node with fewer than five recent samples gets one live reading (none under `--dry-run`); a node that does not answer it is left out. The choice then sticks: a project stays on its node until that node leaves `settings.nodes`, and the choice is kept in `~/.magent/nodes/node-map.json`, never in your config. `magent --go` and `magent up` place the same way, all of one launch's `auto` projects together so they spread out; an `auto` project that cannot be placed is not launched and its row says why.
 
 - `magent node plan <project|--all>` shows each node's score, which one would be chosen and why, and the files that would be shipped. It changes nothing. A project already placed shows its node and no scores.
-- `magent node push <project>` re-ships the gitignored files (`.env*` and the rest) to the project's running session, after you edit `.env` for example.
+- `magent node push <project>` re-ships the gitignored files (`.env*` and the rest) to the project's running session, after you edit `.env` for example. For a cloud project it hands the files off by hand (see Cloud sessions).
 - `magent node recall <project> --local` brings a session home. It pulls once more, prints the node's last commit per repo and whether its tree was dirty, stops the session on the node (and prints the command that does when it cannot), installs the conversation and its memory (the memory alone when no conversation was pulled) into this PC's Claude directory under the project's local folder (resolved exactly as `--go` resolves it), and prints what to run: the `git pull`, then `cd "<folder>"` and `claude --resume <id>` as two lines, never joined by `&&` (plain `claude` when no conversation was pulled, and a `cd /d` reminder for cmd.exe when the folder is on another drive letter). The copy follows no links, refuses a pulled folder that is itself a link, skips the pull's unfinished `.part` files, and names every local file the node's copy changed. It ends with: "@<nick> keeps its copy: a later bring-up there continues the node's conversation, not the turns added here."
   - A node that does not answer at all (unreachable, or timed out) is reported, not fatal: what was already pulled is used, and the command that stops the session there is printed.
   - A node that answers but whose last pull did not finish (it answered with an error, some files did not land, or its placement was not found again) stops the recall before anything is stopped, installed or cleared: it exits 1, the project stays placed, and it tells you to run the recall again. A pull stuck at its mark (the node keeps answering from the same point) is the one exception: a re-run would get the same answer, so it names nodes.log, where both marks are, instead. A node map another process holds busy exits 1 the same way. A torn or otherwise unreadable one, a malformed entry in it included, exits 1 too, and names the file to fix or move aside before the re-run (no magent command rebuilds it); a sync daemon that keeps pulling from that node past the wait exits 3, also with nothing touched. A folder of pulled conversations this PC cannot list exits 1 the same way and names the folder: it is never read as "nothing was pulled".
@@ -315,6 +315,23 @@ A project's `"node": "second"` runs its session on that machine. The node holds 
 A session brought up again on the same node continues its newest conversation there (`claude --continue`); only a recall picks a conversation by id.
 
 A `node-map.json` magent cannot read, torn or with one malformed entry, pauses the node sync: no node is pulled until the file reads again. `magent status` shows `node sync paused` under Nodes, naming the malformed entry, with the file to fix or move aside, and `status --json` carries it as `node_sync_paused`. It is degraded, as a stale sync daemon is: `magent status` exits 3 until the map is repaired. A map that is only busy (another process is writing it) is not a pause.
+
+### Cloud sessions
+
+`"node": "cloud"` runs a project's agent in a Claude Code cloud session instead of on a machine you own. magent opens it as a local psmux pane that runs `claude --cloud "<cloudTask>"`, branded `@cloud` in the status bar. The project runs the `claude` tool, needs `cloudTask` (the task the session starts on), and needs psmux (Windows). `magent up` always uses psmux; `magent --go` and the menu launch use it only with `settings.psmux` on, and otherwise skip the project with a reason.
+
+- **Trust the folder once.** In a folder Claude Code has never trusted, `claude --cloud` first asks "Is this a project you created or one you trust?" and waits, and magent never types into a cloud pane or answers that prompt for you. `--go`, `magent up` and the menu's bring-up add a note to the project's line when its folder is untrusted: open the pane once and answer the prompt, and the cloud session is created after that. magent reads Claude Code's global config (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) and never writes it; a trusted parent folder counts, and an unreadable file means no note.
+- **One session per create.** `claude --cloud "<task>"` starts a NEW cloud session every time, so magent types the command once: `up` never re-sends it and `revive` skips the pane. `down` closes the local pane only. The cloud session keeps running, then pauses when idle and is reclaimed later; archive or delete it at claude.ai/code.
+- **Git is the truth.** The cloud clones your GitHub remote at the checkout's branch. magent refuses the create for a checkout with no GitHub remote, a detached HEAD, or uncommitted or unpushed work. Untracked files never reach the session.
+- **`.env` goes first.** A clone never contains gitignored files. `magent node push <project>` hands them off by hand: names print masked as `NAME  ******** (n chars)`, and the values go to a private temp file you paste into a personal environment's variables at claude.ai/code. A line that could be part of a multi-line value is withheld and counted as `(N line(s) not shown)`; a file that cannot be read shows as `<path>  (could not be read)`. The create waits until the current files have been handed off.
+- **Your account.** `--cloud` needs a claude.ai login (`/login`; a `claude setup-token` token does not authorize it). It is unavailable on Bedrock, Vertex and third-party providers, and when your organization's `allow_remote_sessions` policy is off. Pick your environment once with `/remote-env`. `magent doctor` checks the parts this PC can see: that `claude` has `--cloud`, the config problems a create would be refused for (tool, `cloudTask`, pane command, a project left out by a shared session name), a cloud project `--go` would skip for lack of `settings.psmux`, and each cloud project folder Claude Code has not trusted yet.
+- **Coming home.** `magent node recall <project> --local` prints `cd`, `git pull` and `claude --teleport <id>`. Teleport needs the same repository (not a fork), the branch pushed and the same account, and offers to stash a dirty tree.
+- **Refused, with a reason.** Alt+V and the phone upload page refuse a cloud pane, because the image would land on this PC. `send`, `model`, `choose` and `interrupt` refuse it (exit 2), and so do the `/api/v1` send, choose, interrupt, model and upload routes (`409 conflict`, reason `cloud`), because the pane is a viewer: use `claude -p "<msg>" --cloud <session-id>` (the CLI refusal fills in the id when the pane still shows it). `attach --no-mux` refuses it, because it would start a second session.
+- **One pane per name.** If a cloud project and a local project end up with the same session name, only the first enabled one in your config starts. `magent status` and `magent doctor` name the one left out.
+- **What the surfaces can and cannot tell.** magent cannot list cloud sessions and keeps no record of what it typed. What it can read is the pane: a create that worked printed "Created cloud session: <title>", so a live cloud pane at a bare shell under that line reads "cloud, created: <title> (<session id>)" in `status`. Without that line on screen it reads "cloud, start unconfirmed", never idle or healthy: it may never have been typed into, or the command may have run, handed off and returned to the shell (and the line since scrolled away). That read is for wording only; it never makes a cloud pane idle or busy. After psmux itself crashes, look at claude.ai/code before `magent up`: magent cannot see that the cloud session is still running, so the next create starts a NEW one.
+- **JSON.** The additions are all optional keys. `sessions --json` carries `node` on every row (`"cloud"` for a cloud pane) and the state `"cloud"` for a pane magent does not read; `/api/v1/sessions` rows say `node: "cloud"` and `pane_state: "cloud"`. `status --json` puts `node: "cloud"` on a cloud row of `psmux_sessions` (plus `cloud_session: {title, id}` when the pane shows its create), and carries top-level `shadowed_cloud` / `shadowed_local` lists (`[{session, path, why}]`) when a project was left out. `up --json` carries `node` on every `projects[]` entry (`"cloud"` or `null`); its `up` and `down` result entries carry `node: "cloud"` on cloud rows, and a `note` on an up entry for a live local pane that shares a cloud pane's name; `down` entries keep their existing `reason`.
+
+A cloud session cannot reach MCP servers that run on this PC.
 
 ## Usage
 
@@ -386,6 +403,7 @@ Or skip the menu with flags:
 | `magent hotkey [--ssh-host <host>]` | Run the window-hotkey listener standalone (Windows): Alt+V clipboard upload and F2 open-in-VS-Code. `--ssh-host` makes F2 open over Remote-SSH. |
 | `magent hooks install` | Wire the agent lifecycle hooks that feed the session-state store (`magent hooks status` to inspect) — see [Where agent states come from](#where-agent-states-come-from). |
 | `magent terminal install` | Bind Ctrl+Backspace and Shift+Enter in Windows Terminal so they still work inside a psmux pane (`magent terminal status` to inspect) — see [Typing through psmux](#typing-through-psmux). |
+| `magent terminal icons [--remove]` | Show the per-project Windows Terminal tab icons magent writes (or delete them) — see [Tab icons](#tab-icons). |
 | `magent new <name>` | Start a project in its own folder under your projects folder (`baseDir`), tracked by magent — see [Create and remove projects](#create-and-remove-projects). |
 | `magent remove <name>` | Take a project out of magent (stops its running session first; never deletes the folder). |
 | `magent config <subcommand>` | Edit config from the CLI — 17 subcommands incl. `migrate`; see `magent config --help`. |
@@ -518,6 +536,57 @@ timestamped backup lands beside `settings.json` before any write. If your
 it and prints the exact snippet to paste by hand instead. `magent doctor`
 reports the same per-key state under `wt-keys` — as a warning, never a failure.
 
+### Tab icons
+
+Windows Terminal has no per-tab icon flag: a tab wears the icon of the **profile**
+it was opened with, and until now every magent tab opened with the default
+profile's `>_`. magent now opens each tab with its own hidden profile,
+`magent: <window>`, whose icon is, first match wins:
+
+1. the project's `icon` in the config (a PNG or ICO; relative to the project, or absolute);
+2. a logo the repository already ships (`favicon.png`, `public/icon.png`,
+   `assets/logo.png`, … — roughly square, PNG or ICO, at most 1 MB);
+3. a generated badge: the project's tab colour with its initial on it.
+
+The profiles live in a **fragment** — a folder magent owns outright at
+`%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\magent\`. magent writes
+only that folder. Two things touch your `settings.json` all the same:
+
+- Windows Terminal records a small stub per profile in it (under
+  `profiles.list`, with `"source": "magent"`) when it loads the fragment, and
+  never removes one. magent removes the stubs of profiles it drops — the oldest
+  ones past 256, or all of them with `--remove` or `terminalIcons: false` —
+  through the same writer as `magent terminal install` (timestamped backup,
+  atomic). A `settings.json` with comments or trailing commas is never
+  rewritten; `magent terminal icons` then lists the leftovers so you can delete
+  them by hand. Nothing else in the file is touched.
+- A Windows Terminal that is already running does not see a fragment written
+  after it started. When a launch changed the fragment and Terminal is running,
+  magent moves `settings.json`'s timestamp forward (the contents are untouched),
+  which makes Terminal reload, and waits up to 3 seconds for it to record the
+  new profiles. A tab whose profile it has not recorded by then opens without
+  one, on the default icon, as before. With no Terminal running there is
+  nothing to wait for: a fresh Terminal loads the fragment first.
+
+The fragment is written once per launch (`--go`, node windows, `attach`; `up`
+opens no window of its own and writes nothing), merged rather than replaced, and a failure to
+write it only means that tab opens with the default icon, exactly as before.
+If another magent is writing the fragment at that moment, this launch waits a
+second, then leaves the icons alone rather than stall every window. Two windows
+whose names sanitize to the same profile name get a short hash suffix, so they
+never share an icon; `attach` fills in a host session's icon only where nothing
+else has described that window, so it cannot take a local project's tab icon.
+
+```
+magent terminal icons            # what is in the fragment, and where each icon came from
+magent terminal icons --remove   # delete what magent wrote (the next launch writes it again)
+```
+
+Turn it off with `settings.terminalIcons: false` (a `--go` or `attach` then also
+removes a fragment left from before) or, for one process tree, `MAGENT_WT_ICONS=0`.
+`magent doctor` reports the state under `wt-icons`, as a warning at worst.
+Relative icon paths in a fragment need Windows Terminal 1.24 or newer.
+
 ### When every psmux command hangs (the wedge)
 
 Rare, and worth knowing before it happens: psmux's control plane can wedge
@@ -550,6 +619,7 @@ Launching, tiling, and the mobile/notification plumbing run on all three OSes. A
 | Idle reaping (`settings.idleReap`) | Yes | No | No |
 | Global Alt+V clipboard image/file hotkey | Yes | No | No |
 | psmux-safe keybindings (`terminal install`) | Yes | No | No |
+| Per-project tab icons (`settings.terminalIcons`) | Yes | No | No |
 | Mobile upload server (`serve` / `mobile`) | Yes | Yes | Yes |
 
 Notes:
@@ -613,11 +683,13 @@ Configs are versioned (`"version": 1`). A config on an older schema is migrated 
 | `tool` | `defaultTool` | `claude`, `codex`, `cursor-agent`, `agy`, `vscode`, `cursor`, or any custom tool. |
 | `color` | derived | Terminal tab color (`#rrggbb`); auto-derived from the project title/path when unset. |
 | `title` | folder name | Window title for matching. |
+| `icon` | auto | Tab icon (PNG or ICO), relative to the project or absolute; unset uses the repo's own logo, else a generated badge — see [Tab icons](#tab-icons). |
 | `enabled` | `true` | Set `false` to skip without deleting. |
 | `happy` | inherit | Override global Happy setting for this project. |
 | `host` | none | SSH target for remote projects. |
 | `remotePath` | `path` | Remote directory when different from `path`. |
 | `windows` | none | List of window objects `{"name", "tool", "command"}` with per-window tool/command overrides. Legacy `int` / `["name1", "name2"]` forms still parse. |
+| `cloudTask` | none | Required when `node` is `"cloud"` (the project then runs the `claude` tool): the task the cloud session starts on. 1-200 characters starting with a letter or digit: letters, digits, spaces and `, . _ / : -`. It must not look like a session id or URL. A cloud project without it loads, and the create is refused with a named reason. |
 
 ### Multi-window sessions
 

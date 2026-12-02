@@ -213,6 +213,23 @@ class MagentEnv(BaseSettings):
     # reply whose appUrl is not this origin: a relay cannot aim the QR at a
     # page of its own choosing.
     link_app_url: HttpUrl = HttpUrl("https://app.magent.now")
+    # Should magent give each project's Windows Terminal tab its own icon?
+    # (default: 1 / on; Windows-only.) When on, a launch writes a magent-owned
+    # Windows Terminal fragment under %LOCALAPPDATA% (one hidden profile per
+    # project, each pointing at an icon file beside it) and spawns the tab with
+    # `-p <profile>`. ``settings.terminalIcons`` is the per-config switch; this
+    # is the process-wide kill switch above it. Set to 0 to write nothing and
+    # pass no `-p` anywhere.
+    #
+    # 0 is also a TEST-ISOLATION law, another member of the family
+    # (hotkey_supervisor / upload_supervisor / attention_supervisor /
+    # psmux_boost / node_sync / idle_reap / events / link): the fragment folder
+    # is a real per-user directory that no HOME redirect contains (it hangs off
+    # LOCALAPPDATA), and a child process cannot be reached by an in-process
+    # monkeypatch of the resolver. tests/conftest.py
+    # pins it to 0 for every tier; tests that are ABOUT the fragment turn it on
+    # in process, with the resolver pointed at a tmp dir.
+    wt_icons: bool = True
 
     @model_validator(mode="after")
     def _no_unknown_magent_vars(self) -> MagentEnv:
@@ -333,6 +350,16 @@ def localappdata_dir() -> Path:
 
 def editor_command() -> str:
     return os.environ.get("EDITOR", "xdg-open")
+
+
+def claude_config_dir() -> Path | None:
+    """Claude Code's ``CLAUDE_CONFIG_DIR``, or None when unset or empty.
+
+    Host-infrastructure, not magent config: Claude Code reads it, and with it
+    set its global config file is ``<dir>/.claude.json`` instead of
+    ``~/.claude.json``. magent only ever READS that file (folder trust)."""
+    value = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    return Path(value).expanduser() if value.strip() else None
 
 
 def local_username() -> str:
