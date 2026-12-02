@@ -13,6 +13,7 @@ the real-PTY tier covers that.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -803,6 +804,9 @@ class TestPickSearchesWhenTypingPauses:
         monkeypatch.setattr(picker, "key_waiting", lambda timeout_s: next(waits))
         monkeypatch.setattr(picker, "terminal_size", lambda: (40, 100))
         monkeypatch.setattr(picker.click, "clear", lambda: None)
+        # key_session reads sys.stdin.fileno() on POSIX; pytest's captured
+        # stdin has none.
+        monkeypatch.setattr(picker, "key_session", contextlib.nullcontext)
         items = [picker.PickerItem(str(i), n) for i, n in enumerate(labels, 1)]
 
         def _content(query):

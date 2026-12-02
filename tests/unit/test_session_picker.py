@@ -11,6 +11,7 @@ disagree with it about which sessions exist.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import time
@@ -476,6 +477,9 @@ class TestFindingASessionByWhatWasSaid:
         monkeypatch.setattr(picker, "raw_mode_available", lambda: True)
         monkeypatch.setattr(picker, "read_key", lambda: next(keys))
         monkeypatch.setattr(picker, "key_waiting", lambda timeout_s: False)
+        # key_session reads sys.stdin.fileno() on POSIX; pytest's captured
+        # stdin has none.
+        monkeypatch.setattr(picker, "key_session", contextlib.nullcontext)
         monkeypatch.setattr(picker, "terminal_size", lambda: (40, 120))
         monkeypatch.setattr(picker.click, "clear", lambda: None)
         monkeypatch.setattr(session_picker, "_banner", lambda: None)
