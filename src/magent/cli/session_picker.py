@@ -18,13 +18,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import click
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from magent.chat_search import ChatSearch
     from magent.nodes import Node
 
 from magent.cli import picker
@@ -260,9 +261,47 @@ def _session_rows(
     return rows
 
 
-def _read_choice(rows: list[picker.PickerItem], upload_url: str | None) -> str | None:
+def _chat_search() -> ChatSearch:
+    """The picker's search through the conversations behind its rows (the
+    seam tests replace)."""
+    # heavy subsystem: in-body per policy (sqlite3, and only on a terminal).
+    from magent.chat_search import ChatSearch
+
+    return ChatSearch()
+
+
+def _content_search(
+    finder: ChatSearch, sessions: list[str], resolved: dict[str, str]
+) -> _Search:
+    """``picker.pick``'s ``content``/``note`` pair over ``finder``: a hit's
+    session becomes its row's printed number, so a row found by what was said
+    in it is chosen exactly like one found by its name."""
+    keys = {name: str(i) for i, name in enumerate(sessions, 1)}
+    folders = {name: resolved.get(name, "") for name in sessions}
+
+    def _matches(query: str) -> list[tuple[str, str]]:
+        return [
+            (keys[hit.row], hit.snippet)
+            for hit in finder.find(query, folders)
+            if hit.row in keys
+        ]
+
+    return _Search(_matches, finder.note)
+
+
+class _Search(NamedTuple):
+    content: Callable[[str], list[tuple[str, str]]]
+    note: Callable[[], str]
+
+
+def _read_choice(
+    rows: list[picker.PickerItem],
+    upload_url: str | None,
+    search: _Search | None = None,
+) -> str | None:
     """Paint the session list and return the answer, lowercased. None means the
-    user escaped out, which is the same as choosing Back."""
+    user escaped out, which is the same as choosing Back. ``search`` adds the
+    rows found by what was said in them (raw-key picker only)."""
 
     def _header() -> None:
         _banner()
@@ -283,6 +322,8 @@ def _read_choice(rows: list[picker.PickerItem], upload_url: str | None) -> str |
             _header,
             commands=_PICKER_COMMANDS,
             prompt=f"  {style('attach to', fg='cyan')} ",
+            content=search.content if search is not None else None,
+            note=search.note if search is not None else None,
         )
         if result.kind == picker.CANCEL:
             return None
@@ -350,6 +391,12 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
     port = _running_upload_port()
     upload_url = f"http://{_tailnet_host()}:{port}/" if port else None
 
+    # Typing also searches what was said in each session's conversations --
+    # on a real terminal only, so every line-input path stays as it was. The
+    # index catches up on a background thread each time the list is shown,
+    # and a query uses whatever it already holds.
+    finder = _chat_search() if picker.raw_mode_available() else None
+
     while True:
         # A sweep every redraw, reused for `_LIVE_CACHE_TTL_S`: sessions
         # created or killed while the picker was attached elsewhere show up
@@ -377,7 +424,13 @@ def _run_sessions_picker(config_file: Path, name: str | None = None) -> None:
         statuses = _session_statuses(
             _session_cwds(psmux_bin, sessions, resolved), staleness
         )
-        choice = _read_choice(_session_rows(sessions, statuses), upload_url)
+        rows = _session_rows(sessions, statuses)
+        if finder is None:
+            choice = _read_choice(rows, upload_url)
+        else:
+            finder.refresh()
+            search = _content_search(finder, sessions, resolved)
+            choice = _read_choice(rows, upload_url, search)
         if choice is None or choice == "q":
             return
 

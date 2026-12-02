@@ -11,6 +11,8 @@ disagree with it about which sessions exist.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import sys
 import time
 from pathlib import Path
@@ -343,3 +345,156 @@ class TestPickerLineInputIsUnchanged:
         defaults: list[object] = []
         fake_fleet(["api"], "q", record_prompt=defaults)
         assert defaults == ["1"]
+
+
+class _FakeFinder:
+    def __init__(self, hits=()):
+        self.hits = list(hits)
+        self.refreshes = 0
+        self.asked: list[tuple[str, dict[str, str]]] = []
+
+    def refresh(self):
+        self.refreshes += 1
+
+    def note(self):
+        return ""
+
+    def find(self, query, folders):
+        from magent.chat_search import RowHit
+
+        self.asked.append((query, dict(folders)))
+        return [RowHit(row, snippet, 0.0) for row, snippet in self.hits]
+
+
+class TestContentSearchInThePicker:
+    def test_a_hit_becomes_its_rows_printed_number(self):
+        finder = _FakeFinder([("web", "said web"), ("gone", "x"), ("api", "said api")])
+        search = session_picker._content_search(
+            finder, ["api", "web"], {"api": "/p/api", "web": "/p/web", "old": "/p/old"}
+        )
+        assert search.content("stripe") == [("2", "said web"), ("1", "said api")]
+        assert finder.asked == [("stripe", {"api": "/p/api", "web": "/p/web"})]
+        assert search.note == finder.note
+
+    def _drive(self, monkeypatch, tmp_config, finder, *, raw):
+        shown: list[object] = []
+        monkeypatch.setattr(psmux_mod, "find_psmux", lambda: "psmux")
+        monkeypatch.setattr(
+            psmux_mod, "live_sessions", lambda names, psmux=None, **kw: list(names)
+        )
+        monkeypatch.setattr(
+            session_picker,
+            "_session_statuses",
+            lambda cwds, staleness=None: dict.fromkeys(cwds, ""),
+        )
+        monkeypatch.setattr(session_picker, "_consume_focus_target", lambda: None)
+        monkeypatch.setattr(session_picker, "_running_upload_port", lambda: None)
+        monkeypatch.setattr(picker, "raw_mode_available", lambda: raw)
+        monkeypatch.setattr(session_picker, "_chat_search", lambda: finder)
+        answers = iter(["q"])
+
+        def _read(rows, url, search=None):
+            shown.append(search)
+            return next(answers)
+
+        monkeypatch.setattr(session_picker, "_read_choice", _read)
+        cfg = tmp_config({"projects": [{"path": "api"}, {"path": "web"}]})
+        session_picker._run_sessions_picker(Path(cfg))
+        return shown
+
+    def test_a_terminal_picker_searches_and_refreshes_when_shown(
+        self, monkeypatch, tmp_config
+    ):
+        finder = _FakeFinder()
+        shown = self._drive(monkeypatch, tmp_config, finder, raw=True)
+        assert finder.refreshes == 1
+        assert len(shown) == 1 and shown[0] is not None
+
+    def test_the_line_input_path_never_builds_a_search(self, monkeypatch, tmp_config):
+        def _never():
+            raise AssertionError("no content search off a terminal")
+
+        shown = self._drive(monkeypatch, tmp_config, _never, raw=False)
+        assert shown == [None]
+
+
+class TestFindingASessionByWhatWasSaid:
+    """The whole chain in process: a real index over tmp transcripts, the real
+    session picker loop, and the real raw-key ``pick`` fed scripted keys."""
+
+    def test_a_content_match_is_listed_after_name_matches_and_attaches(
+        self, monkeypatch, tmp_config, tmp_path, capsys
+    ):
+        from magent import chat_search
+
+        work = tmp_path / "work"
+        for name in ("api", "stripe-sync", "billing"):
+            (work / name).mkdir(parents=True)
+        root = tmp_path / "claude" / "projects"
+        transcript = root / "enc-billing" / "11111111-2222-3333-4444-555555555555.jsonl"
+        transcript.parent.mkdir(parents=True)
+        line = {
+            "type": "user",
+            "cwd": str(work / "billing"),
+            "message": {"role": "user", "content": "why does the stripe webhook 400"},
+        }
+        transcript.write_text(json.dumps(line) + "\n", encoding="utf-8")
+        db = tmp_path / "index" / "chats.db"
+        assert chat_search.update(db=db, root=root) is not None
+
+        cfg = tmp_config(
+            {
+                "baseDir": str(work),
+                "projects": [
+                    {"path": "api"},
+                    {"path": "stripe-sync"},
+                    {"path": "billing"},
+                ],
+            }
+        )
+        attached: list[str] = []
+        keys = iter(
+            ["s", "t", "r", "i", "p", "e", picker.DOWN, picker.ENTER, "q", picker.ENTER]
+        )
+        monkeypatch.setattr(psmux_mod, "find_psmux", lambda: "psmux")
+        monkeypatch.setattr(
+            psmux_mod, "live_sessions", lambda names, psmux=None, **kw: list(names)
+        )
+        monkeypatch.setattr(
+            session_picker,
+            "_session_statuses",
+            lambda cwds, staleness=None: dict.fromkeys(cwds, ""),
+        )
+        monkeypatch.setattr(session_picker, "_consume_focus_target", lambda: None)
+        monkeypatch.setattr(session_picker, "_running_upload_port", lambda: None)
+        monkeypatch.setattr(
+            session_picker, "_attach_session", lambda b, t, r: attached.append(t)
+        )
+        finder = chat_search.ChatSearch(
+            db=db, root=root, config_dir=tmp_path / "claude"
+        )
+        monkeypatch.setattr(session_picker, "_chat_search", lambda: finder)
+        monkeypatch.setattr(picker, "raw_mode_available", lambda: True)
+        monkeypatch.setattr(picker, "read_key", lambda: next(keys))
+        monkeypatch.setattr(picker, "key_waiting", lambda timeout_s: False)
+        # key_session reads sys.stdin.fileno() on POSIX; pytest's captured
+        # stdin has none.
+        monkeypatch.setattr(picker, "key_session", contextlib.nullcontext)
+        monkeypatch.setattr(picker, "terminal_size", lambda: (40, 120))
+        monkeypatch.setattr(picker.click, "clear", lambda: None)
+        monkeypatch.setattr(session_picker, "_banner", lambda: None)
+
+        try:
+            session_picker._run_sessions_picker(Path(cfg))
+        finally:
+            finder.wait(30)
+            finder.close()
+
+        assert attached == ["billing"]
+        frames = capsys.readouterr().out.split("attach to")
+        found = next(f for f in frames if picker.FOUND_HEADING in f)
+        name_row = found.index("stripe-sync")
+        heading = found.index(picker.FOUND_HEADING)
+        content_row = found.index("billing")
+        assert name_row < heading < content_row
+        assert "stripe webhook 400" in found[content_row:]

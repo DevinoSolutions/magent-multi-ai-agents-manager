@@ -371,6 +371,28 @@ still Quit even if you have a project called `queue-worker`, and pressing Enter
 on an untouched menu still takes the default it always did. Piped or scripted
 input keeps the plain line-based prompt.
 
+**Find a session by what was said in it.** In the `magent sessions` switcher,
+typing also searches your Claude Code conversations. Type words you remember
+from a chat (`invoice retry`, `stripe webh` — every word counts as the start
+of a word) and, once you pause, the sessions where they were said are listed
+after the ones whose names match, each with the line it was said in:
+
+```
+  attach to webh
+
+ > 4   webhooks-relay             done
+  said in a conversation
+   7   billing-portal  ...why does the stripe webhook return 400 after...
+```
+
+A conversation belongs to a session when its agent is running in that session
+right now, or when it started in that session's project folder and no other
+session shares that folder. Older chats that belong to no listed session are
+not shown. The search index lives in `~/.magent/search/` and catches up in the
+background each time the switcher opens; magent only reads your transcripts.
+The very first time it is built (it can take a minute) the switcher matches
+names only and says so.
+
 Or skip the menu with flags:
 
 | Command | What it does |

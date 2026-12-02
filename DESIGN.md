@@ -252,6 +252,14 @@ None of these imports any other `magent` module (`style.py` imports
   (`SSH_CONNECTION_OPTS`) and the remote attach command — so the marker
   `_attach_markers` scans for and the command a pane actually runs cannot
   drift apart.
+- **`chat_search.py`** — the session picker's search through Claude Code
+  transcripts (see Key Decisions, "A session is found by what was said in
+  it"). A stdlib `sqlite3` FTS5 index at `~/.magent/search/chats.db`
+  (`index_path`, resolved per call): `update` (incremental, by byte offset),
+  `search` + `RowMap` (hits to picker rows), and `ChatSearch`, the picker's
+  handle (background refresh thread, query connection). Imports `agent_state`
+  (`norm_cwd`), `lockfile`, `log` and `sessions.claude` only; never the cli
+  package (LS-A-001). `cli/session_picker.py` imports it in-body.
 
 ### The `/api/v1` layer (2026-10-08)
 
@@ -3509,6 +3517,52 @@ The larger delay was not the picker's: `sentry_sdk.init` imports every
 framework it finds installed to see whether to hook it (about 1,700 modules,
 1.7s, on every command, when a DSN is set). `auto_enabling_integrations=False`
 turns that off; magent uses none of them.
+
+### A session is found by what was said in it (2026-12-01)
+
+With dozens of sessions, a person remembers what a chat was about, not what
+its session is called. The picker's filter now also searches the Claude Code
+transcripts behind its rows (`chat_search.py`); name matches still rank
+first, unchanged, and content-only rows follow under a heading, each with a
+one-line snippet.
+
+**The engine is the standard library.** `sqlite3` ships FTS5 on every
+platform magent supports, so the index costs no dependency and no server.
+On the same transcripts and twelve remembered-phrase queries,
+`cc-conversation-search` put the right session in its top three for 7 of 12
+(FTS5 here: 10 of 12); it also re-parses every transcript on each refresh
+instead of resuming, and reads files with the platform codec, which fails on
+Windows' cp1252. Typesense and Meilisearch each need a server running beside
+magent: a daemon to supervise for one picker feature.
+
+**Ranking choices are measured, not guessed.** Tokenizer `unicode61` without
+porter (stemming indexes "billing" as "bill", so the typed prefix "billin"
+missed it), prefix indexes so every word is a prefix query, and one score per
+conversation: the sum of its three best bm25 scores, user messages weighted
+1.5x (what the person typed is what they remember). Only user and assistant
+TEXT is indexed; tool calls, tool results, thinking, meta lines and subagent
+transcripts are noise for "what was this chat about".
+
+**It never costs the picker anything.** The index is refreshed on a
+background thread each time the list is shown, resuming every transcript at
+the byte offset it last finished (size and mtime say whether it grew; a
+half-written last line waits). A query reads whatever is there, only for two
+characters or more, and only once typing pauses (`picker.SEARCH_DEBOUNCE_S`);
+keys typed meanwhile are applied without a repaint. Until a first build
+completes there are no content hits and a note says why. A held index (another
+picker refreshing) is skipped for that pass, and one that cannot be read as
+this schema is deleted and rebuilt. Nothing is ever written under `~/.claude`.
+The empty query, row numbers, command keys and every line-input path never
+reach it.
+
+**A hit belongs to a row two ways.** The live registry Claude Code keeps
+(`~/.claude/sessions/<pid>.json`, the one `read_session_files` reads) names the
+multiplexer session each live transcript runs in, which also covers an agent
+that moved into a worktree. Otherwise a transcript belongs to the row whose
+project folder it started in, compared through `agent_state.norm_cwd` -- but
+only when exactly one row runs in that folder: listing every session that
+shares a home folder for one old chat would say nothing. A chat no row claims
+(an old session that is no longer configured or live) is not listed yet.
 
 ## 3. Known debt
 

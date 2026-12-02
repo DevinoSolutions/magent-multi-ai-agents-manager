@@ -13,6 +13,7 @@ the real-PTY tier covers that.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -689,3 +690,161 @@ class TestSharedViewport:
         assert checklist.Line is picker.Line
         assert checklist.scroll_top is picker.scroll_top
         assert checklist.hidden_rows is picker.hidden_rows
+
+
+# -- content search behind the rows -------------------------------------------
+
+
+def _paint_text(st, **kw):
+    import click.testing
+
+    runner = click.testing.CliRunner()
+    with runner.isolation() as out:
+        picker.paint(st, lambda: None, **kw)
+        raw = out[0].getvalue().decode("utf-8", "replace")
+    return raw.replace("\r\n", "\n")
+
+
+class TestContentHits:
+    def _typed(self, labels, query, hits):
+        st = _state(labels)
+        _keys(st, *query)
+        st.found(st.query, hits)
+        return st
+
+    def test_found_rows_come_after_every_name_match(self):
+        st = self._typed(
+            ["api", "web", "webdocs", "billing"], "web", [("4", "s4"), ("2", "s2")]
+        )
+        # 2 and 3 match by name (prefix tier, config order); 4 only by content.
+        assert st.visible() == [1, 2, 3]
+        assert st.found_only() == {3: "s4"}
+
+    def test_found_rows_keep_the_search_order(self):
+        st = self._typed(["api", "web", "docs", "ops"], "zz", [("4", "a"), ("1", "b")])
+        assert st.visible() == [3, 0]
+
+    def test_a_key_no_row_carries_is_dropped(self):
+        st = self._typed(["api"], "zz", [("9", "ghost"), ("1", "real")])
+        assert st.visible() == [0]
+
+    def test_changing_the_query_retires_the_hits(self):
+        st = self._typed(["api", "web"], "zz", [("1", "s")])
+        assert st.visible() == [0]
+        _keys(st, "z")
+        assert st.visible() == []
+        assert st.search_due()
+
+    def test_an_empty_query_digits_and_commands_never_search(self):
+        st = picker.PickerState(
+            [
+                picker.PickerItem(key="1", label="api"),
+                picker.PickerItem(key="q", label="Back"),
+            ],
+            commands=frozenset({"q"}),
+        )
+        assert not st.search_due()
+        for typed in ("1", "12", "q", "a"):
+            st = picker.PickerState(list(st.items), commands=frozenset({"q"}))
+            _keys(st, *typed)
+            assert not st.search_due(), typed
+        _keys(st, "p")
+        assert st.search_due()
+
+    def test_enter_takes_a_found_row_like_any_other(self):
+        st = self._typed(["api", "web"], "zz", [("2", "s")])
+        assert _keys(st, picker.ENTER) == picker.PickerResult(picker.SELECT, "2")
+
+    def test_hits_never_touch_the_unfiltered_list(self):
+        st = _state(["api", "web"])
+        before = _paint_text(st, hint="h", prompt="> ")
+        st.found("", [("2", "snippet")])
+        st.hits_for = st.query
+        assert st.visible() == [0, 1]
+        assert _paint_text(st, hint="h", prompt="> ") == before
+
+
+class TestPaintingFoundRows:
+    def test_a_found_row_sits_under_the_heading_with_its_snippet(self):
+        st = _state(["api", "web", "billing"])
+        _keys(st, "w", "e")
+        st.found(st.query, [("3", "the stripe webhook keeps failing")])
+        text = _paint_text(st, size=(40, 100))
+        lines = text.split("\n")
+        head = next(i for i, ln in enumerate(lines) if picker.FOUND_HEADING in ln)
+        assert "web" in "\n".join(lines[:head])
+        assert "billing" in lines[head + 1]
+        assert "the stripe webhook keeps failing" in lines[head + 1]
+        # A name match carries no snippet.
+        assert "stripe" not in "\n".join(lines[:head])
+
+    def test_a_long_snippet_is_cut_to_the_line(self):
+        st = _state(["api", "billing"])
+        _keys(st, "z", "z")
+        st.found(st.query, [("2", "word " * 100)])
+        text = _paint_text(st, size=(40, 60))
+        row = next(ln for ln in text.split("\n") if "billing" in ln)
+        assert len(row) <= 59
+        assert row.endswith("...")
+
+    def test_the_note_prints_under_the_hint(self):
+        st = _state(["api"])
+        text = _paint_text(st, hint="h", note="building")
+        assert text.split("\n").index("  building") == text.split("\n").index("  h") + 1
+
+
+class TestPickSearchesWhenTypingPauses:
+    def _run(self, monkeypatch, keys, *, waiting, labels=("api", "web", "billing")):
+        """Drive ``pick`` with scripted keys; ``waiting`` answers each
+        ``key_waiting`` call in turn (True = the next key is already there)."""
+        feed = iter(keys)
+        waits = iter(waiting)
+        searched: list[str] = []
+        monkeypatch.setattr(picker, "read_key", lambda: next(feed))
+        monkeypatch.setattr(picker, "key_waiting", lambda timeout_s: next(waits))
+        monkeypatch.setattr(picker, "terminal_size", lambda: (40, 100))
+        monkeypatch.setattr(picker.click, "clear", lambda: None)
+        # key_session reads sys.stdin.fileno() on POSIX; pytest's captured
+        # stdin has none.
+        monkeypatch.setattr(picker, "key_session", contextlib.nullcontext)
+        items = [picker.PickerItem(str(i), n) for i, n in enumerate(labels, 1)]
+
+        def _content(query):
+            searched.append(query)
+            return [("3", f"said {query}")]
+
+        result = picker.pick(
+            items, lambda: None, prompt="> ", content=_content, note=lambda: ""
+        )
+        return result, searched
+
+    def test_a_burst_of_keys_searches_once(self, monkeypatch, capsys):
+        # "x" paints at once (one char never searches); "xy" finds "z" already
+        # waiting; "xyz" waits out the pause, searches, paints; Enter takes
+        # the one row found.
+        result, searched = self._run(
+            monkeypatch,
+            ["x", "y", "z", picker.ENTER],
+            waiting=[True, False],
+        )
+        assert searched == ["xyz"]
+        assert result == picker.PickerResult(picker.SELECT, "3")
+        assert "said xyz" in capsys.readouterr().out
+
+    def test_no_query_means_no_search(self, monkeypatch):
+        result, searched = self._run(monkeypatch, ["2", picker.ENTER], waiting=[])
+        assert searched == []
+        assert result == picker.PickerResult(picker.TEXT, "2")
+
+    def test_enter_while_still_typing_commits_without_a_search(self, monkeypatch):
+        result, searched = self._run(
+            monkeypatch, ["w", "e", picker.ENTER], waiting=[True]
+        )
+        assert searched == []
+        assert result == picker.PickerResult(picker.SELECT, "2")
+
+
+class TestKeyWaiting:
+    def test_a_pushed_back_key_is_waiting(self, monkeypatch):
+        monkeypatch.setattr(picker, "_PENDING", ["x"])
+        assert picker.key_waiting(0)

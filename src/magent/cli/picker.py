@@ -47,6 +47,15 @@ the list's sections (its ``gap_before`` groups). The viewport helpers (``Line``,
 ``scroll_top``, ``hidden_rows``) are the same ones the ``--go`` checklist
 scrolls with. The line-input path (``show``) is never cut: off a raw terminal
 the user scrolls their own scrollback.
+
+**A caller may also search behind the rows.** ``pick``'s optional ``content``
+callback answers a query with rows found by something other than their label
+(the session picker: what was said in the session's conversations). Those rows
+come AFTER every name match, under a heading, each with a one-line snippet. It
+runs only for a filtering query of ``MIN_SEARCH_CHARS`` or more, and only once
+typing pauses for ``SEARCH_DEBOUNCE_S`` -- keys typed meanwhile are applied
+without a repaint, so a fast typist is never held up by a search. An empty
+query, a row number and a command key never reach it.
 """
 
 from __future__ import annotations
@@ -57,6 +66,7 @@ import io
 import os
 import shutil
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -73,6 +83,13 @@ if TYPE_CHECKING:
 _DEFAULT_SIZE = (80, 24)
 # The fewest list lines a cramped terminal still shows.
 _MIN_BODY = 3
+# Content search (``pick``'s ``content``): the shortest query it is asked for,
+# how long typing must pause before it runs, the heading over its rows, and
+# the fewest characters of snippet worth showing beside a row.
+MIN_SEARCH_CHARS = 2
+SEARCH_DEBOUNCE_S = 0.15
+FOUND_HEADING = "said in a conversation"
+_MIN_SNIPPET = 12
 
 # -- ranking ------------------------------------------------------------------
 
@@ -361,6 +378,25 @@ def decode_escape(intro: str, params: str, final: str) -> str:
     return _CSI_SPECIAL.get(final, IGNORED)
 
 
+def key_waiting(timeout_s: float) -> bool:
+    """True when a keypress arrives within ``timeout_s`` (it is left unread
+    for ``read_key``). The debounce behind ``pick``'s content search."""
+    if _PENDING:
+        return True
+    if sys.platform == "win32":
+        import msvcrt  # win-only stdlib module
+
+        end = time.monotonic() + timeout_s
+        while not msvcrt.kbhit():
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
+    import select
+
+    return bool(select.select([sys.stdin.fileno()], [], [], timeout_s)[0])
+
+
 def read_key() -> str:
     """Block for one keypress and return its key token or its character.
 
@@ -454,6 +490,11 @@ class PickerState:
     # what a unit test sees.
     top: int = 0
     page: int = 10
+    # Rows a caller's content search found: ``(item index, snippet)``, best
+    # first. They answer ``hits_for`` only, so any change to the query retires
+    # them until the next search.
+    hits: tuple[tuple[int, str], ...] = ()
+    hits_for: str | None = None
 
     @property
     def filtering(self) -> bool:
@@ -463,10 +504,43 @@ class PickerState:
         return bool(q) and not q.isdigit() and q not in self.commands
 
     def visible(self) -> list[int]:
-        """Item indices on screen, in display order."""
+        """Item indices on screen, in display order: the name matches, then
+        the rows only the content search found."""
         if not self.filtering:
             return list(range(len(self.items)))
-        return rank(self.query, [i.target() for i in self.items])
+        named = rank(self.query, [i.target() for i in self.items])
+        return named + list(self.found_only(named))
+
+    def found_only(self, named: list[int] | None = None) -> dict[int, str]:
+        """``{item index: snippet}`` for rows the content search found that
+        the name ranking did not (``named``, computed when not given), best
+        first. Empty unless the hits answer the current query."""
+        if not self.hits or not self.filtering or self.hits_for != self.query:
+            return {}
+        if named is None:
+            named = rank(self.query, [i.target() for i in self.items])
+        taken = set(named)
+        out: dict[int, str] = {}
+        for idx, snippet in self.hits:
+            if idx not in taken and idx not in out:
+                out[idx] = snippet
+        return out
+
+    def found(self, query: str, hits: Iterable[tuple[str, str]]) -> None:
+        """Record a content search's answer for ``query``: ``(item key,
+        snippet)`` pairs, best first. A key no row carries is dropped."""
+        index = {item.key: i for i, item in enumerate(self.items)}
+        self.hits = tuple((index[key], snip) for key, snip in hits if key in index)
+        self.hits_for = query
+
+    def search_due(self) -> bool:
+        """True when the query is one to search behind the rows for and has
+        not been searched yet."""
+        return (
+            self.filtering
+            and len(self.query.strip()) >= MIN_SEARCH_CHARS
+            and self.hits_for != self.query
+        )
 
     def highlighted(self) -> int | None:
         """The item index Enter would take, or None when nothing matches."""
@@ -608,13 +682,30 @@ def printed_height(render: Callable[[], None], cols: int) -> int:
 
 def list_lines(state: PickerState) -> list[Line]:
     """The visible rows as lines, with a gap line before every
-    ``gap_before`` row of the unfiltered view (a filtered list is compact)."""
+    ``gap_before`` row of the unfiltered view (a filtered list is compact),
+    and a ``FOUND_HEADING`` line over the rows only a content search found."""
     lines: list[Line] = []
-    for pos, idx in enumerate(state.visible()):
+    visible = state.visible()
+    found = state.found_only()
+    first_found = len(visible) - len(found) if found else -1
+    for pos, idx in enumerate(visible):
         if state.items[idx].gap_before and not state.filtering:
             lines.append(Line(None))
+        if pos == first_found:
+            lines.append(Line(None, FOUND_HEADING))
         lines.append(Line(pos))
     return lines
+
+
+def _with_snippet(item: PickerItem, snippet: str, cols: int) -> str:
+    """``item.extra`` plus as much of ``snippet`` as fits the row's line."""
+    used = 3 + len(item.key) + 3 + len(item.label) + len(click.unstyle(item.extra))
+    room = cols - 1 - used - 2
+    if room < _MIN_SNIPPET or not snippet:
+        return item.extra
+    if len(snippet) > room:
+        snippet = snippet[: room - 3].rstrip() + "..."
+    return f"{item.extra}  {style(snippet, dim=True)}"
 
 
 # -- rendering ----------------------------------------------------------------
@@ -632,6 +723,7 @@ def paint(
     hint: str = "",
     prompt: str = "",
     size: tuple[int, int] | None = None,
+    note: str = "",
 ) -> None:
     """Repaint the whole list. Unhighlighted rows go through ``ui._menu_item``,
     the renderer today's menus already use, so the unfiltered first paint is
@@ -639,18 +731,22 @@ def paint(
 
     ``size`` is the terminal's ``(rows, columns)``: given one, a list taller
     than what the header and footer leave scrolls in a viewport (see
-    ``scroll_top``); without one -- the line-input path -- every row prints."""
+    ``scroll_top``); without one -- the line-input path -- every row prints.
+    ``note`` is one dim line under the hint (the caller's word on its content
+    search), printed only when given."""
     click.clear()
     render_header()
     visible = state.visible()
     marked = state.highlighted() if (state.filtering or state.moved) else None
+    snippets = state.found_only()
+    cols = size[1] if size is not None else _DEFAULT_SIZE[0]
     lines = list_lines(state)
     top, height, below = 0, len(lines), 0
     if size is not None and visible:
         rows, cols = size
         # Under the list: the blank line, the hint, and the prompt's line
         # (which ends without a newline, so the frame never scrolls).
-        tail = 1 + (1 if hint else 0) + 1
+        tail = 1 + (1 if hint else 0) + (1 if note else 0) + 1
         room = rows - 1 - printed_height(render_header, cols) - tail
         if len(lines) > room:
             height = max(_MIN_BODY, room - 2)  # two lines for the counters
@@ -661,18 +757,21 @@ def paint(
             click.echo(f"  {style(f'^ {above} more', dim=True)}" if above else "")
     for line in lines[top : top + height]:
         if line.pos is None:
-            click.echo()
+            click.echo(f"  {style(line.text, dim=True)}" if line.text else "")
             continue
         idx = visible[line.pos]
         item = state.items[idx]
+        extra = item.extra
+        if idx in snippets:
+            extra = _with_snippet(item, snippets[idx], cols)
         if idx == marked:
             click.echo(
                 f" {style('>', fg='green', bold=True)} "
                 f"{style(item.key, fg=item.key_fg, bold=True)}   "
-                f"{style(item.label, bold=True)}{item.extra}"
+                f"{style(item.label, bold=True)}{extra}"
             )
         else:
-            _menu_item(item.key, item.label, key_fg=item.key_fg, extra=item.extra)
+            _menu_item(item.key, item.label, key_fg=item.key_fg, extra=extra)
     if height < len(lines):
         click.echo(f"  {style(f'v {below} more', dim=True)}" if below else "")
     if not visible:
@@ -682,6 +781,8 @@ def paint(
     click.echo()
     if hint:
         click.echo(f"  {style(hint, dim=True)}")
+    if note:
+        click.echo(f"  {style(note, dim=True)}")
     if prompt:
         click.echo(f"{prompt}{state.query}", nl=False)
 
@@ -699,16 +800,34 @@ def pick(
     commands: Iterable[str] = (),
     prompt: str,
     hint: str = HINT,
+    content: Callable[[str], Iterable[tuple[str, str]]] | None = None,
+    note: Callable[[], str] | None = None,
 ) -> PickerResult:
     """Run the raw-key picker until the user commits. Callers must have checked
-    ``raw_mode_available`` first."""
+    ``raw_mode_available`` first.
+
+    ``content`` searches behind the rows: given the typed query it returns
+    ``(item key, snippet)`` pairs, best first, listed after the name matches.
+    It is called only when ``PickerState.search_due`` and typing has paused
+    for ``SEARCH_DEBOUNCE_S``, and must not raise. ``note`` is the caller's
+    current word on that search, shown under the hint while filtering."""
     state = PickerState(list(items), frozenset(c.lower() for c in commands))
     # One key session for the whole run: entered BEFORE the first paint, so a
     # keystroke sent the moment that frame is visible has nowhere to be lost.
     with key_session():
         while True:
+            if content is not None and state.search_due():
+                if key_waiting(SEARCH_DEBOUNCE_S):
+                    # Still typing: apply the key, skip this paint and search.
+                    result = state.press(read_key())
+                    if result is not None:
+                        click.echo()
+                        return result
+                    continue
+                state.found(state.query, content(state.query.strip()))
             size = terminal_size()
-            paint(state, render_header, hint=hint, prompt=prompt, size=size)
+            said = note() if note is not None and state.filtering else ""
+            paint(state, render_header, hint=hint, prompt=prompt, size=size, note=said)
             result = state.press(read_key())
             if result is not None:
                 click.echo()
