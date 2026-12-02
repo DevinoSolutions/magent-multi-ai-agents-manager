@@ -427,6 +427,25 @@ class TestMetaHealthStatus:
         data = assert_wire(api.handle(make_req(), bare), "Meta")
         assert data["config_path"] == str(tmp_path / "magent.config.json")
 
+    def test_meta_makes_a_relative_config_path_absolute(
+        self, ctx, cfg, tmp_path, monkeypatch
+    ):
+        # `magent --config magent.config.json serve` hands the server a
+        # RELATIVE path; the app only accepts an absolute one.
+        monkeypatch.chdir(cfg.parent)
+        rel = api.ApiContext(**{**ctx.__dict__, "config_path": cfg.name})
+        data = assert_wire(api.handle(make_req(), rel), "Meta")
+        assert data["config_path"] == str(cfg)
+        assert Path(str(data["config_path"])).is_absolute()
+
+    def test_a_relative_config_path_is_still_null_for_a_tailnet_caller(
+        self, ctx, cfg, monkeypatch
+    ):
+        monkeypatch.chdir(cfg.parent)
+        rel = api.ApiContext(**{**ctx.__dict__, "config_path": cfg.name})
+        req = make_req(host=f"{MAGICDNS}:{PORT}", peer="100.64.0.9", bind="100.64.0.7")
+        assert assert_wire(api.handle(req, rel), "Meta")["config_path"] is None
+
     def test_meta_withholds_the_config_path_from_a_tailnet_caller(self, ctx):
         # A path can carry the user's name: a remote peer gets null.
         req = make_req(host=f"{MAGICDNS}:{PORT}", peer="100.64.0.9", bind="100.64.0.7")

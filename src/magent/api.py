@@ -28,6 +28,7 @@ import functools
 import io
 import ipaddress
 import json
+import os
 import socket
 import threading
 import time
@@ -775,10 +776,15 @@ def _meta(call: Call) -> ApiResponse:
 
 
 def _config_path_for(call: Call) -> str | None:
-    """The resolved config path, for a loopback caller only (``Meta``)."""
+    """The config path as an ABSOLUTE path, for a loopback caller only
+    (``Meta``). ``find_config`` returns ``--config`` unresolved, so a serve
+    started with a relative one must be made absolute here -- a client in
+    another working directory cannot use ``magent.config.json``. Same
+    ``os.path.abspath`` upload_server applies to the config it hands its
+    children."""
     if call.caller.kind != "loopback":
         return None
-    return str(find_config(call.ctx.config_path))
+    return os.path.abspath(find_config(call.ctx.config_path))
 
 
 def _health(call: Call) -> ApiResponse:
