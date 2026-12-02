@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.24.0] - 2026-12-02
+
 ### Added
 
 - **`magent open [--json] -- <session>` opens one running session in its own
@@ -30,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open`. Returned only to a loopback caller (judged by the socket peer, as the
   write verbs are); `null` for tailnet and relay-linked callers, since a path
   can carry a user name. Additive; `docs/api/v1.schema.json` is regenerated.
+
+### Changed
+
+- **Error reporting runs on sentry-sdk 3.x.** The locked dependency moves from
+  sentry-sdk 2.71 to 3.0.1 (the 3.x support itself shipped in 3.21.2).
+  Development tooling pins (`ty`, `hatchling`) and the CI action versions are
+  also bumped, and the release workflow's artifact upload and download actions
+  now match (both 1.2.2); nothing user-facing changes.
 
 ## [3.23.0] - 2026-12-01
 
@@ -2413,6 +2423,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.24.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.23.0...v3.24.0
 [3.23.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.3...v3.23.0
 [3.22.3]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.2...v3.22.3
 [3.22.2]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.1...v3.22.2
