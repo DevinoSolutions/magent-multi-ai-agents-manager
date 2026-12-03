@@ -169,7 +169,12 @@ class _Handler(BaseHTTPRequestHandler):
                         "message": "Too many requests; slow down.",
                     },
                 }
-                extra = {} if retry_after == "none" else {"Retry-After": retry_after}
+                # Rebuilt from a parsed int, never echoed from the request path.
+                extra = (
+                    {}
+                    if retry_after == "none"
+                    else {"Retry-After": str(int(retry_after))}
+                )
                 return self._send(429, json.dumps(limited).encode(), extra=extra)
             return self._send(
                 200, json.dumps({"ok": True, "data": {"done": True}}).encode()
