@@ -525,6 +525,18 @@ def test_full_chain_create_attach_in_real_wt_window_teardown(tmp_path):
         # clients before attach" is false. The attach proof below is therefore
         # a DELTA: the wt attach must add a client beyond this baseline.
         baseline = {ln for ln in _list_clients(name).splitlines() if ln}
+        # The primitive `magent open` verifies an attach with
+        # (psmux.list_clients / await_new_client): a snapshot taken BEFORE the
+        # spawn, against which only a client line it did not hold counts.
+        binary = psmux.find_psmux()
+        assert binary is not None
+        snapshot = psmux.list_clients(name, binary)
+        assert snapshot is not None, "list-clients did not answer on a live session"
+        # No attach yet, so nothing new: the pseudo-client alone is not one.
+        assert psmux.new_clients(snapshot, snapshot) == []
+        assert not psmux.await_new_client(name, snapshot, binary, timeout_s=0.0), (
+            f"a client was reported before any attach; list-clients={snapshot!r}"
+        )
 
         # 2. Attach through the product attach path: a REAL wt window.
         plat.attach_psmux(name, title)
@@ -546,6 +558,19 @@ def test_full_chain_create_attach_in_real_wt_window_teardown(tmp_path):
         assert clients, (
             f"no NEW client attached to {name!r} after the wt window opened; "
             f"baseline={sorted(baseline)}, now={_list_clients(name)!r}"
+        )
+        # The same fact through the primitive `magent open` reports it with: a
+        # real attach adds a client line the snapshot did not hold (the failure
+        # messages carry the shape psmux emits).
+        now = psmux.list_clients(name, binary)
+        assert now is not None
+        assert psmux.new_clients(snapshot, now), (
+            f"psmux.list_clients saw no new client after a real attach; "
+            f"before={snapshot!r} after={now!r}"
+        )
+        assert psmux.await_new_client(name, snapshot, binary, timeout_s=10), (
+            f"await_new_client did not report the real attach; "
+            f"before={snapshot!r} after={now!r}"
         )
 
         # 4. Teardown: detach the client through the product primitive, then

@@ -22,13 +22,24 @@ What it adds is the part an app click needs and ``--go`` must not have:
   state -- re-aiming the user's real keyboard hook at whatever serve the app
   happens to be pointed at is invisible until their paste stops working.
 
+* a window it opens is VERIFIED, not assumed: spawning the terminal says
+  nothing about whether the ``psmux attach`` inside it was accepted (psmux
+  refuses a nested attach -- ``magent open`` run from a shell inside a psmux
+  pane -- and the window closes within ~0.1s). So it snapshots psmux's own
+  client list for the session before the launch and waits, bounded, for a
+  client that was not in it.
+  A client that never appears is a FAILURE, never "opened". The attach is
+  never retried: a second spawn could double-open.
+
 Exit codes (``--json`` prints the ``/api/v1`` envelope on stdout and ONLY that;
 every other line, including the launch path's own chatter, goes to stderr):
 
-    0  opened, or the existing window was focused
+    0  opened (a psmux client attached), or the existing window was focused
     1  the config is missing or unreadable (``details.reason`` ``invalid_config``)
     3  nothing could be opened here: not Windows, no psmux, no ``wt``, a
        non-interactive logon session, or the launch itself failed
+    4  a window was launched but no psmux client attached within the deadline
+       (``details.reason`` ``window_closed`` / ``attach_timeout``)
     5  not_found: ``unknown_session`` / ``not_live`` / ``cloud_pane``; nothing opened
 
 It never exits 2. Click's own usage error is 2 (and on a magent that predates
@@ -46,10 +57,11 @@ from typing import NoReturn
 
 import click
 
-from magent import wire
+from magent import env, wire
 from magent.cli.app import main
 from magent.cli.project_cmd import _open_one
 from magent.config import MagentConfig, load_config
+from magent.log import get_logger
 from magent.paths import find_config
 from magent.style import style
 from magent.wire import WireError
@@ -57,7 +69,29 @@ from magent.wire import WireError
 _EXIT_OK = 0
 _EXIT_INVALID_CONFIG = 1
 _EXIT_UNAVAILABLE = 3
+_EXIT_NOT_ATTACHED = 4
 _EXIT_NOT_FOUND = 5
+
+# How long `magent open` waits for psmux to show the client its new window
+# should have attached. The desktop app gives the whole command 30s, so this
+# leaves it ample room; MAGENT_OPEN_ATTACH_TIMEOUT_S overrides it for a slow box
+# (the first Windows Terminal launch after boot). Module constants, read at
+# call time, so a test can shrink them to milliseconds.
+ATTACH_VERIFY_TIMEOUT_S = 5.0
+ATTACH_VERIFY_POLL_S = 0.25
+
+# The `details.reason` values of the not-attached failure (exit 4).
+_REASON_WINDOW_CLOSED = "window_closed"
+_REASON_ATTACH_TIMEOUT = "attach_timeout"
+_NOT_ATTACHED_REASONS = frozenset({_REASON_WINDOW_CLOSED, _REASON_ATTACH_TIMEOUT})
+
+# Appended to the failure message when THIS process inherited psmux/tmux nesting
+# markers. The attach client keeps them on purpose (attaching from inside a pane
+# IS nesting), so psmux refuses and the window closes at once. Kept short: the
+# desktop app clips a message at 200 characters.
+_NESTED_HINT = (
+    "magent was started from inside a psmux/tmux session; launch it from outside one."
+)
 
 _JSON_HELP = (
     "Print the /api/v1 envelope ({ok, data} or {ok, error}) on stdout, and "
@@ -75,8 +109,11 @@ class OpenOutcome:
 
 
 def _exit_code(exc: WireError) -> int:
-    if exc.details.get("reason") == "invalid_config":
+    reason = exc.details.get("reason")
+    if reason == "invalid_config":
         return _EXIT_INVALID_CONFIG
+    if reason in _NOT_ATTACHED_REASONS:
+        return _EXIT_NOT_ATTACHED
     if exc.code == "not_found":
         return _EXIT_NOT_FOUND
     return _EXIT_UNAVAILABLE
@@ -98,6 +135,44 @@ def _load(config_file: str) -> MagentConfig:
         raise _unavailable(
             f"the config could not be read: {exc}", "invalid_config"
         ) from exc
+
+
+def _verify_timeout_s() -> float:
+    """The attach-verification deadline: the env override, else the default.
+    Never below zero; zero still checks once."""
+    configured = env.get_env().open_attach_timeout_s
+    return max(0.0, ATTACH_VERIFY_TIMEOUT_S if configured is None else configured)
+
+
+def _not_attached(*, window_present: bool, waited_s: float) -> WireError:
+    """The failure for a launch psmux never showed a client for.
+
+    Two reasons because they point at different causes: the window is GONE
+    (``window_closed`` -- psmux or the terminal turned the attach away, the
+    nested-session case) or it is still up with no client yet
+    (``attach_timeout`` -- a slow start, or an attach that is hung)."""
+    if window_present:
+        reason = _REASON_ATTACH_TIMEOUT
+        message = (
+            "the terminal window opened but psmux showed no client for the "
+            f"session within {waited_s:g} s"
+        )
+    else:
+        reason = _REASON_WINDOW_CLOSED
+        message = (
+            "the terminal window closed without attaching to the session "
+            f"(no psmux client within {waited_s:g} s)"
+        )
+    nested = bool(env.inherited_mux_nesting_markers())
+    if nested:
+        message = f"{message}. {_NESTED_HINT}"
+    return _unavailable(
+        message,
+        reason,
+        waited_s=waited_s,
+        window_present=window_present,
+        inside_multiplexer=nested,
+    )
 
 
 def _resolve(config_file: str, session: str) -> dict[str, object]:
@@ -172,6 +247,11 @@ def _open(config_path: str | None, session: str) -> OpenOutcome:
         # The launch path would print "SKIP: <path> not found" and still return
         # 0: a success with no window. Refuse it instead.
         raise _unavailable(f"the folder for {session} was not found", "path_missing")
+    # The clients psmux lists BEFORE the spawn. A fresh session already lists a
+    # pseudo-client of its own, so an attach is a client that was not in this
+    # snapshot -- not "at least one", and not a bigger count (a client that
+    # leaves during the wait would cancel out one that arrives).
+    baseline = psmux.list_clients(session, binary)
     try:
         rc = _open_one(cfg, config_file, str(row["name"]), services=False)
     except OSError as exc:  # a missing `wt` surfaces as Popen's FileNotFoundError
@@ -180,7 +260,30 @@ def _open(config_path: str | None, session: str) -> OpenOutcome:
         ) from exc
     if rc != 0:
         raise _unavailable(f"the launch exited {rc}", "launch_failed", launch_rc=rc)
-    return OpenOutcome(opened=True, already_open=False)
+    if baseline is None:
+        # psmux would not list clients even before the spawn, so there is
+        # nothing to compare against: keep the launch's own verdict rather than
+        # fail a window that may well be fine.
+        get_logger("launch").warning(
+            "open %s: psmux list-clients gave no baseline; attach not verified",
+            session,
+        )
+        return OpenOutcome(opened=True, already_open=False)
+    waited_s = _verify_timeout_s()
+    if psmux.await_new_client(
+        session,
+        baseline,
+        binary,
+        timeout_s=waited_s,
+        interval_s=ATTACH_VERIFY_POLL_S,
+    ):
+        return OpenOutcome(opened=True, already_open=False)
+    # Never retried: a second spawn could double-open if the first is only late.
+    window_present = (
+        tiling.find_in_snapshot(plat.snapshot_windows(), session, match_mode)
+        is not None
+    )
+    raise _not_attached(window_present=window_present, waited_s=waited_s)
 
 
 def _emit(envelope: dict[str, object], code: int) -> NoReturn:
@@ -202,9 +305,14 @@ def open_cmd(ctx: click.Context, session: str, as_json: bool) -> None:
     into the first free slot; nothing else moves. Starts no server and wires
     no hotkey listener. Put `--` before an id that starts with a dash.
 
+    A window it opens is verified: psmux must show a new client on the session
+    within a few seconds, or the command fails instead of reporting "opened"
+    (psmux refuses an attach made from inside another psmux/tmux session).
+
     Exit codes: 0 opened or focused, 1 config missing or unreadable, 3 cannot
     open here (not Windows, no psmux, no wt, non-interactive logon session,
-    launch failed), 5 not found (unknown, not running, or a cloud pane).
+    launch failed), 4 launched but no psmux client attached in time, 5 not
+    found (unknown, not running, or a cloud pane).
     """
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     # --json: stdout carries one envelope, so everything the launch path prints

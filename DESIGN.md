@@ -1422,6 +1422,36 @@ one was itself a tail-truncation mechanism: 46 sockets could outrun a 60s SSH
 budget, ssh was killed mid-shutdown, and what survived was exactly the part of
 the config the sweep had not reached — a config-order tail.
 
+### `magent open` verifies the attach, it does not assume it (2026-12-02)
+
+Spawning the terminal says nothing about whether the `psmux attach` inside it
+was accepted. psmux refuses a nested attach (`magent open` run from a shell
+inside a psmux/tmux session, e.g. a desktop app launched that way) and the
+window closes within ~0.1 s, so a command that returned 0 at spawn time
+reported "opened" for a window that no longer existed. `open` therefore asks
+psmux itself: `psmux.list_clients` snapshots the session's `list-clients` lines
+BEFORE the spawn, and `psmux.await_new_client` polls (bounded, default 5 s,
+`MAGENT_OPEN_ATTACH_TIMEOUT_S` clamped to 0.5-25 s so it sits under the app's
+30 s kill) for a line the snapshot did not hold. No such line is exit 4 with
+`details.reason` `window_closed` (the window is gone: the refusal case) or
+`attach_timeout` (it is still up); the attach is never retried, because a second
+spawn could double-open a window that was only late.
+
+Why a set of lines and not a count: a fresh detached session already lists one
+pseudo-client, so "at least one" is always true, and a count delta cancels a
+client that leaves during the wait against the one that arrives (a remote
+attach or a corpse going away reads as a failure). `psmux.new_clients` is a
+multiset difference. `tests/platform/test_real_psmux.py` proves on the real
+psmux that a real attach adds such a line and that none exists before.
+
+Remaining race, deliberate: the lines are not tied to the window `open`
+spawned. Another client attaching to the same session inside the wait (a remote
+attach, a second click) reads as a success. That is the harmless direction (the
+window the user asked for most likely exists), the window is a few seconds on
+one session, and narrowing it needs a client pid in `list-clients` to walk to
+the spawned terminal. A psmux that cannot list clients before the spawn keeps
+the old verdict (logged) rather than fail a window that may be fine.
+
 ### A press narrates itself, and nothing on that path may block it (2026-08-18)
 
 Reported as two complaints about one feature: "Alt+V is working but the status

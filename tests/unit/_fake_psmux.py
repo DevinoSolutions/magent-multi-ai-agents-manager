@@ -14,7 +14,9 @@ to ``calls.jsonl``; ``capture-pane`` prints ``pane.txt`` (after sleeping
 ``has_session_delay.txt`` seconds, if set); ``send-keys`` swaps in
 ``after_send.txt`` as the pane when one is staged, and exits 1 while
 ``fail_send.txt`` is staged (a staged ``gone`` also empties ``live.txt``: the
-session died, which is why the send failed). The base directory is baked into
+session died, which is why the send failed); ``list-clients`` prints
+``clients.txt`` (default: one pseudo-client line) or exits 1 while
+``clients_fail.txt`` exists. The base directory is baked into
 the recorder as a literal, so no environment plumbing is needed.
 """
 
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -84,6 +87,19 @@ if "has-session" in args:
         sys.exit(0 if _target() in names else 1)
     sys.exit(0)
 
+if "list-clients" in args:
+    # The lines of clients.txt, one per attached client (default: a fresh
+    # detached session already lists a pseudo-client of its own). clients_fail
+    # .txt makes it exit 1, what a psmux that cannot answer does.
+    if (BASE / "clients_fail.txt").exists():
+        sys.exit(1)
+    clients = BASE / "clients.txt"
+    if clients.exists():
+        sys.stdout.write(clients.read_text(encoding="utf-8"))
+    else:
+        print("/dev/pts/0: pseudo-client")
+    sys.exit(0)
+
 if "capture-pane" in args:
     # A pane that answers late: what a loaded box does to a real capture, made
     # deterministic. Only capture-pane is slowed, so liveness and send-keys
@@ -133,6 +149,32 @@ class FakePsmux:
         (self.base / "fail_send.txt").write_text(
             "gone" if gone else "", encoding="utf-8"
         )
+
+    def set_clients(self, lines: list[str]) -> None:
+        """Make ``list-clients`` print exactly ``lines``, one per client."""
+        (self.base / "clients.txt").write_text(
+            "".join(f"{line}\n" for line in lines), encoding="utf-8"
+        )
+
+    def clients(self) -> list[str]:
+        clients = self.base / "clients.txt"
+        if not clients.exists():
+            return ["/dev/pts/0: pseudo-client"]
+        return clients.read_text(encoding="utf-8").splitlines()
+
+    def add_client(self, line: str | None = None) -> str:
+        """A client attaches: append a line (a fresh unique one by default)."""
+        line = line or f"/dev/pts/{len(self.clients())}: attached-{time.time_ns()}"
+        self.set_clients([*self.clients(), line])
+        return line
+
+    def set_clients_unreadable(self, unreadable: bool = True) -> None:
+        """Make ``list-clients`` exit 1 (a psmux that cannot answer)."""
+        flag = self.base / "clients_fail.txt"
+        if unreadable:
+            flag.write_text("", encoding="utf-8")
+        else:
+            flag.unlink(missing_ok=True)
 
     def set_live(self, names: list[str] | None) -> None:
         live = self.base / "live.txt"
