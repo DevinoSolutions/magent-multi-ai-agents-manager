@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from magent import cli, env, launch, psmux
 from magent.cli import open_cmd
@@ -60,20 +61,30 @@ def desk(tmp_path, monkeypatch):
     monkeypatch.setattr("magent.launch.get_platform", lambda: plat)
     real_attach = plat.attach_psmux
     # What psmux does with the attach the spawned window runs. "client": True
-    # = it is accepted at once, False = refused (no client ever), "late" = it
-    # lands ~0.25s after the spawn. "window_survives": a refused attach makes
-    # the terminal close, which a test reproduces by dropping the window once
-    # the launch has tiled it.
+    # = it is accepted at once (a new client line), False = refused (nothing
+    # changes), "late" = it lands ~0.25s after the spawn, "swap" = the LAST
+    # pre-existing client leaves while the new one arrives (a count delta reads
+    # that as no change), "replace" = the pseudo-client is replaced by the real
+    # one, "leave" = a pre-existing client leaves and nothing arrives.
+    # "window_survives": a refused attach makes the terminal close, which a test
+    # reproduces by dropping the window once the launch has tiled it.
     behaviour: dict[str, object] = {"client": True, "window_survives": True}
 
     def _attach(session_name, title, *rest, **kw):
         real_attach(session_name, title, *rest, **kw)
         plat._register_window(title)
-        if behaviour["client"] is True:
-            fake.set_clients(fake.clients() + 1)
-        elif behaviour["client"] == "late":
-            base = fake.clients()
-            threading.Timer(0.25, lambda: fake.set_clients(base + 1)).start()
+        mode = behaviour["client"]
+        if mode is True:
+            fake.add_client()
+        elif mode == "late":
+            threading.Timer(0.25, fake.add_client).start()
+        elif mode == "swap":
+            fake.set_clients(fake.clients()[:-1])
+            fake.add_client()
+        elif mode == "replace":
+            fake.set_clients(["/dev/pts/7: real-client"])
+        elif mode == "leave":
+            fake.set_clients(fake.clients()[:-1])
 
     monkeypatch.setattr(plat, "attach_psmux", _attach)
     real_move = plat.move_window
@@ -186,7 +197,7 @@ class TestOpening:
 
         def _spy(cfg, config_file, name, *, services=True):
             seen.append((name, services, str(config_file)))
-            desk.fake.set_clients(desk.fake.clients() + 1)  # the attach landed
+            desk.fake.add_client()  # the attach landed
             return 0
 
         monkeypatch.setattr("magent.cli.open_cmd._open_one", _spy)
@@ -212,7 +223,7 @@ class TestOpening:
 
         def _launch(cfg, f, name, *, services=True):
             seen.append(name)
-            desk.fake.set_clients(desk.fake.clients() + 1)  # the attach landed
+            desk.fake.add_client()  # the attach landed
             return 0
 
         monkeypatch.setattr("magent.cli.open_cmd._open_one", _launch)
@@ -518,8 +529,8 @@ class TestOpenStartsNoServerNoListenerNoSweep:
 class TestTheAttachIsVerifiedNotAssumed:
     """Spawning the terminal proves nothing: psmux refuses a nested attach and
     the window closes ~0.1s later while the launch still returned 0. `open`
-    reads psmux's own client count (a delta from before the spawn) and fails
-    when no client shows up."""
+    snapshots psmux's own client list before the spawn and fails when no client
+    that was not in it shows up."""
 
     def _list_clients_calls(self, desk) -> int:
         return sum(1 for c in desk.fake.calls() if "list-clients" in c)
@@ -543,12 +554,33 @@ class TestTheAttachIsVerifiedNotAssumed:
         assert self._list_clients_calls(desk) >= 3  # baseline + at least two polls
 
     def test_the_pseudo_client_of_a_fresh_session_is_not_an_attach(self, runner, desk):
-        # list-clients says 1 BEFORE any attach (a detached session's own
+        # list-clients shows a line BEFORE any attach (a detached session's own
         # pseudo-client); "at least one client" would call this a success.
         desk.behaviour["client"] = False
-        assert desk.fake.clients() == 1
+        assert len(desk.fake.clients()) == 1
         result = _run(runner, desk.write(), "--json", "--", "caramel")
         assert result.exit_code == 4, result.output
+
+    def test_a_client_leaving_while_the_new_one_arrives_is_opened(self, runner, desk):
+        # Same COUNT before and after: a count delta called this a failure.
+        desk.fake.set_clients(["/dev/pts/0: remote", "/dev/pts/1: corpse"])
+        desk.behaviour["client"] = "swap"
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"] == {"opened": True, "already_open": False}
+
+    def test_a_replaced_pseudo_client_is_opened(self, runner, desk):
+        desk.behaviour["client"] = "replace"
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 0, result.output
+        assert _envelope(result)["data"] == {"opened": True, "already_open": False}
+
+    def test_a_client_leaving_with_nothing_arriving_is_exit_4(self, runner, desk):
+        desk.fake.set_clients(["/dev/pts/0: remote", "/dev/pts/1: corpse"])
+        desk.behaviour["client"] = "leave"
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 4, result.output
+        assert _envelope(result)["error"]["details"]["reason"] == "attach_timeout"
 
     def test_no_client_and_a_closed_window_is_exit_4_window_closed(self, runner, desk):
         desk.behaviour.update(client=False, window_survives=False)
@@ -622,12 +654,12 @@ class TestTheAttachIsVerifiedNotAssumed:
     def test_the_deadline_is_overridable_through_the_env(
         self, runner, desk, monkeypatch
     ):
-        monkeypatch.setenv("MAGENT_OPEN_ATTACH_TIMEOUT_S", "0.2")
+        monkeypatch.setenv("MAGENT_OPEN_ATTACH_TIMEOUT_S", "0.7")
         monkeypatch.setattr("magent.env._cached_env", None)
         desk.behaviour["client"] = False
         result = _run(runner, desk.write(), "--json", "--", "caramel")
         assert result.exit_code == 4, result.output
-        assert _envelope(result)["error"]["details"]["waited_s"] == 0.2
+        assert _envelope(result)["error"]["details"]["waited_s"] == 0.7
 
     def test_a_psmux_that_cannot_list_clients_is_not_a_failed_window(
         self, runner, desk
@@ -654,53 +686,132 @@ class TestTheAttachIsVerifiedNotAssumed:
         assert self._list_clients_calls(desk) == 1  # the baseline only
 
 
-class TestClientCountPrimitives:
-    """`psmux.client_count` / `await_new_client` against the real fake binary."""
+class TestClientListPrimitives:
+    """`psmux.list_clients` / `new_clients` / `await_new_client`, the first and
+    last against the real fake binary."""
 
-    def test_counts_one_line_per_client(self, tmp_path):
+    def test_lists_one_entry_per_non_empty_line_stripped(self, tmp_path):
         fake = make_fake_psmux(tmp_path)
-        fake.set_clients(3)
-        assert psmux.client_count("s", fake.path) == 3
-        fake.set_clients(0)
-        assert psmux.client_count("s", fake.path) == 0
+        fake.set_clients(["/dev/pts/1: a ", "", "  /dev/pts/2: b"])
+        assert psmux.list_clients("s", fake.path) == ("/dev/pts/1: a", "/dev/pts/2: b")
+        fake.set_clients([])
+        assert psmux.list_clients("s", fake.path) == ()
 
-    def test_a_psmux_that_cannot_answer_is_none_never_zero(self, tmp_path):
+    def test_a_psmux_that_cannot_answer_is_none_never_empty(self, tmp_path):
         fake = make_fake_psmux(tmp_path)
         fake.set_clients_unreadable()
-        assert psmux.client_count("s", fake.path) is None
+        assert psmux.list_clients("s", fake.path) is None
 
     def test_no_binary_is_none(self, monkeypatch):
         monkeypatch.setattr(psmux, "find_psmux", lambda: None)
-        assert psmux.client_count("s") is None
+        assert psmux.list_clients("s") is None
 
     def test_it_names_the_socket(self, tmp_path):
         fake = make_fake_psmux(tmp_path)
-        psmux.client_count("my-socket", fake.path)
+        psmux.list_clients("my-socket", fake.path)
         assert fake.calls() == [["-L", "my-socket", "list-clients"]]
 
-    def test_await_returns_true_at_once_when_the_count_grew(self, tmp_path):
-        fake = make_fake_psmux(tmp_path)
-        fake.set_clients(2)
-        assert psmux.await_new_client("s", 1, fake.path, timeout_s=5.0)
+    def test_new_clients_is_a_multiset_difference(self):
+        assert psmux.new_clients(["a", "b"], ["a", "b"]) == []
+        assert psmux.new_clients(["a", "b"], ["a", "c"]) == ["c"]  # b left, c came
+        assert psmux.new_clients(["a"], []) == []  # a left, nothing came
+        assert psmux.new_clients(["a"], ["a", "a"]) == ["a"]  # two identical lines
+        assert psmux.new_clients([], ["a"]) == ["a"]
 
-    def test_await_is_false_when_the_count_never_grows(self, tmp_path):
+    def test_await_returns_true_at_once_for_a_new_line(self, tmp_path):
         fake = make_fake_psmux(tmp_path)
+        baseline = psmux.list_clients("s", fake.path)
+        assert baseline is not None
+        fake.add_client()
+        assert psmux.await_new_client("s", baseline, fake.path, timeout_s=5.0)
+
+    def test_await_is_false_while_the_list_is_unchanged(self, tmp_path):
+        fake = make_fake_psmux(tmp_path)
+        baseline = psmux.list_clients("s", fake.path)
+        assert baseline is not None
         started = time.monotonic()
         assert not psmux.await_new_client(
-            "s", 1, fake.path, timeout_s=0.2, interval_s=0.01
+            "s", baseline, fake.path, timeout_s=0.2, interval_s=0.01
         )
         assert time.monotonic() - started < 5.0  # bounded
 
+    def test_a_client_leaving_while_another_arrives_still_counts(self, tmp_path):
+        fake = make_fake_psmux(tmp_path)
+        fake.set_clients(["/dev/pts/0: a", "/dev/pts/1: b"])
+        baseline = psmux.list_clients("s", fake.path)
+        assert baseline is not None
+        fake.set_clients(["/dev/pts/0: a", "/dev/pts/2: new"])  # same COUNT
+        assert psmux.await_new_client("s", baseline, fake.path, timeout_s=5.0)
+
+    def test_a_client_leaving_alone_is_not_a_new_client(self, tmp_path):
+        fake = make_fake_psmux(tmp_path)
+        fake.set_clients(["/dev/pts/0: a", "/dev/pts/1: b"])
+        baseline = psmux.list_clients("s", fake.path)
+        assert baseline is not None
+        fake.set_clients(["/dev/pts/0: a"])
+        assert not psmux.await_new_client(
+            "s", baseline, fake.path, timeout_s=0.1, interval_s=0.01
+        )
+
     def test_await_checks_once_even_with_no_time(self, tmp_path):
         fake = make_fake_psmux(tmp_path)
-        fake.set_clients(2)
-        assert psmux.await_new_client("s", 1, fake.path, timeout_s=0.0)
+        baseline = psmux.list_clients("s", fake.path)
+        assert baseline is not None
+        fake.add_client()
+        assert psmux.await_new_client("s", baseline, fake.path, timeout_s=0.0)
 
     def test_await_treats_an_unanswering_psmux_as_not_yet(self, tmp_path):
         fake = make_fake_psmux(tmp_path)
         fake.set_clients_unreadable()
         assert not psmux.await_new_client(
-            "s", 0, fake.path, timeout_s=0.1, interval_s=0.01
+            "s", (), fake.path, timeout_s=0.1, interval_s=0.01
+        )
+
+
+class TestTheAttachTimeoutIsClamped:
+    """MAGENT_OPEN_ATTACH_TIMEOUT_S rides under the desktop app's 30 s kill, so
+    it is clamped (not trusted) and a non-finite value is refused."""
+
+    def _env(self, monkeypatch, value: str | None):
+        if value is None:
+            monkeypatch.delenv("MAGENT_OPEN_ATTACH_TIMEOUT_S", raising=False)
+        else:
+            monkeypatch.setenv("MAGENT_OPEN_ATTACH_TIMEOUT_S", value)
+        return env.MagentEnv()
+
+    def test_unset_is_none(self, monkeypatch):
+        assert self._env(monkeypatch, None).open_attach_timeout_s is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("5", 5.0),
+            ("0.5", 0.5),
+            ("25", 25.0),
+            ("0", env.OPEN_ATTACH_TIMEOUT_MIN_S),
+            ("0.01", env.OPEN_ATTACH_TIMEOUT_MIN_S),
+            ("-3", env.OPEN_ATTACH_TIMEOUT_MIN_S),
+            ("26", env.OPEN_ATTACH_TIMEOUT_MAX_S),
+            ("1e9", env.OPEN_ATTACH_TIMEOUT_MAX_S),
+        ],
+    )
+    def test_finite_values_are_clamped_into_range(self, monkeypatch, raw, expected):
+        assert self._env(monkeypatch, raw).open_attach_timeout_s == expected
+
+    @pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "Infinity"])
+    def test_a_non_finite_value_is_a_validation_error(self, monkeypatch, raw):
+        with pytest.raises(ValidationError):
+            self._env(monkeypatch, raw)
+
+    def test_the_command_honours_the_clamp(self, runner, desk, monkeypatch):
+        monkeypatch.setenv("MAGENT_OPEN_ATTACH_TIMEOUT_S", "0.01")
+        monkeypatch.setattr("magent.env._cached_env", None)
+        desk.behaviour["client"] = False
+        result = _run(runner, desk.write(), "--json", "--", "caramel")
+        assert result.exit_code == 4, result.output
+        assert (
+            _envelope(result)["error"]["details"]["waited_s"]
+            == env.OPEN_ATTACH_TIMEOUT_MIN_S
         )
 
 

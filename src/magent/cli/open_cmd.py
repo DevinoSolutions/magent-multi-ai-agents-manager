@@ -25,8 +25,9 @@ What it adds is the part an app click needs and ``--go`` must not have:
 * a window it opens is VERIFIED, not assumed: spawning the terminal says
   nothing about whether the ``psmux attach`` inside it was accepted (psmux
   refuses a nested attach -- ``magent open`` run from a shell inside a psmux
-  pane -- and the window closes within ~0.1s). So it reads psmux's own client
-  count for the session before the launch and waits, bounded, for it to grow.
+  pane -- and the window closes within ~0.1s). So it snapshots psmux's own
+  client list for the session before the launch and waits, bounded, for a
+  client that was not in it.
   A client that never appears is a FAILURE, never "opened". The attach is
   never retried: a second spawn could double-open.
 
@@ -246,9 +247,11 @@ def _open(config_path: str | None, session: str) -> OpenOutcome:
         # The launch path would print "SKIP: <path> not found" and still return
         # 0: a success with no window. Refuse it instead.
         raise _unavailable(f"the folder for {session} was not found", "path_missing")
-    # The client count BEFORE the spawn: a fresh session already lists a
-    # pseudo-client of its own, so an attach is a delta, never "count > 0".
-    baseline = psmux.client_count(session, binary)
+    # The clients psmux lists BEFORE the spawn. A fresh session already lists a
+    # pseudo-client of its own, so an attach is a client that was not in this
+    # snapshot -- not "at least one", and not a bigger count (a client that
+    # leaves during the wait would cancel out one that arrives).
+    baseline = psmux.list_clients(session, binary)
     try:
         rc = _open_one(cfg, config_file, str(row["name"]), services=False)
     except OSError as exc:  # a missing `wt` surfaces as Popen's FileNotFoundError

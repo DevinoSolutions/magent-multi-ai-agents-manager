@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -275,21 +276,22 @@ def has_session(
 CLIENT_LIST_TIMEOUT_S = 3.0
 
 
-def client_count(
+def list_clients(
     name: str, psmux: str | None = None, *, timeout: float = CLIENT_LIST_TIMEOUT_S
-) -> int | None:
-    """How many clients psmux lists for the session on socket ``name``.
+) -> tuple[str, ...] | None:
+    """The clients psmux lists for the session on socket ``name``: one entry per
+    non-empty ``list-clients`` line, stripped, in the order printed.
 
     ``None`` is "could not say" (no binary, a spawn error, a timeout, a
-    non-zero exit) and is never the same answer as 0: a caller deciding whether
-    an attach worked must not read a psmux that did not answer as "no client".
+    non-zero exit) and is never the same answer as ``()``: a caller deciding
+    whether an attach worked must not read a psmux that did not answer as "no
+    clients".
 
-    The count is only meaningful as a DELTA. A fresh detached session already
-    reports one pseudo-client of its own (pinned live by
-    ``tests/platform/test_real_psmux.py``), so "no clients" is not the state
-    before an attach -- ``await_new_client`` compares against a baseline taken
-    first. ``-L <name>`` names the socket, and magent runs one session per
-    socket, so no ``-t`` is needed to say which session is meant.
+    The lines are only meaningful as a DIFFERENCE from an earlier snapshot. A
+    fresh detached session already lists a pseudo-client of its own (pinned
+    live by ``tests/platform/test_real_psmux.py``), so "no clients" is not the
+    state before an attach. ``-L <name>`` names the socket, and magent runs one
+    session per socket, so no ``-t`` is needed to say which session is meant.
     """
     binary = psmux or find_psmux()
     if not binary:
@@ -307,19 +309,29 @@ def client_count(
     if result.returncode != 0:
         return None
     text = result.stdout.decode("utf-8", errors="replace")
-    return sum(1 for line in text.splitlines() if line.strip())
+    return tuple(line.strip() for line in text.splitlines() if line.strip())
+
+
+def new_clients(baseline: Sequence[str], now: Sequence[str]) -> list[str]:
+    """The entries of ``now`` that ``baseline`` does not account for.
+
+    A multiset difference, so two identical lines are two clients, and a client
+    that LEFT since the baseline cannot hide one that arrived (a count delta
+    would read "one left, one arrived" as no change)."""
+    return list((Counter(now) - Counter(baseline)).elements())
 
 
 def await_new_client(
     name: str,
-    baseline: int,
+    baseline: Sequence[str],
     psmux: str | None = None,
     *,
     timeout_s: float,
     interval_s: float = 0.25,
 ) -> bool:
-    """True once the session on socket ``name`` lists MORE clients than
-    ``baseline``, checked until ``timeout_s`` runs out.
+    """True once the session on socket ``name`` lists a client that ``baseline``
+    (an earlier ``list_clients`` snapshot) did not, checked until ``timeout_s``
+    runs out.
 
     This is psmux's own truth about an attach: whether the terminal window
     exists says nothing about whether the ``attach`` inside it was accepted
@@ -328,16 +340,23 @@ def await_new_client(
     Always checks at least once, a call that fails to answer counts as "not
     yet", and a call is clamped to what is left of the deadline so the whole
     wait stays bounded by roughly ``timeout_s``. Never retries the attach.
+
+    Known race: the lines are not tied to the window this caller spawned, so
+    ANOTHER client attaching to the same session inside the wait (a remote
+    attach, a second app click) reads as a success. A ``list-clients`` line that
+    carried the client's pid would let a caller walk its parent chain to the
+    spawned terminal; until psmux prints one, the window is small (a few
+    seconds, one session) and the error is the harmless direction.
     """
     deadline = time.monotonic() + timeout_s
     while True:
         remaining = deadline - time.monotonic()
-        count = client_count(
+        now = list_clients(
             name,
             psmux,
             timeout=max(0.2, min(CLIENT_LIST_TIMEOUT_S, remaining)),
         )
-        if count is not None and count > baseline:
+        if now is not None and new_clients(baseline, now):
             return True
         if time.monotonic() >= deadline:
             return False

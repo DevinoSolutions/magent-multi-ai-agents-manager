@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to return 0 as soon as the terminal was spawned. Run from a shell inside
   a psmux/tmux session (a desktop app launched that way inherits the markers),
   psmux refuses the nested attach and the window closes within ~0.1 s, yet the
-  command said "opened". It now takes psmux's own client count for the session
-  before the spawn and waits up to 5 s (`MAGENT_OPEN_ATTACH_TIMEOUT_S`) for it
-  to grow. If no client attaches it exits **4** with an `ok: false` envelope
+  command said "opened". It now snapshots psmux's own client list for the session
+  before the spawn and waits up to 5 s (`MAGENT_OPEN_ATTACH_TIMEOUT_S`, clamped
+  to 0.5-25 s) for a client that was not in it. If none appears it exits **4** with an `ok: false` envelope
   (`error.code` `unavailable`, `details.reason` `window_closed` when the window
   is gone or `attach_timeout` when it is still up, plus `waited_s`,
   `window_present` and `inside_multiplexer`), and when this process itself

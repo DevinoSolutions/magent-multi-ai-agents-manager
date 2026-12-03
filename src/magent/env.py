@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import (
+    Field,
     HttpUrl,  # reason: pydantic needs HttpUrl at runtime for model validation
     ValidationError,
+    field_validator,
     model_validator,
 )
 from pydantic_core import PydanticCustomError
@@ -34,6 +36,13 @@ from pydantic_settings import BaseSettings
 # so tests can monkeypatch it and get_env() reads the patched value at call
 # time. Bare MagentEnv() reads process env only.
 ENV_FILE = Path.home() / ".magent" / ".env"
+
+# The range `MAGENT_OPEN_ATTACH_TIMEOUT_S` is clamped into. The ceiling keeps
+# `magent open` inside the desktop app's 30 s kill (the launch itself needs
+# time before the wait starts); the floor keeps one poll possible. A non-finite
+# value is rejected outright, not clamped: "inf" would make the wait unbounded.
+OPEN_ATTACH_TIMEOUT_MIN_S = 0.5
+OPEN_ATTACH_TIMEOUT_MAX_S = 25.0
 
 
 class MagentEnv(BaseSettings):
@@ -93,12 +102,13 @@ class MagentEnv(BaseSettings):
     # have to sit out the production default to prove the second one.
     upload_respawn_cooldown_s: float | None = None
     # Seconds `magent open` waits for psmux to show the attach client it just
-    # spawned a window for (default: open_cmd.ATTACH_VERIFY_TIMEOUT_S). The
+    # spawned a window for (default: open_cmd.ATTACH_VERIFY_TIMEOUT_S), clamped
+    # to OPEN_ATTACH_TIMEOUT_MIN_S..MAX_S; inf/nan is a validation error. The
     # knob exists because the verdict is a deadline, not a fact: the first
     # Windows Terminal launch after boot can take longer than the default to
     # put a client on the session, and a slow box should be able to say so
     # instead of being told its window failed.
-    open_attach_timeout_s: float | None = None
+    open_attach_timeout_s: float | None = Field(default=None, allow_inf_nan=False)
     # Whether `magent serve` keeps the attention daemon alive (see
     # cli/attention_cmd.AttentionDaemonSupervisor) -- the other half of the
     # mutual supervision above. On by default: after a restart the bring-up
@@ -237,6 +247,14 @@ class MagentEnv(BaseSettings):
     # pins it to 0 for every tier; tests that are ABOUT the fragment turn it on
     # in process, with the resolver pointed at a tmp dir.
     wt_icons: bool = True
+
+    @field_validator("open_attach_timeout_s", mode="after")
+    @classmethod
+    def _clamp_open_attach_timeout(cls, value: float | None) -> float | None:
+        """Clamp into [OPEN_ATTACH_TIMEOUT_MIN_S, OPEN_ATTACH_TIMEOUT_MAX_S]."""
+        if value is None:
+            return None
+        return min(max(value, OPEN_ATTACH_TIMEOUT_MIN_S), OPEN_ATTACH_TIMEOUT_MAX_S)
 
     @model_validator(mode="after")
     def _no_unknown_magent_vars(self) -> MagentEnv:
