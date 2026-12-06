@@ -474,7 +474,7 @@ class TestTheCloudRefusesACheckoutItCouldNotCloneOrPushBack:
         for kw in ({"url": ""}, {"detached": True}, {"no_commits": True}):
             state = _state(tmp_path, **kw)
             assert nodes.cloud_git_refusal(state) == nodes.refusal_for(
-                state, allow_dirty=True
+                state, allow_dirty=True, cloud=True
             )
 
 
