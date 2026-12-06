@@ -3882,8 +3882,17 @@ prints "Created cloud session: <title>" (then the `session_...` id), so
 `status` captures each live cloud pane once (`fleet.read_cloud_created`) and
 a shell under that line reads "cloud, created: <title> (<id>)". It is a text
 read of one marker line for wording only: it never classifies the pane idle
-or busy, and `sessions --json` still does not read it. Once the line has
-scrolled off the visible pane the old wording stands.
+or busy, and `sessions --json` still does not read it. Narrowed again
+2026-12-06: the first time magent reads that line it also saves
+`{title, session_id, seen_at}` (`cloud_state`, one atomic file per session
+under `<state dir>/cloud-created/`), so `status` keeps "cloud, created: ..."
+after the line scrolls off, and `control.cloud_conflict` names the title and
+id (message, and `cloud_session_id`/`cloud_session_title` in the `--json`
+`details`; record first, pane second, null when unknown). A fresh line naming
+another id replaces the record. The record is keyed by the psmux session name,
+which every re-create reuses, so `psmux.stop_sessions` (every down/stop) and
+`psmux.bring_up` (before it creates a cloud pane that is not live) clear it.
+"start unconfirmed" now means magent never saw the line.
 
 **A cloud create can wait on Claude's folder-trust prompt (2026-12-01):** in a
 folder Claude Code has never trusted, `claude --cloud` asks "Is this a project
@@ -3892,7 +3901,9 @@ never typed into. magent does not answer or pre-accept it: the user must.
 The create paths (`--go`, `up`, the menu's bring-up) and `doctor` read Claude
 Code's global config READ-ONLY (`sessions.claude.untrusted_folders`; a folder
 or any ancestor with `hasTrustDialogAccepted: true` is trusted) and add
-`launch.CLOUD_TRUST_NOTE`. Never written, because Claude Code (and an account
+`launch.CLOUD_TRUST_NOTE` (which names the answer: "Yes, I trust this
+folder", the second option; "No, exit" is preselected). `control.start`, which
+has no console, returns the same notes as `StartResult.trust_notes`. Never written, because Claude Code (and an account
 switcher) rewrites that file constantly; never a note on uncertainty, so a
 missing or unreadable file says nothing.
 

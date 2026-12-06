@@ -2741,7 +2741,9 @@ def absolute_remote(path: str, home: str) -> str:
     return path
 
 
-def refusal_for(state: LocalGitState, *, allow_dirty: bool = False) -> str | None:
+def refusal_for(
+    state: LocalGitState, *, allow_dirty: bool = False, cloud: bool = False
+) -> str | None:
     """Why ``state``'s repo cannot be reproduced on a node, naming the fix; or
     None. D7: magent never runs the fix. ``allow_dirty`` accepts a dirty or
     unpushed tree (the node gets origin's copy); it cannot conjure an origin,
@@ -2749,21 +2751,24 @@ def refusal_for(state: LocalGitState, *, allow_dirty: bool = False) -> str | Non
     whitespace-only url is no origin; an empty branch is refused as a detached
     HEAD (there is no branch to push or check out); a branch with no commits
     never names ``git push``, which would fail ("src refspec does not match
-    any")."""
+    any"). ``cloud`` words the three structural refusals for a cloud session
+    (it clones from GitHub) instead of a node (it clones from origin)."""
+    who = "the cloud session" if cloud else "the node"
+    source = "GitHub" if cloud else "origin"
     if not state.url.strip():
         return (
-            f"{state.path}: no 'origin' remote; the node clones from origin -- "
+            f"{state.path}: no 'origin' remote; {who} clones from {source} -- "
             "add one and push"
         )
     if state.detached or not state.branch:
         return (
-            f"{state.path}: HEAD is detached; the node checks out a branch -- "
+            f"{state.path}: HEAD is detached; {who} checks out a branch -- "
             "run git switch <branch> first"
         )
     if state.no_commits:
         return (
-            f"{state.path}: branch {state.branch} has no commits yet; the node "
-            "checks out a branch from origin -- make a first commit and push"
+            f"{state.path}: branch {state.branch} has no commits yet; {who} "
+            f"checks out a branch from {source} -- make a first commit and push"
         )
     if allow_dirty:
         return None
@@ -3684,11 +3689,11 @@ def cloud_git_refusal(state: LocalGitState) -> str | None:
     The VM clones the GitHub remote at the checkout's branch and the work
     comes home by push + teleport (spec §18.3), so anything the clone would
     not contain, or could not push back to, is refused here. The structural
-    checks (no origin, a detached HEAD, no commits) are ``refusal_for``'s,
-    wording included; the dirty and unpushed checks are re-worded for the
+    checks (no origin, a detached HEAD, no commits) are ``refusal_for``'s
+    (worded for the cloud session); the dirty and unpushed checks are re-worded for the
     cloud, because ``refusal_for`` would offer ``--allow-dirty``, which a
     cloud create never accepts."""
-    structural = refusal_for(state, allow_dirty=True)
+    structural = refusal_for(state, allow_dirty=True, cloud=True)
     if structural is not None:
         return structural
     # The same `{path}: ` lead as the structural refusals above: a create over

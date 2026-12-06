@@ -425,6 +425,19 @@ class TestTheCloudRefusesACheckoutItCouldNotCloneOrPushBack:
         refusal = nodes.cloud_git_refusal(_state(tmp_path, **kw))
         assert refusal is not None and phrase in refusal
 
+    @pytest.mark.parametrize(
+        "kw", [{"url": ""}, {"detached": True}, {"no_commits": True}]
+    )
+    def test_the_structural_refusals_speak_of_the_cloud_not_a_node(self, tmp_path, kw):
+        refusal = nodes.cloud_git_refusal(_state(tmp_path, **kw))
+        assert refusal is not None
+        assert "the cloud session" in refusal
+        assert "the node" not in refusal
+
+    def test_a_node_refusal_still_speaks_of_the_node(self, tmp_path):
+        refusal = nodes.refusal_for(_state(tmp_path, url=""))
+        assert refusal is not None and "the node clones from origin" in refusal
+
     @pytest.mark.parametrize("kw", [{"dirty": True}, {"unpushed": True}])
     def test_the_repair_never_offers_allow_dirty(self, tmp_path, kw):
         # `--allow-dirty` is the NODE escape hatch (the node gets origin's
@@ -5228,7 +5241,11 @@ class TestEveryDriveVerbRefusesACloudPane:
         body = json.loads(result.stdout)
         assert body["ok"] is False
         assert body["error"]["code"] == "conflict"
-        assert body["error"]["details"] == {"reason": "cloud"}
+        assert body["error"]["details"] == {
+            "reason": "cloud",
+            "cloud_session_id": None,
+            "cloud_session_title": None,
+        }
         assert (typed, keys) == ([], [])
 
     _CREATED = (
@@ -5271,7 +5288,7 @@ class TestEveryDriveVerbRefusesACloudPane:
         assert result.exit_code == 2
         assert "Its cloud session is session_01AbCdEf" in result.stderr
 
-    def test_the_json_envelope_is_unchanged_when_the_id_is_known(
+    def test_the_json_envelope_carries_the_id_when_it_is_known(
         self, runner, monkeypatch, tmp_config, tmp_path, keys
     ):
         _hermetic_fleet(monkeypatch)
@@ -5289,8 +5306,13 @@ class TestEveryDriveVerbRefusesACloudPane:
         )
         body = json.loads(result.stdout)
         assert body["error"]["code"] == "conflict"
-        assert body["error"]["details"] == {"reason": "cloud"}
-        assert "session_01AbCdEf" not in result.stdout
+        assert body["error"]["details"] == {
+            "reason": "cloud",
+            "cloud_session_id": "session_01AbCdEf",
+            "cloud_session_title": "Fix the login bug",
+        }
+        assert "claude.ai/code/session_01AbCdEf" in body["error"]["message"]
+        assert "Fix the login bug" in body["error"]["message"]
 
     @pytest.mark.parametrize(
         "call",
@@ -5309,7 +5331,11 @@ class TestEveryDriveVerbRefusesACloudPane:
         with pytest.raises(control.ControlError) as caught:
             call(_cloud_cfg(tmp_config, tmp_path))
         assert caught.value.code == "conflict"
-        assert caught.value.details == {"reason": "cloud"}
+        assert caught.value.details == {
+            "reason": "cloud",
+            "cloud_session_id": None,
+            "cloud_session_title": None,
+        }
         assert (typed, keys) == ([], [])
 
     def test_a_local_twin_that_owns_the_name_is_still_driven(
@@ -5371,7 +5397,11 @@ class TestEveryDriveVerbRefusesACloudPane:
         resp = api.handle(req, ctx)
         assert resp.status == 409
         assert resp.body["error"]["code"] == "conflict"
-        assert resp.body["error"]["details"] == {"reason": "cloud"}
+        assert resp.body["error"]["details"] == {
+            "reason": "cloud",
+            "cloud_session_id": None,
+            "cloud_session_title": None,
+        }
         assert (typed, keys) == ([], [])
 
     def test_the_v1_session_row_says_cloud(self, monkeypatch, tmp_config, tmp_path):

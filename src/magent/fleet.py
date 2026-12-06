@@ -175,14 +175,31 @@ def parse_cloud_created(pane: str) -> tuple[str, str | None] | None:
 
 
 def read_cloud_created(
-    name: str, *, psmux_bin: str | None = None
+    name: str, *, psmux_bin: str | None = None, prefer_saved: bool = False
 ) -> tuple[str, str | None] | None:
-    """``parse_cloud_created`` over one capture of ``name``'s pane; None when
-    the pane cannot be read or shows no create (text only, no state)."""
+    """``(title, session id)`` of the cloud session ``name``'s pane created.
+
+    Reads one capture of the pane and, when it shows a "Created cloud session"
+    line, remembers it (``cloud_state.save``: a fresh line naming another id
+    replaces the saved one). When the line has scrolled off, or the pane cannot
+    be read, the remembered record answers instead -- None only when neither
+    knows. ``prefer_saved`` asks the record first and skips the capture when it
+    holds an id (the refusal path: no pane read for an id already known).
+    Text only, never state about the pane; never raises."""
+    from magent import cloud_state  # leaf: the saved marker lives there
+
+    saved = cloud_state.load(name)
+    if prefer_saved and saved is not None and saved[1]:
+        return saved
     capture = psmux.read_pane(name, psmux=psmux_bin)
-    if capture.timed_out:
-        return None
-    return parse_cloud_created(capture.text)
+    seen = None if capture.timed_out else parse_cloud_created(capture.text)
+    if seen is not None:
+        # A line without an id must not blank an id already saved for it.
+        if seen[1] is None and saved is not None and saved[0] == seen[0]:
+            return saved
+        cloud_state.save(name, seen[0], seen[1])
+        return seen
+    return saved
 
 
 # --- Name resolution --------------------------------------------------------

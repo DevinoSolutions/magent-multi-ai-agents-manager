@@ -1656,8 +1656,9 @@ def cloud_command(tool: str, base_cmd: str | None, task: str | None) -> tuple[st
 # and never answers or pre-accepts that prompt for the user, so it says so.
 CLOUD_TRUST_NOTE = (
     "Claude Code has not trusted {folder} yet: open this project's pane once"
-    " and answer Claude's folder-trust prompt; the cloud session is created"
-    " after that"
+    " and answer Claude's folder-trust prompt with \"Yes, I trust this"
+    ' folder" (the second option; "No, exit" is preselected, so Enter alone'
+    " declines); the cloud session is created after that"
 )
 
 

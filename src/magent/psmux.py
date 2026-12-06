@@ -747,6 +747,16 @@ def clear_stale_servers(names: list[str], psmux: str, *, timeout: float) -> list
     return [n for n, rc in zip(names, codes, strict=True) if rc is None]
 
 
+def _forget_cloud_created(names: Iterable[str]) -> None:
+    """Drop the remembered "Created cloud session" marker of each name: its pane
+    is gone (or about to be re-created), and the name is reused by the next one,
+    so a stale id must not outlive it (``cloud_state``)."""
+    from magent import cloud_state  # leaf, stdlib-only
+
+    for name in names:
+        cloud_state.clear(name)
+
+
 def stop_sessions(
     names: list[str], psmux: str | None = None
 ) -> tuple[list[str], list[str]]:
@@ -792,10 +802,9 @@ def stop_sessions(
             "session(s) still running after two kill attempts: %s",
             ", ".join(sorted(alive)),
         )
-    return (
-        [n for n in names if n in before and n not in alive],
-        [n for n in names if n in alive],
-    )
+    stopped = [n for n in names if n in before and n not in alive]
+    _forget_cloud_created(stopped)
+    return stopped, [n for n in names if n in alive]
 
 
 # How long one `send-keys` may take before we stop waiting on it.
@@ -2248,6 +2257,13 @@ def bring_up(
     names = [w.window_name for w in windows]
     if not windows:
         return [], refused
+    # A cloud pane about to be created is a NEW session: whatever id the last
+    # pane of that name printed is not its own.
+    _forget_cloud_created(
+        w.window_name
+        for w in windows
+        if not w.resend and w.window_name not in live_panes
+    )
     failed = launch_verified(plat, windows)
     stuck = set(failed)
     return [n for n in names if n not in stuck], {**failed, **refused}
