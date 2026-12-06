@@ -149,6 +149,10 @@ class StartResult:
     started: list[str] = field(default_factory=list)
     already_live: list[str] = field(default_factory=list)
     failed: list[StartFailure] = field(default_factory=list)
+    # session id -> note, for a cloud session just created in a folder Claude
+    # Code has never trusted (its create waits on Claude's trust prompt, which
+    # magent never answers). Read-only; empty when none waits.
+    trust_notes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -204,16 +208,41 @@ def _row(config_path: str | None, session: str) -> fleetview.SessionRow:
     return dataclasses.replace(row, live=True, pane_state=None)
 
 
+def cloud_session_label(title: str | None, sid: str | None) -> str:
+    """``title, session_xxx`` for the ids that are known; "" when neither is."""
+    return ", ".join(part for part in (title, sid) if part)
+
+
 def cloud_conflict(session: str) -> ControlError:
     """The ONE refusal for a verb that would type into a cloud pane (send,
     choose, interrupt, set_model -- here and in the CLI shells). The pane is
     only a viewer onto a cloud session; what is typed there reaches a shell,
     where the one command that works, ``claude --cloud``, starts another
-    billed session."""
+    billed session.
+
+    When the cloud session's title and id are known -- the record
+    ``fleet.read_cloud_created`` keeps from the pane's "Created cloud session"
+    line, else the pane itself -- the message names them with the claude.ai
+    link, and ``details`` carries ``cloud_session_id`` / ``cloud_session_title``
+    (null when unknown, the message unchanged). Never fails on a pane that
+    cannot be read."""
+    try:
+        created = fleet.read_cloud_created(session, prefer_saved=True)
+    except Exception:  # noqa: BLE001 reason: a refusal must never fail on a hint
+        created = None
+    title = (created[0] or None) if created else None
+    sid = created[1] if created else None
+    message = f"{session} runs on a cloud session"
+    label = cloud_session_label(title, sid)
+    if label:
+        message += f" ({label})"
+    message += "; it cannot be driven from this host"
+    if sid:
+        message += f"; open it at https://claude.ai/code/{sid}"
     return ControlError(
         "conflict",
-        f"{session} runs on a cloud session; it cannot be driven from this host",
-        {"reason": "cloud"},
+        message,
+        {"reason": "cloud", "cloud_session_id": sid, "cloud_session_title": title},
     )
 
 
@@ -553,6 +582,9 @@ def start(
     failure of its own ("not in group"), and so is a local session this host
     cannot launch at all (no psmux, folder not found, no agent command):
     ``bring_up`` skips those, so ``psmux_status``'s reason is the answer.
+    ``trust_notes`` maps each cloud session just created in a folder Claude
+    Code has never trusted to its note (``launch.cloud_session_trust_notes``,
+    read-only), the console-less twin of what ``up`` prints.
     Node liveness is not read before the bring-up, so a node session it found
     already running (``attached_existing``) is reported live afterwards."""
     from magent import launch  # in-body: launch is heavy
@@ -604,10 +636,13 @@ def start(
             if not o.ok
         ]
         attached = {o.sid for o in result.node_outcomes if o.ok and o.attached_existing}
+        started = [s for s in result.created if s not in attached]
         return StartResult(
-            [s for s in result.created if s not in attached],
+            started,
             already + [s for s in todo if s in attached],
             failed + prelaunch + unknown,
+            # No console here to print them on: the notes ride in the result.
+            launch.cloud_session_trust_notes(cfg, started),
         )
 
 

@@ -173,6 +173,14 @@ class TestWhichFileIsRead:
         assert claude.global_config_file() == Path.home() / ".claude.json"
 
 
+class TestTheNoteNamesTheRightAnswer:
+    def test_it_says_to_choose_yes_the_second_option(self):
+        note = launch.CLOUD_TRUST_NOTE
+        assert "Yes, I trust this folder" in note
+        assert "second option" in note
+        assert "No, exit" in note
+
+
 # ---------------------------------------------------------------------------
 # The bring-up notes
 # ---------------------------------------------------------------------------

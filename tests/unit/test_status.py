@@ -1327,6 +1327,52 @@ class TestACloudPaneIsWordedTruthfully:
         [row] = json.loads(result.stdout)["psmux_sessions"]
         assert "cloud_session" not in row
 
+    def _status_text(self, runner, tmp_config, tmp_path, monkeypatch, pane):
+        _both_off(monkeypatch)
+        _fake_psmux(
+            monkeypatch,
+            [{"name": "api", "session": "api", "group": None, "node": "cloud"}],
+            [self._cloud_row(tmp_path)],
+            {"api": "pwsh"},
+            panes={"api": pane},
+        )
+        result = runner.invoke(
+            cli.main, ["--config", tmp_config({"projects": []}), "status"]
+        )
+        assert result.exit_code == 0
+        return result.stdout
+
+    def test_the_created_session_is_still_named_after_the_line_scrolls_off(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        first = self._status_text(
+            runner, tmp_config, tmp_path, monkeypatch, self._CREATED
+        )
+        assert "cloud, created: Magent README summary" in first
+        later = self._status_text(
+            runner, tmp_config, tmp_path, monkeypatch, "PS C:/Users/you/api> "
+        )
+        assert (
+            "cloud, created: Magent README summary"
+            " (session_014uxWoQk2NpPzwfYkFmeGtq)" in later
+        )
+        assert "unconfirmed" not in later
+
+    def test_a_fresh_line_with_another_id_replaces_the_saved_one(
+        self, runner, tmp_config, tmp_path, monkeypatch
+    ):
+        self._status_text(runner, tmp_config, tmp_path, monkeypatch, self._CREATED)
+        newer = self._CREATED.replace(
+            "session_014uxWoQk2NpPzwfYkFmeGtq", "session_NEW1"
+        )
+        newer = newer.replace("Magent README summary", "Second task")
+        self._status_text(runner, tmp_config, tmp_path, monkeypatch, newer)
+        later = self._status_text(
+            runner, tmp_config, tmp_path, monkeypatch, "PS C:/Users/you/api> "
+        )
+        assert "cloud, created: Second task (session_NEW1)" in later
+        assert "session_014uxWoQk2NpPzwfYkFmeGtq" not in later
+
     def test_a_created_line_without_an_id_still_names_the_title(self):
         assert (
             status_mod._cloud_app_label("pwsh", {"title": "Fix it", "id": ""})

@@ -827,6 +827,13 @@
           },
           "title": "Failed",
           "type": "array"
+        },
+        "trust_notes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Trust Notes",
+          "type": "object"
         }
       },
       "title": "StartResult",
@@ -835,7 +842,8 @@
       "required": [
         "started",
         "already_live",
-        "failed"
+        "failed",
+        "trust_notes"
       ]
     },
     "Status": {

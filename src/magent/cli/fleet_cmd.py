@@ -223,6 +223,10 @@ def _resolve_target(
 _CLOUD_FOLLOW_UP = 'claude -p "<msg>" --cloud <session-id>'
 
 
+def _str_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _refuse_cloud(
     name: str, command: str = "send", *, as_json: bool = False
 ) -> NoReturn:
@@ -234,15 +238,17 @@ def _refuse_cloud(
     A cloud pane is only a viewer onto a cloud session, so what is typed into
     it goes to a shell -- and the one command that does work there, `claude
     --cloud`, starts a NEW billed cloud session each time (spec 18.5)."""
-    from magent import control, fleet, psmux  # heavy subsystem: in-body per policy
+    from magent import control  # heavy subsystem: in-body per policy
 
-    # magent keeps no record of a cloud session's id (the CLI cannot list
-    # them), but a create that worked printed it in the pane: read that text
-    # once, for this hint only. Without it the form is named, not the id. The
-    # --json envelope is control's own and unchanged, so it reads nothing.
-    binary = None if as_json else psmux.find_psmux()
-    created = fleet.read_cloud_created(name, psmux_bin=binary) if binary else None
-    cloud_id = created[1] if created else None
+    # The refusal itself names the cloud session when it is known: the record
+    # magent kept from the pane's "Created cloud session" line, else the pane
+    # (``control.cloud_conflict``), so the --json envelope and this hint agree.
+    conflict = control.cloud_conflict(name)
+    cloud_id = _str_or_none(conflict.details.get("cloud_session_id"))
+    cloud_title = _str_or_none(conflict.details.get("cloud_session_title"))
+    label = control.cloud_session_label(cloud_title, cloud_id)
+    named = f" ({label})" if label else ""
+    link = f" Open it at https://claude.ai/code/{cloud_id}." if cloud_id else ""
     if cloud_id and command == "send":
         follow_up = (
             f' Outside magent, `claude -p "<msg>" --cloud {cloud_id}` continues'
@@ -258,11 +264,11 @@ def _refuse_cloud(
     else:
         follow_up = ""
     _fail(
-        control.cloud_conflict(name),
+        conflict,
         as_json,
-        f"  {style('x', fg='red')} {name} is a cloud session: `magent {command}` "
+        f"  {style('x', fg='red')} {name} is a cloud session{named}: `magent {command}` "
         "types nothing into a cloud pane, which only views the session -- a "
-        f"`claude --cloud` typed there would start (and bill) another one.{follow_up}"
+        f"`claude --cloud` typed there would start (and bill) another one.{link}{follow_up}"
         f" `magent peek {name}` reads the pane.",
     )
 
@@ -372,9 +378,11 @@ def send_cmd(
     refuses if it is not live, pastes the text literally and presses Enter,
     then confirms the prompt left the input line.
 
-    Exit codes: 0 sent, 2 session not found (a node session, not supported
-    yet; a cloud session, which takes no typed input; or a session that died
-    between the name lookup and the send, which is ``not_found`` too), 3 psmux
+    Exit codes: 0 sent, 2 refused: ``not_found`` (no live session matches, or
+    one died between the name lookup and the send) or ``conflict`` (a node
+    session, not supported yet; a cloud session, which takes no typed input --
+    its ``--json`` ``details`` name ``cloud_session_id`` and
+    ``cloud_session_title`` when known), 3 psmux
     error, 4 send not confirmed (the pane could not be read back, or the
     session never went idle).
     """
@@ -673,7 +681,8 @@ def choose_cmd(ctx: click.Context, session: str, option: int, as_json: bool) -> 
 
     The digit is pressed alone, and only while the pane shows a dialog -- a
     digit is never typed into a prompt. Exit codes: 0 chosen, 2 session not
-    found, no dialog on screen, a node session, or a cloud session, 3 psmux
+    found or no dialog on screen (``not_found``), a node session or a cloud
+    session (``conflict``), 3 psmux
     error, 4 the dialog is still showing afterwards."""
     from magent import control  # heavy subsystem: in-body per policy
 

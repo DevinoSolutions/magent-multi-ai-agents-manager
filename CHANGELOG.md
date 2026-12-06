@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A refused cloud send names the session.** `send`, `model`, `choose`,
+  `interrupt` and the `/api/v1` routes now put the cloud session's title and id
+  (and its claude.ai link) in the refusal, and `--json` `details` carry
+  `cloud_session_id` and `cloud_session_title` (`null` when unknown).
+- **Status remembers the created session.** Once magent has seen
+  "Created cloud session", `status` keeps naming it after the line scrolls off
+  (saved under `~/.magent/state/cloud-created/`, cleared by `down` and when a
+  new cloud pane is created).
+- **`POST /api/v1/sessions/start` returns `trust_notes`** for cloud sessions
+  created in a folder Claude Code has never trusted.
+
+### Changed
+
+- The cloud trust note now says to choose "Yes, I trust this folder" (the
+  second option; "No, exit" is preselected).
+- A cloud create refused for a missing origin, a detached HEAD or no commits
+  says "the cloud session clones from GitHub", not "the node".
+- The README lists the cloud create preconditions; the `send` docs give the
+  real refusal code (`conflict`).
+
 ## [3.24.1] - 2026-12-02
 
 ### Added

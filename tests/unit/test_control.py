@@ -105,7 +105,10 @@ class TestTargets:
         fake.set_live(["caramel", "sky"])
         with pytest.raises(control.ControlError) as err:
             control.send(cfg, "sky", "hello there friend")
-        assert (err.value.code, err.value.details) == ("conflict", {"reason": "cloud"})
+        assert (err.value.code, err.value.details) == (
+            "conflict",
+            {"reason": "cloud", "cloud_session_id": None, "cloud_session_title": None},
+        )
         assert fake.send_key_calls() == []
 
     def test_no_psmux_is_unavailable(self, fleet, monkeypatch):
