@@ -94,5 +94,6 @@ def write_config(root: str, out_path: str, force: bool = False) -> tuple[bool, i
         return False, 0
     skipped: list[str] = []
     config = generate_config(root, skipped=skipped)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(config, indent=2), encoding="utf-8")
     return True, len(skipped)
