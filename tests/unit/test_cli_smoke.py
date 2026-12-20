@@ -110,6 +110,21 @@ def test_init_base_dir_reports_skipped_dirs(runner, tmp_path, monkeypatch):
     assert "Skipped 1 unreadable" in result.output
 
 
+def test_init_base_dir_creates_missing_config_dir(runner, tmp_path):
+    # First run on a fresh box: the config's parent dir (~/.config/magent on
+    # Linux) does not exist yet, and --init --base-dir must create it rather
+    # than die with FileNotFoundError.
+    root = tmp_path / "root"
+    (root / "app" / ".git").mkdir(parents=True)
+    cfgpath = tmp_path / "fresh" / "config" / "magent" / "config.json"
+    assert not cfgpath.parent.exists()
+    result = runner.invoke(
+        main, ["--config", str(cfgpath), "--init", "--base-dir", str(root)]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(cfgpath.read_text(encoding="utf-8"))["projects"]
+
+
 def test_config_show(runner, tmp_config):
     cfgpath = tmp_config({"baseDir": "/tmp/x", "projects": [{"path": "myapp"}]})
     result = runner.invoke(main, ["--config", cfgpath, "config", "show"])

@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`POST /api/v1/sessions/start` returns `trust_notes`** for cloud sessions
   created in a folder Claude Code has never trusted.
 
+### Fixed
+
+- **`magent --init --base-dir` no longer crashes on a fresh machine.** It wrote
+  the config without creating its folder, so `~/.config/magent/` missing gave a
+  `FileNotFoundError` traceback; the folder is now created first.
+
 ### Changed
 
 - The cloud trust note now says to choose "Yes, I trust this folder" (the
