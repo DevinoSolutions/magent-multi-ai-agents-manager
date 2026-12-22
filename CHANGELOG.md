@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The state hook no longer times out on a busy Windows PC.** It opened 36
+  module files (plus the OpenSSL DLL) each time it ran; with the antivirus
+  under load, hooks started together took longer than Claude Code's 10 s hook
+  timeout, which held up the prompt and dropped the state update. It now loads
+  none of json, re, hashlib and pathlib, gives up by itself after 5 s, and
+  names any failure in `~/.magent/logs/state-hook.log`.
+- **Two sessions in one folder no longer lose each other's state update.** They
+  shared one temp file name; a record held open by a reader is retried too.
+- **The hook reads its payload as UTF-8 on Windows.** A prompt with a curly
+  closing quote made it drop the update.
 - **`magent --init --base-dir` no longer crashes on a fresh machine.** It wrote
   the config without creating its folder, so `~/.config/magent/` missing gave a
   `FileNotFoundError` traceback; the folder is now created first.

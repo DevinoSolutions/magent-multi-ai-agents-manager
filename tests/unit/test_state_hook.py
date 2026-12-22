@@ -6,6 +6,7 @@ Stop, Codex notify, and the never-fail-the-turn contract of ``main``.
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -14,7 +15,7 @@ import sys
 
 import pytest
 
-from magent import agent_state, state_hook
+from magent import agent_state, json_depth, state_hook
 
 
 @pytest.fixture(autouse=True)
@@ -346,3 +347,215 @@ class TestModuleForm:
         assert rec is not None, "module form exited 0 but wrote no record"
         assert rec["state"] == agent_state.WORKING
         assert rec["session_id"] == "sid-1"
+
+
+def _hook_env(home):
+    drive, tail = os.path.splitdrive(str(home))
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "HOMEDRIVE": drive,
+        "HOMEPATH": tail or os.sep,
+    }
+    env.pop("PSMUX_SESSION", None)
+    return env
+
+
+class TestColdStart:
+    """Every module file a hook opens can stall on a busy Windows PC, and a
+    hook starts on every prompt and tool call: 36 of them put concurrent hooks
+    past Claude Code's 10 s timeout (2026-12-21)."""
+
+    # What the write path must never load: each is a file (hashlib: also the
+    # OpenSSL DLL) the interpreter has not already read by itself.
+    HEAVY = frozenset(
+        {
+            "__future__",
+            "contextlib",
+            "hashlib",
+            "json",
+            "magent.json_depth",
+            "pathlib",
+            "re",
+            "typing",
+        }
+    )
+
+    @pytest.mark.parametrize(
+        "event", ["UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"]
+    )
+    def test_an_event_loads_no_heavy_module(self, event, tmp_path):
+        code = (
+            "import sys; before = set(sys.modules); from magent import state_hook; "
+            "state_hook.main(['--source', 'claude']); "
+            "state_hook.main(['--source', 'claude']); "
+            "print(sorted(set(sys.modules) - before))"
+        )
+        # Twice, so PostToolUse also reads a record back; stdin is empty the
+        # second time, which must stay a quiet no-op.
+        home = tmp_path / "home"
+        home.mkdir()
+        store = home / ".magent" / "state"
+        store.mkdir(parents=True)
+        key = agent_state._key("/projects/foo")
+        (store / f"{key}.json").write_text(
+            json.dumps({"state": "working", "ts": 1.5, "cwd": "/projects/foo"}),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            input=json.dumps(_claude_event(event)),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_hook_env(home),
+        )
+        assert result.returncode == 0, result.stderr
+        loaded = set(ast.literal_eval(result.stdout))
+        assert not loaded & self.HEAVY
+        assert not (home / ".magent" / "logs").exists(), "the hook logged a failure"
+
+
+class TestCheapJson:
+    """The hook's own JSON reader and writer answer exactly as json does."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "{}",
+            ' \n{"a": [1, 2.5, -3e2, true, false, null, "\\u00e9\\n"]}\r\n',
+            '{"cwd": "C:\\\\Users\\\\x", "n": {"m": [[]]}}',
+            "[]",
+        ],
+    )
+    def test_reads_what_json_reads(self, text):
+        assert agent_state.loads(text) == json.loads(text)
+
+    @pytest.mark.parametrize("text", ["", "garbage", "{} x", '{"a": }', '"\n"'])
+    def test_refuses_what_json_refuses(self, text):
+        with pytest.raises(json.JSONDecodeError):
+            agent_state.loads(text)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"state": "done", "ts": 1766371200.123456, "session_id": None},
+            {"cwd": 'c:/caf\u00e9/"q"/\U0001f600\t'},
+            {"ts": float("inf"), "n": 3, "b": True},
+        ],
+    )
+    def test_writes_what_json_writes(self, payload):
+        assert agent_state._dumps(payload) == json.dumps(payload)
+
+    def test_the_bracket_shortcut_is_json_depths_bound(self):
+        assert json_depth.MAX_JSON_DEPTH == agent_state._MAX_CHEAP_BRACKETS
+        assert not agent_state._too_deep("[" * 64 + "]" * 64)
+        assert agent_state._too_deep("[" * 65 + "]" * 65)
+        assert not agent_state._too_deep("[]" * 65)
+
+
+class TestSharedFolder:
+    """Several sessions in one folder write the same record at once."""
+
+    def test_concurrent_hooks_all_record_and_leave_nothing_behind(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-m", "magent.state_hook", "--source", "claude"],
+                stdin=subprocess.PIPE,
+                env={**_hook_env(home), "PSMUX_SESSION": f"chat-{i}"},
+            )
+            for i in range(8)
+        ]
+        for i, proc in enumerate(procs):
+            event = _claude_event("UserPromptSubmit", session_id=f"sid-{i}")
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(event).encode())
+            proc.stdin.close()
+        assert [proc.wait(60) for proc in procs] == [0] * 8
+
+        state = home / ".magent" / "state"
+        assert len(list((state / "sessions").glob("*.json"))) == 8
+        assert len(list(state.glob("*.json"))) == 1
+        assert list(state.rglob("*.tmp")) == []
+        assert not (home / ".magent" / "logs").exists(), "a hook lost its update"
+
+    def test_a_held_record_is_retried(self, monkeypatch):
+        real, calls = os.replace, []
+
+        def _held_twice(src, dst):
+            calls.append(dst)
+            if len(calls) <= 2:
+                raise PermissionError(13, "held")
+            real(src, dst)
+
+        monkeypatch.setattr(agent_state.os, "replace", _held_twice)
+        monkeypatch.setattr(agent_state, "_REPLACE_SLEEP_S", 0)
+        state_hook.handle_claude(_claude_event("Stop"))
+        assert len(calls) == 3
+        assert _stored_state() == agent_state.DONE
+
+    def test_a_record_held_for_good_leaves_no_temp_file(self, monkeypatch):
+        def _held(src, dst):
+            raise PermissionError(13, "held")
+
+        monkeypatch.setattr(agent_state.os, "replace", _held)
+        monkeypatch.setattr(agent_state, "_REPLACE_SLEEP_S", 0)
+        with pytest.raises(PermissionError):
+            agent_state.write_state("/projects/foo", agent_state.DONE)
+        assert list(agent_state.STATE_DIR.rglob("*.tmp")) == []
+
+
+class TestTrouble:
+    """Trouble never reaches the agent, and never vanishes either."""
+
+    @pytest.fixture
+    def log(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        return tmp_path / ".magent" / "logs" / "state-hook.log"
+
+    def test_a_failure_is_logged_without_the_payload(self, log, monkeypatch):
+        monkeypatch.setattr("sys.stdin", io.StringIO("{secret prompt"))
+        assert state_hook.main(["--source", "claude"]) == 0
+        text = log.read_text(encoding="utf-8")
+        assert "JSONDecodeError" in text
+        assert "secret" not in text
+
+    def test_the_log_is_bounded(self, log):
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"x" * (state_hook._LOG_MAX_BYTES + 1))
+        state_hook._log_failure("boom")
+        assert log.stat().st_size < 200
+        assert log.with_name("state-hook.log.1").exists()
+
+    def test_utf8_the_ansi_code_page_refuses_is_read(self, monkeypatch):
+        cwd = "/projects/caf\u00e9 \u201cx\u201d"
+        body = json.dumps(_claude_event("Stop", cwd=cwd), ensure_ascii=False)
+        pipe = io.TextIOWrapper(io.BytesIO(body.encode("utf-8")), encoding="cp1252")
+        monkeypatch.setattr("sys.stdin", pipe)
+        assert state_hook.main(["--source", "claude"]) == 0
+        assert _stored_state(cwd) == agent_state.DONE
+
+    def test_a_stuck_hook_gives_up_with_status_zero(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        # stdin is never closed, so reading the payload never returns.
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "from magent import state_hook as h; h.DEADLINE_S = 0.2; h.main()",
+            ],
+            stdin=subprocess.PIPE,
+            env=_hook_env(home),
+        )
+        try:
+            assert proc.wait(60) == 0
+        finally:
+            proc.kill()
+            proc.communicate()
+        log = home / ".magent" / "logs" / "state-hook.log"
+        assert "gave up after 0.2s" in log.read_text(encoding="utf-8")

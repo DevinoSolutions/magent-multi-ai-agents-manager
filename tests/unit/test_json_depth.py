@@ -56,9 +56,10 @@ class TestItIsALeaf:
         assert relative == []
 
     def test_the_hook_loads_nothing_else_from_magent_for_it(self):
-        """agent_state is what the per-turn state hook imports: taking the scan
-        from this leaf adds it and nothing behind it. A fresh interpreter, so
-        no other test's imports can hide one."""
+        """agent_state is what the per-turn state hook imports: it asks this
+        leaf only about a text with enough brackets to need the scan, so the
+        hook does not load it (or re) at all. A fresh interpreter, so no other
+        test's imports can hide one."""
         probe = (
             "import sys; import magent.agent_state; "
             "print(sorted(m for m in sys.modules if m.split('.')[0] == 'magent'))"
@@ -70,9 +71,7 @@ class TestItIsALeaf:
             check=True,
             timeout=60,
         )
-        assert done.stdout.strip() == str(
-            ["magent", "magent.agent_state", "magent.json_depth"]
-        )
+        assert done.stdout.strip() == str(["magent", "magent.agent_state"])
 
     def test_the_scan_is_defined_here_and_in_the_nodes_copy_only(self):
         """nodes, node_sync, remote_mux and agent_state import it; only
