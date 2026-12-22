@@ -7,9 +7,11 @@ store). Claude Code hooks pipe each lifecycle event's JSON to stdin; Codex's
 ``notify`` program passes its payload as the final argv element. Wire both
 with ``magent hooks install``.
 
-Import-cheap by contract (stdlib + ``magent.agent_state`` only) because it
-runs as a subprocess on every hook event, and it must never fail the hosting
-agent's turn: any unusable input exits 0 silently.
+Import-cheap by contract (``magent.agent_state`` and modules the interpreter
+has already loaded; see that module's docstring for why each file counts)
+because it runs as a subprocess on every hook event. It must never fail or hold
+up the hosting agent's turn: any trouble exits 0, within ``DEADLINE_S``, and
+leaves one line in ``~/.magent/logs/state-hook.log``.
 
 The mapping is event-name-driven with one payload-driven exception: ``Stop``
 means "the main agent's turn ended", NOT "the work finished". A turn that has
@@ -22,10 +24,6 @@ already mapped to working), which guarantees a later Stop carrying a drained
 ledger. That final Stop is the one that writes done.
 """
 
-from __future__ import annotations
-
-import contextlib
-import json
 import os
 import sys
 import time
@@ -35,6 +33,12 @@ from magent import agent_state
 # PostToolUse refreshes a WORKING record's ts so a long turn keeps reading as
 # alive, throttled so back-to-back tool calls don't rewrite the file per call.
 REFRESH_S = 30.0
+
+# Give up on an update after this long: well inside the 10 s hook timeout
+# `magent hooks install` wires, so a stuck disk costs the user less than a
+# timed-out hook does, and is named in the log instead of vanishing.
+DEADLINE_S = 5.0
+_LOG_MAX_BYTES = 256 * 1024
 
 # Claude Code hook_event_name -> store state: the base mapping, kept whole as
 # the one place the vocabulary is stated. Several events need a payload-aware
@@ -181,7 +185,7 @@ def handle_codex(raw: str) -> None:
     process's own cwd (Codex spawns it from the session directory).
     """
     try:
-        payload = json.loads(raw)
+        payload = agent_state.loads(raw)
     except ValueError:
         return
     if not isinstance(payload, dict):
@@ -195,7 +199,57 @@ def handle_codex(raw: str) -> None:
     agent_state.write_state(cwd, agent_state.DONE, sid, multiplexer_session())
 
 
+def _log_failure(what: str) -> None:
+    """One line in the hook's own log. Best effort: never raises. The line
+    names the error, never the payload, which holds the user's prompt."""
+    try:
+        folder = os.path.join(os.path.expanduser("~"), ".magent", "logs")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "state-hook.log")
+        try:
+            full = os.stat(path).st_size > _LOG_MAX_BYTES
+        except OSError:
+            full = False
+        if full:
+            os.replace(path, path + ".1")
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} {what}\n"
+        with open(path, "ab") as fh:
+            fh.write(line.encode("utf-8", "replace"))
+    except OSError:
+        return
+
+
+def _arm_deadline(seconds: float) -> None:
+    """End this process with status 0 if it is still running in ``seconds``.
+
+    For the hook's own process only. The log line gets its own thread and one
+    second, because the disk that stalled the hook can stall the log too."""
+    from _thread import start_new_thread
+
+    def _expire() -> None:
+        time.sleep(seconds)
+        start_new_thread(
+            _log_failure, (f"gave up after {seconds:g}s; state not recorded",)
+        )
+        time.sleep(1.0)
+        os._exit(0)
+
+    start_new_thread(_expire, ())
+
+
+def _read_stdin() -> str:
+    """The payload, read as the UTF-8 it is. A Windows pipe's text layer is
+    cp1252, which refuses a curly closing quote and garbles every other
+    non-ASCII path."""
+    raw = getattr(sys.stdin, "buffer", None)
+    if raw is None:
+        return sys.stdin.read()
+    return raw.read().decode("utf-8", "replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        _arm_deadline(DEADLINE_S)
     args = sys.argv[1:] if argv is None else argv
     source = "claude"
     if "--source" in args:
@@ -203,15 +257,18 @@ def main(argv: list[str] | None = None) -> int:
         if i + 1 < len(args):
             source = args[i + 1]
     # A lifecycle hook must never fail the hosting agent's turn -- best-effort
-    # by contract, so every fault (bad JSON, unwritable store, ...) is dropped.
-    with contextlib.suppress(Exception):
+    # by contract, so every fault (bad JSON, unwritable store, ...) is logged
+    # and dropped.
+    try:
         if source == "codex":
             if args:
                 handle_codex(args[-1])
         else:
-            payload = json.loads(sys.stdin.read() or "{}")
+            payload = agent_state.loads(_read_stdin() or "{}")
             if isinstance(payload, dict):
                 handle_claude(payload)
+    except Exception as exc:  # noqa: BLE001  # reason: the hook contract above; the failure is written to the hook's own log
+        _log_failure(f"{source}: {type(exc).__name__}: {exc}")
     return 0
 
 

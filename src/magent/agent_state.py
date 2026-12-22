@@ -8,23 +8,51 @@ events (Claude Code via hooks, Codex via its ``notify`` program, ...) writes
 here; the session picker reads here. That keeps status detection out of the
 terminal (no scraping) and uniform across agent types.
 
-Deliberately dependency-light (stdlib, plus the stdlib-only json_depth leaf) so
-the hook handler that imports it adds negligible latency to every turn.
+The WRITE path opens as few files as it can: a hook process starts on every
+prompt and tool call, and on a Windows PC whose antivirus is busy each module
+file it opens can stall for a second or more (measured 2026-12-21: 36 module
+files made 20 hooks started together take 13 s at the median, past Claude
+Code's 10 s hook timeout). So this module imports only what the interpreter
+has already loaded (os, sys, time); json, hashlib, pathlib and json_depth load
+inside the functions that need them, and there is no ``from __future__``
+import, which is a file of its own. Pinned by
+tests/unit/test_state_hook.py::TestColdStart.
 """
 
-from __future__ import annotations
-
-import contextlib
-import hashlib
-import json
 import os
 import sys
 import time
-from pathlib import Path
 
-from magent.json_depth import TOO_DEEP, nests_too_deep
+TYPE_CHECKING = False  # typing.TYPE_CHECKING, without opening typing
+if TYPE_CHECKING:
+    from pathlib import Path
 
-STATE_DIR = Path.home() / ".magent" / "state"
+    # Resolved on first read by ``__getattr__`` below.
+    STATE_DIR: Path
+
+
+def _default_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), ".magent", "state")
+
+
+def _store_dir() -> str:
+    """``STATE_DIR`` as a string, without loading pathlib when nobody has
+    read (or redirected) it yet."""
+    known = globals().get("STATE_DIR")
+    return _default_dir() if known is None else os.fspath(known)
+
+
+def __getattr__(name: str) -> "Path":
+    """``STATE_DIR`` is a Path to every reader, built on first read (PEP 562)
+    so the hook's write path never pays for pathlib."""
+    if name != "STATE_DIR":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from pathlib import Path
+
+    resolved = Path(_default_dir())
+    globals()["STATE_DIR"] = resolved
+    return resolved
+
 
 # Canonical state values.
 WORKING = "working"  # a turn is in flight
@@ -66,12 +94,28 @@ def _norm(path: str) -> str:
     return s
 
 
+def _sha16(text: str) -> str:
+    # _sha1 is what hashlib falls back to, compiled into the interpreter on
+    # Windows; hashlib itself loads the OpenSSL DLL.
+    try:
+        from _sha1 import sha1  # ty: ignore[import-not-found]  # reason: CPython's own module, absent from typeshed; guarded by the except
+    except ImportError:
+        from hashlib import sha1
+    return sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
 def _key(path: str) -> str:
-    return hashlib.sha1(_norm(path).encode("utf-8")).hexdigest()[:16]
+    return _sha16(_norm(path))
 
 
-def _path_for(cwd: str) -> Path:
-    return STATE_DIR / f"{_key(cwd)}.json"
+def _file_for(cwd: str) -> str:
+    return os.path.join(_store_dir(), f"{_key(cwd)}.json")
+
+
+def _path_for(cwd: str) -> "Path":
+    from pathlib import Path
+
+    return Path(_file_for(cwd))
 
 
 # Records keyed by the multiplexer session they were written from live one
@@ -80,24 +124,112 @@ def _path_for(cwd: str) -> Path:
 SESSIONS_SUBDIR = "sessions"
 
 
-def session_dir() -> Path:
+def session_dir() -> "Path":
     """Where the session-keyed records live. Resolved from ``STATE_DIR`` at
     call time, so a redirected store moves both halves together."""
-    return STATE_DIR / SESSIONS_SUBDIR
+    from pathlib import Path
+
+    return Path(_store_dir(), SESSIONS_SUBDIR)
 
 
-def _session_path(session: str) -> Path:
+def _session_file(session: str) -> str:
     # The name is hashed as given: one multiplexer session is one name.
-    key = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
-    return session_dir() / f"{key}.json"
+    return os.path.join(_store_dir(), SESSIONS_SUBDIR, f"{_sha16(session)}.json")
 
 
-def _write_record(path: Path, payload: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+class _ScanOptions:
+    """What the C scanner reads off its context: json.loads' own defaults."""
+
+    strict = True
+    object_hook = None
+    object_pairs_hook = None
+    parse_float = float
+    parse_int = int
+    parse_constant = float
+
+
+def loads(text: str) -> object:
+    """``json.loads(text)`` through the C scanner json itself uses.
+
+    Importing json opens a dozen files (json.decoder brings in re, enum and
+    collections). Anything the scanner refuses, or an interpreter without
+    it, goes to json, whose answer or error is the one that counts."""
+    try:
+        from _json import make_scanner
+
+        body = text.strip(" \t\n\r")
+        value, end = make_scanner(_ScanOptions)(body, 0)  # ty: ignore[invalid-argument-type]  # reason: typeshed names the scanner itself; it reads the options off any object
+        if end == len(body):
+            return value
+    except (ImportError, AttributeError, TypeError, ValueError, StopIteration):
+        pass  # json decides, just below
+    import json
+
+    return json.loads(text)
+
+
+def _dumps(payload: dict[str, object]) -> str:
+    """``json.dumps(payload)`` for a record: strings, finite floats and None.
+    Any other value goes to json."""
+    try:
+        from _json import encode_basestring_ascii as quote
+    except ImportError:
+        quote = None
+    parts: list[str] = []
+    for key, value in payload.items():
+        if quote is not None and isinstance(value, str):
+            text = quote(value)
+        elif quote is not None and value is None:
+            text = "null"
+        elif quote is not None and type(value) is float and value - value == 0:
+            text = repr(value)
+        else:
+            import json
+
+            return json.dumps(payload)
+        parts.append(f"{quote(key)}: {text}")
+    return "{" + ", ".join(parts) + "}"
+
+
+# A reader (or another writer) holding a record on Windows makes os.replace
+# fail with PermissionError for as long as it holds it. Bounded at ~0.5 s.
+_REPLACE_RETRIES = 20
+_REPLACE_SLEEP_S = 0.025
+
+
+def _write_record(path: "str | Path", payload: dict[str, object]) -> None:
+    target = os.fspath(path)
+    # The process id keeps two sessions in one folder off each other's temp
+    # file: with a shared name one of them renamed it away under the other,
+    # whose update was then lost.
+    tmp = f"{target.removesuffix('.json')}.{os.getpid()}.tmp"
+    data = _dumps(payload).encode("utf-8")
+    try:
+        out = open(tmp, "wb")  # noqa: SIM115  # reason: closed by the with below; opened apart so a missing folder is made only when it is missing
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        out = open(tmp, "wb")  # noqa: SIM115  # reason: as above
+    with out:
+        out.write(data)
     # Write-then-rename so a concurrent reader never sees a half-written file.
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(_REPLACE_RETRIES + 1):
+        try:
+            os.replace(tmp, target)
+        except PermissionError:
+            if attempt == _REPLACE_RETRIES:
+                _remove(tmp)
+                raise
+            time.sleep(_REPLACE_SLEEP_S)
+        else:
+            return
+
+
+def _remove(path: str) -> None:
+    """Delete ``path``; one that is gone or held stays as it is."""
+    try:  # noqa: SIM105  # reason: contextlib is a file the hook would have to open
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def write_state(
@@ -127,18 +259,16 @@ def write_state(
     # (``AttentionEngine.poll``): whichever way a read interleaves with this
     # write, it never sees a folder record newer than the session's own.
     if session:
-        _write_record(_session_path(session), {**payload, "session": session})
-    _write_record(_path_for(cwd), payload)
+        _write_record(_session_file(session), {**payload, "session": session})
+    _write_record(_file_for(cwd), payload)
 
 
 def clear_state(cwd: str, session: str | None = None) -> None:
     if not cwd:
         return
-    with contextlib.suppress(OSError):
-        _path_for(cwd).unlink()
+    _remove(_file_for(cwd))
     if session:
-        with contextlib.suppress(OSError):
-            _session_path(session).unlink()
+        _remove(_session_file(session))
 
 
 def sweep_stale(ttl: float = STATE_TTL_S, now: float | None = None) -> int:
@@ -149,10 +279,21 @@ def sweep_stale(ttl: float = STATE_TTL_S, now: float | None = None) -> int:
     are left in place (``all_states`` surfaces them separately), and a delete
     that loses a race with a fresh write is ignored. ``now`` is injectable so
     tests exercise retention with no real clock."""
+    import contextlib
+    import json
+    from pathlib import Path
+
+    root = Path(_store_dir())
     ref = time.time() if now is None else now
     removed = 0
+    # Temp files of hooks killed mid-write (never records, so not counted).
+    for folder in (root, session_dir()):
+        with contextlib.suppress(OSError):
+            for leftover in folder.glob("*.tmp"):
+                if (ref - leftover.stat().st_mtime) > ttl:
+                    _remove(str(leftover))
     try:
-        paths = sorted(STATE_DIR.glob("*.json"))
+        paths = sorted(root.glob("*.json"))
     except OSError:
         return 0
     with contextlib.suppress(OSError):
@@ -169,7 +310,7 @@ def sweep_stale(ttl: float = STATE_TTL_S, now: float | None = None) -> int:
         if (ref - ts_num) <= ttl:
             continue
         cwd = d.get("cwd")
-        if isinstance(cwd, str) and cwd and p.parent == STATE_DIR:
+        if isinstance(cwd, str) and cwd and p.parent == root:
             clear_state(cwd)  # the store's own reclaimer — now with a prod caller
         else:
             with contextlib.suppress(OSError):
@@ -206,23 +347,38 @@ def read_record(
     with ``json.loads``' RecursionError as the backstop). Unknown is not absent: a
     caller that acts on a record (the idle reaper) must refuse on it."""
     if session:
-        found = _read_path(_session_path(session))
+        found = _read_path(_session_file(session))
         if found != (None, False):
             return found
-    return _read_path(_path_for(cwd))
+    return _read_path(_file_for(cwd))
 
 
-def _read_path(p: Path) -> tuple[dict[str, object] | None, bool]:
+def _too_deep(text: str) -> bool:
+    """``json_depth.nests_too_deep``, whose pattern needs re, asked only of a
+    text with enough brackets to nest that far: no record magent writes."""
+    if text.count("{") + text.count("[") <= _MAX_CHEAP_BRACKETS:
+        return False
+    from magent.json_depth import nests_too_deep
+
+    return nests_too_deep(text)
+
+
+# json_depth.MAX_JSON_DEPTH, repeated so that reading it opens no file.
+_MAX_CHEAP_BRACKETS = 64
+
+
+def _read_path(p: str) -> tuple[dict[str, object] | None, bool]:
     try:
-        text = p.read_text(encoding="utf-8")
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read()
     except FileNotFoundError:
         return None, False
     except (OSError, ValueError):  # ValueError: not UTF-8
         return None, True
-    if nests_too_deep(text):  # refused before json parses it, as read_store does
+    if _too_deep(text):  # refused before json parses it, as read_store does
         return None, True
     try:
-        d = json.loads(text)
+        d = loads(text)
     except (ValueError, RecursionError):
         return None, True
     if not isinstance(d, dict):
@@ -251,7 +407,7 @@ def norm_cwd(path: str) -> str:
     return _norm(path)
 
 
-def _warn_bad_record(path: Path, why: str) -> None:
+def _warn_bad_record(path: "Path", why: str) -> None:
     """Log ONE warning per offending state file per process (P6-09). Records
     arrive from hook subprocesses (state_hook.py today, possibly external
     writers tomorrow); if a writer regresses to malformed JSON or a changed
@@ -274,7 +430,7 @@ def _warn_bad_record(path: Path, why: str) -> None:
     )
 
 
-def read_store(root: Path, *, strict: bool = False) -> list[dict[str, object]]:
+def read_store(root: "Path", *, strict: bool = False) -> list[dict[str, object]]:
     """Every readable record in the store at ``root`` -- this PC's, or a node
     session's mirror under ``~/.magent/nodes``. Corrupt, non-object and
     too deeply nested (``json_depth.MAX_JSON_DEPTH``) files are skipped and named
@@ -293,6 +449,10 @@ def read_store(root: Path, *, strict: bool = False) -> list[dict[str, object]]:
     mirror not pulled yet is empty, not broken) and a torn or unparseable
     FILE is still skipped (a partial pull is normal). The probe is needed
     because ``Path.glob`` swallows these errors itself: a file globs to []."""
+    import json
+
+    from magent.json_depth import TOO_DEEP, nests_too_deep
+
     records: list[dict[str, object]] = []
     try:
         if strict:
@@ -341,7 +501,9 @@ def all_states() -> list[dict[str, object]]:
     Reading also opportunistically ages out long-dead records (P6-04, see
     ``maybe_sweep_stale``)."""
     maybe_sweep_stale()
-    return read_store(STATE_DIR)
+    from pathlib import Path
+
+    return read_store(Path(_store_dir()))
 
 
 def all_session_states() -> list[dict[str, object]]:

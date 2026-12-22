@@ -1,10 +1,9 @@
 """Package root. `__version__` is resolved lazily (PEP 562): importing
 `importlib.metadata` eagerly costs ~45ms of boot (it drags in email.message,
 zipfile and inspect) on every `magent` invocation, including the fast paths
-(`--help`, the interactive menu) that never render a version.
+(`--help`, the interactive menu) that never render a version. The state hook imports this package on every hook event, so
+there is no ``from __future__`` import here either: it is a file to open.
 """
-
-from __future__ import annotations
 
 __all__ = ["__version__"]
 

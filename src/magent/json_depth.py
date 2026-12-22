@@ -7,9 +7,10 @@ parse at 16 MB and unlimited -- so every reader of JSON magent did not write
 ships) asks ``nests_too_deep`` first and refuses in ``TOO_DEEP``'s words, the
 same on every interpreter and OS.
 
-A stdlib-only leaf that imports nothing from magent: agent_state, which the
-per-turn state hook imports, reads it at no cost, and nodes, node_sync and
-remote_mux share it without depending on one another for it.
+A stdlib-only leaf that imports nothing from magent: agent_state loads it only
+for a text with enough brackets to nest that far (the per-turn state hook never
+does), and nodes, node_sync and remote_mux share it without depending on one
+another for it.
 node_scripts/node_apply.py runs on the node, where nothing from magent is
 installed, and carries a copy pinned by tests/unit/test_node_apply.py.
 """
