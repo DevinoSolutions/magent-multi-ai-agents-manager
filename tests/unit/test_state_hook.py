@@ -539,6 +539,28 @@ class TestTrouble:
         assert state_hook.main(["--source", "claude"]) == 0
         assert _stored_state(cwd) == agent_state.DONE
 
+    def test_the_hook_process_skips_interpreter_shutdown(self, tmp_path):
+        # The deadline thread is still alive when the work is done. On Python
+        # 3.10, an interpreter shutting down around it can crash the process
+        # (0xC0000005 on Windows), so the hook must end without shutting down.
+        home = tmp_path / "home"
+        home.mkdir()
+        code = (
+            "import atexit; atexit.register(print, 'shut down', flush=True); "
+            "from magent import state_hook; state_hook.main()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            input=json.dumps(_claude_event("Stop")),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_hook_env(home),
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+        assert list((home / ".magent" / "state").glob("*.json"))
+
     def test_a_stuck_hook_gives_up_with_status_zero(self, tmp_path):
         home = tmp_path / "home"
         home.mkdir()

@@ -248,9 +248,21 @@ def _read_stdin() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if argv is None:
+    """Handle one event. Without ``argv`` this is the hook's own process, which
+    ends here with status 0 and never returns: the deadline thread is still
+    alive, and Python 3.10 can crash (0xC0000005 on Windows) when the
+    interpreter shuts down around a thread that is just starting. Every file is
+    closed by then, so there is nothing left for a shutdown to flush."""
+    if argv is not None:
+        return _handle(argv)
+    try:
         _arm_deadline(DEADLINE_S)
-    args = sys.argv[1:] if argv is None else argv
+        _handle(sys.argv[1:])
+    finally:
+        os._exit(0)
+
+
+def _handle(args: list[str]) -> int:
     source = "claude"
     if "--source" in args:
         i = args.index("--source")
@@ -275,6 +287,6 @@ def main(argv: list[str] | None = None) -> int:
 # The module form (`python -m magent.state_hook --source claude`) is a
 # supported wiring: it survives a pip rollback that deletes the console
 # script. Without this block it imports, writes nothing and exits 0. main()
-# always returns 0, so the status needs no SystemExit (MD001 keeps those in cli/).
+# ends the process itself, so no SystemExit is needed (MD001 keeps those in cli/).
 if __name__ == "__main__":
     main()
