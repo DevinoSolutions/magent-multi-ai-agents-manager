@@ -256,7 +256,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv is not None:
         return _handle(argv)
     try:
-        _arm_deadline(DEADLINE_S)
+        try:
+            _arm_deadline(DEADLINE_S)
+        except RuntimeError as exc:  # no thread to be had: record without a deadline
+            _log_failure(f"no deadline: {exc}")
         _handle(sys.argv[1:])
     finally:
         os._exit(0)

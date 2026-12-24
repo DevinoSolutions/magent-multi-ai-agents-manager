@@ -561,6 +561,28 @@ class TestTrouble:
         assert result.stdout == ""
         assert list((home / ".magent" / "state").glob("*.json"))
 
+    def test_no_thread_for_the_deadline_still_records(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        code = (
+            "import _thread\n"
+            "def _refuse(*_a): raise RuntimeError('cannot start new thread')\n"
+            "_thread.start_new_thread = _refuse\n"
+            "from magent import state_hook; state_hook.main()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            input=json.dumps(_claude_event("Stop")),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_hook_env(home),
+        )
+        assert result.returncode == 0, result.stderr
+        assert list((home / ".magent" / "state").glob("*.json"))
+        log = home / ".magent" / "logs" / "state-hook.log"
+        assert "cannot start new thread" in log.read_text(encoding="utf-8")
+
     def test_a_stuck_hook_gives_up_with_status_zero(self, tmp_path):
         home = tmp_path / "home"
         home.mkdir()
