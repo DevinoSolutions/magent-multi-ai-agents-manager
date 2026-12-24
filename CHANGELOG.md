@@ -5,7 +5,7 @@ All notable changes to magent are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.24.2] - 2026-12-24
 
 ### Added
 
@@ -2496,6 +2496,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.24.2]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.24.1...v3.24.2
 [3.24.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.24.0...v3.24.1
 [3.24.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.23.0...v3.24.0
 [3.23.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.22.3...v3.23.0

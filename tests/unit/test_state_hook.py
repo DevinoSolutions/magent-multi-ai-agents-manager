@@ -539,6 +539,50 @@ class TestTrouble:
         assert state_hook.main(["--source", "claude"]) == 0
         assert _stored_state(cwd) == agent_state.DONE
 
+    def test_the_hook_process_skips_interpreter_shutdown(self, tmp_path):
+        # The deadline thread is still alive when the work is done. On Python
+        # 3.10, an interpreter shutting down around it can crash the process
+        # (0xC0000005 on Windows), so the hook must end without shutting down.
+        home = tmp_path / "home"
+        home.mkdir()
+        code = (
+            "import atexit; atexit.register(print, 'shut down', flush=True); "
+            "from magent import state_hook; state_hook.main()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            input=json.dumps(_claude_event("Stop")),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_hook_env(home),
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+        assert list((home / ".magent" / "state").glob("*.json"))
+
+    def test_no_thread_for_the_deadline_still_records(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        code = (
+            "import _thread\n"
+            "def _refuse(*_a): raise RuntimeError('cannot start new thread')\n"
+            "_thread.start_new_thread = _refuse\n"
+            "from magent import state_hook; state_hook.main()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            input=json.dumps(_claude_event("Stop")),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_hook_env(home),
+        )
+        assert result.returncode == 0, result.stderr
+        assert list((home / ".magent" / "state").glob("*.json"))
+        log = home / ".magent" / "logs" / "state-hook.log"
+        assert "cannot start new thread" in log.read_text(encoding="utf-8")
+
     def test_a_stuck_hook_gives_up_with_status_zero(self, tmp_path):
         home = tmp_path / "home"
         home.mkdir()
