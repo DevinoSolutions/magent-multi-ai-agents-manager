@@ -36,6 +36,7 @@ from magent.config import (
     NodeConfig,
     ProjectConfig,
     Settings,
+    WindowConfig,
 )
 from magent.nodes import LocalGitState, NodeMapEntry
 from magent.remote_mux import BringUpResult, RemoteError
@@ -96,6 +97,11 @@ class NodeRig:
         monkeypatch.setattr(nodes, "NODE_MAP_PATH", tmp_path / "node-map.json")
         monkeypatch.setattr(remote_mux, "bring_up", self._bring_up)
         monkeypatch.setattr(remote_mux, "has_session", lambda node, sid: self.live)
+        # What the cap check sees (bring_up_node_project asks only a node that
+        # has a maxChats): None = the node could not be asked.
+        self.sessions: list[str] | None = []
+        self.listed: list[str] = []
+        monkeypatch.setattr(remote_mux, "list_sessions", self._list_sessions)
         monkeypatch.setattr(
             remote_mux,
             "decorate",
@@ -117,6 +123,10 @@ class NodeRig:
         # The bring-up's readiness read (node_onboard.ready_gate): every node
         # answers, holding its Claude token.
         monkeypatch.setattr(remote_mux, "sample", self._sample)
+
+    def _list_sessions(self, node):
+        self.listed.append(node.nick)
+        return self.sessions
 
     def _bring_up(self, node, recipe, *, allow_dirty=False, resume_id=None):
         self.recipes.append((node.nick, recipe))
@@ -393,11 +403,20 @@ class TestD7RefusesWhatTheNodeCouldNotReproduce:
         assert rig.decorated == [("api", "second")]
         assert rig.recipes == []
 
-    def test_a_project_with_no_repo_is_refused(self, rig, api, tmp_path):
+    def test_a_project_with_no_repo_comes_up_as_a_chat(self, rig, api, tmp_path):
+        # Nothing to clone: a chat, whose node folder is <root>/<folder name>.
         del rig.states[tmp_path / "api"]
         outcome = launch.bring_up_node_project(_config(api), api)
-        assert outcome.error is not None
-        assert "no git repository" in outcome.error
+        assert (outcome.ok, outcome.error) == (True, None)
+        ((nick, recipe),) = rig.recipes
+        assert (nick, recipe.repos, recipe.remote_root) == (
+            "second",
+            (),
+            "~/magent/api",
+        )
+        assert (recipe.sid, recipe.push_files) == ("api", ())
+        assert recipe.local_root == tmp_path / "api"
+        assert nodes.read_node_map()["api"].remote_root == "~/magent/api"
 
     def test_a_folder_missing_on_this_pc_is_refused(self, rig, tmp_path):
         gone = ProjectConfig(path=str(tmp_path / "gone"), node="second")
@@ -1133,7 +1152,7 @@ class TestTwoProjectsThatWouldShareANodeFolderAreRefusedFirst:
             ),
             (
                 lambda tmp: ProjectConfig(path=tmp.anchor, node="second", title="rt"),
-                "no git repository",
+                "a drive root cannot be a node project",
             ),
         ],
         ids=["missing-folder", "unplaced-auto", "drive-root"],
@@ -1760,7 +1779,9 @@ class TestEveryNodeFailureIsAnOutcomeButABugIsNot:
         monkeypatch.setattr(
             launch,
             "node_recipe",
-            lambda *a: dataclasses.replace(real(*a), warnings=("push: .env skipped",)),
+            lambda *a, **k: dataclasses.replace(
+                real(*a, **k), warnings=("push: .env skipped",)
+            ),
         )
         assert launch.bring_up_node_project(_config(api), api).warnings == (
             "push: .env skipped",
@@ -3811,3 +3832,237 @@ class TestTextWithNoUtf8FormReachesTheRowInOurWords:
             "decoration of 'api\\ud83d' on second not sent (UnicodeEncodeError): "
         )
         assert real_node.calls() == []
+
+
+def _uuid_window(uuid: str, *, form: str = "--resume {}") -> ProjectConfig:
+    return ProjectConfig(
+        path="/work/gone",
+        node="second",
+        windows=[WindowConfig(command=f"claude {form.format(uuid)}")],
+    )
+
+
+_UUID = "8F14E45F-CEEA-467A-9B36-0C4B0F8D2C11"
+
+
+class TestWindowResumeId:
+    def test_a_resume_flag_names_the_conversation_lowercased(self):
+        assert launch.window_resume_id(_uuid_window(_UUID)) == _UUID.lower()
+
+    def test_the_equals_form_names_it_too(self):
+        proj = _uuid_window(_UUID, form="--resume={}")
+        assert launch.window_resume_id(proj) == _UUID.lower()
+
+    def test_a_flag_among_other_arguments_is_found(self):
+        proj = ProjectConfig(
+            path="/w",
+            windows=[WindowConfig(command=f"claude --model opus --resume {_UUID} -v")],
+        )
+        assert launch.window_resume_id(proj) == _UUID.lower()
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            None,
+            "",
+            "claude --continue",
+            "claude --resume",
+            "claude --resume not-a-uuid",
+            f"claude --resume {_UUID}0",
+            f"claude --no--resume {_UUID}",
+        ],
+    )
+    def test_anything_else_names_none(self, command):
+        proj = ProjectConfig(path="/w", windows=[WindowConfig(command=command)])
+        assert launch.window_resume_id(proj) is None
+
+    def test_only_the_first_window_counts(self):
+        proj = ProjectConfig(
+            path="/w",
+            windows=[
+                WindowConfig(command="claude --continue"),
+                WindowConfig(command=f"claude --resume {_UUID}"),
+            ],
+        )
+        assert launch.window_resume_id(proj) is None
+
+    def test_a_project_with_no_windows_names_none(self):
+        assert launch.window_resume_id(ProjectConfig(path="/w")) is None
+        assert launch.window_resume_id(ProjectConfig(path="/w", windows=[])) is None
+
+
+class TestNodeCapRefusal:
+    @staticmethod
+    def _node(max_chats: int | None) -> nodes.Node:
+        return nodes.Node(
+            nick="second", host="h", user="demo", root="~/magent", max_chats=max_chats
+        )
+
+    def test_no_cap_never_refuses(self):
+        assert launch.node_cap_refusal(self._node(None), "api", ["a", "b", "c"]) is None
+
+    def test_under_the_cap_is_fine(self):
+        assert launch.node_cap_refusal(self._node(3), "api", ["a", "b"]) is None
+
+    def test_at_the_cap_refuses_naming_the_cap_and_the_way_out(self):
+        text = launch.node_cap_refusal(self._node(2), "api", ["a", "b"])
+        assert text is not None
+        assert "@second already runs 2 chat(s)" in text
+        assert "settings.nodes.second.maxChats = 2" in text
+        assert "magent move" in text
+
+    def test_over_the_cap_refuses_too(self):
+        assert launch.node_cap_refusal(self._node(1), "api", ["a", "b"]) is not None
+
+    def test_a_session_already_live_is_an_attach_not_a_new_chat(self):
+        assert launch.node_cap_refusal(self._node(2), "api", ["api", "b"]) is None
+
+    def test_a_node_that_could_not_be_asked_is_not_refused_here(self):
+        assert launch.node_cap_refusal(self._node(1), "api", None) is None
+
+    def test_a_cap_with_nothing_running_takes_a_chat(self):
+        assert launch.node_cap_refusal(self._node(1), "api", []) is None
+
+
+class TestNodeRecipeChatsAndAccounts:
+    @staticmethod
+    def _node(account: str | None = None) -> nodes.Node:
+        return nodes.Node(
+            nick="second", host="h", user="demo", root="~/magent", account=account
+        )
+
+    def test_a_project_account_beats_the_nodes(self, tmp_path):
+        folder = tmp_path / "api"
+        folder.mkdir()
+        proj = ProjectConfig(path=str(folder), node="second", node_account="7")
+        recipe = launch.node_recipe(
+            _config(proj), proj, self._node("2"), [_state(folder)]
+        )
+        assert recipe.account == "7"
+
+    def test_the_nodes_account_is_the_default(self, tmp_path):
+        folder = tmp_path / "api"
+        folder.mkdir()
+        proj = ProjectConfig(path=str(folder), node="second")
+        recipe = launch.node_recipe(
+            _config(proj), proj, self._node("2"), [_state(folder)]
+        )
+        assert recipe.account == "2"
+
+    def test_no_account_anywhere_is_none(self, tmp_path):
+        folder = tmp_path / "api"
+        folder.mkdir()
+        proj = ProjectConfig(path=str(folder), node="second")
+        recipe = launch.node_recipe(_config(proj), proj, self._node(), [_state(folder)])
+        assert recipe.account is None
+
+    def test_a_repo_makes_a_repo_recipe(self, tmp_path):
+        folder = tmp_path / "api"
+        folder.mkdir()
+        proj = ProjectConfig(path=str(folder), node="second")
+        recipe = launch.node_recipe(_config(proj), proj, self._node(), [_state(folder)])
+        assert [r.url for r in recipe.repos] == ["git@github.com:me/api.git"]
+
+    def test_no_repo_is_a_chat_that_ships_nothing_unless_told_to(self, tmp_path):
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        (folder / "a.md").write_text("x", encoding="utf-8")
+        proj = ProjectConfig(path=str(folder), node="second")
+        recipe = launch.node_recipe(_config(proj), proj, self._node(), [])
+        assert (recipe.repos, recipe.push_files) == ((), ())
+        assert recipe.remote_root == "~/magent/notes"
+        assert recipe.local_root == folder.resolve()
+        assert (recipe.tool, recipe.command) == ("claude", "claude --continue")
+
+    def test_chat_files_are_what_lands_in_its_node_folder(self, tmp_path):
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        note = folder / "a.md"
+        note.write_text("x", encoding="utf-8")
+        proj = ProjectConfig(path=str(folder), node="second")
+        recipe = launch.node_recipe(
+            _config(proj), proj, self._node(), [], chat_files=[note]
+        )
+        assert recipe.push_files == (note,)
+
+    def test_a_missing_folder_is_refused_without_a_conversation(self, tmp_path):
+        proj = ProjectConfig(path=str(tmp_path / "gone"), node="second")
+        with pytest.raises(nodes.NodeConfigError, match="not found on this PC"):
+            launch.node_recipe(_config(proj), proj, self._node(), [])
+
+    def test_a_missing_folder_is_a_chat_when_its_window_names_a_conversation(
+        self, tmp_path
+    ):
+        proj = ProjectConfig(
+            path=str(tmp_path / "gone"),
+            node="second",
+            windows=[WindowConfig(command=f"claude --resume {_UUID}")],
+        )
+        recipe = launch.node_recipe(_config(proj), proj, self._node(), [])
+        assert (recipe.repos, recipe.local_root) == ((), None)
+        assert recipe.remote_root == "~/magent/gone"
+
+    def test_a_missing_folder_with_a_repo_state_is_still_refused(self, tmp_path):
+        proj = ProjectConfig(
+            path=str(tmp_path / "gone"),
+            node="second",
+            windows=[WindowConfig(command=f"claude --resume {_UUID}")],
+        )
+        with pytest.raises(nodes.NodeConfigError, match="not found on this PC"):
+            launch.node_recipe(
+                _config(proj), proj, self._node(), [_state(tmp_path / "gone")]
+            )
+
+
+class TestTheNodeCapAtBringUp:
+    @staticmethod
+    def _capped(api: ProjectConfig, max_chats: int | None) -> MagentConfig:
+        base = _config(api)
+        pool_ = dict(base.settings.nodes)
+        pool_["second"] = dataclasses.replace(pool_["second"], max_chats=max_chats)
+        return dataclasses.replace(
+            base, settings=dataclasses.replace(base.settings, nodes=pool_)
+        )
+
+    def test_a_full_node_refuses_without_starting_anything(self, rig, api):
+        rig.sessions = ["a", "b"]
+        outcome = launch.bring_up_node_project(self._capped(api, 2), api)
+        assert outcome.ok is False
+        assert outcome.error is not None
+        assert "@second already runs 2 chat(s)" in outcome.error
+        assert rig.recipes == []  # remote_mux.bring_up never called
+        assert nodes.read_node_map() == {}
+        assert rig.windows == []
+
+    def test_a_node_with_room_brings_it_up(self, rig, api):
+        rig.sessions = ["a"]
+        assert launch.bring_up_node_project(self._capped(api, 2), api).ok
+        assert rig.listed == ["second"]
+        assert [n for n, _ in rig.recipes] == ["second"]
+
+    def test_the_sid_already_running_is_not_a_new_chat(self, rig, api):
+        rig.sessions = ["api", "b"]
+        assert launch.bring_up_node_project(self._capped(api, 2), api).ok
+        assert [n for n, _ in rig.recipes] == ["second"]
+
+    def test_a_node_that_could_not_be_listed_is_left_to_the_bring_up(self, rig, api):
+        rig.sessions = None
+        assert launch.bring_up_node_project(self._capped(api, 1), api).ok
+
+    def test_a_node_with_no_cap_is_never_asked(self, rig, api):
+        assert launch.bring_up_node_project(_config(api), api).ok
+        assert rig.listed == []
+
+
+class TestAChatWhoseFolderIsNotOnThisPc:
+    def test_a_window_naming_a_conversation_brings_it_up(self, rig, tmp_path):
+        proj = ProjectConfig(
+            path=str(tmp_path / "gone"),
+            node="second",
+            windows=[WindowConfig(command=f"claude --resume {_UUID}")],
+        )
+        outcome = launch.bring_up_node_project(_config(proj), proj)
+        assert (outcome.ok, outcome.error) == (True, None)
+        ((_, recipe),) = rig.recipes
+        assert (recipe.repos, recipe.local_root) == ((), None)
+        assert recipe.remote_root == "~/magent/gone"

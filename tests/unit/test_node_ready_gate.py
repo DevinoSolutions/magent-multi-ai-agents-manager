@@ -9,6 +9,7 @@ says what was skipped and the command that fixes it."""
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import time
 from typing import TYPE_CHECKING
@@ -83,6 +84,15 @@ def _enabled(cfg) -> list[str]:
     return [p.title or "" for p in cfg.projects if p.enabled]
 
 
+def _with_account(cfg, nick: str, account: str):
+    """``cfg`` with ``settings.nodes[nick].account`` set (an aswap account)."""
+    pool_ = dict(cfg.settings.nodes)
+    pool_[nick] = dataclasses.replace(pool_[nick], account=account)
+    return dataclasses.replace(
+        cfg, settings=dataclasses.replace(cfg.settings, nodes=pool_)
+    )
+
+
 class TestWithoutATerminal:
     def test_a_ready_node_changes_nothing_and_says_nothing(
         self, answers, capsys, no_setup
@@ -123,6 +133,45 @@ class TestWithoutATerminal:
         node_auth.write_token(TOKEN)
         cfg = pool("second", projects=[_pinned("api", "second")])
         assert node_onboard.ready_gate(cfg, cfg.projects) is cfg
+
+    def test_a_node_with_an_account_needs_no_claude_token(self, answers, capsys):
+        # Its chats start through `aswap run <account>`: the token file is not
+        # what signs them in, so a tokenless node is ready.
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        cfg = _with_account(
+            pool("second", projects=[_pinned("api", "second")]), "second", "2"
+        )
+        assert node_onboard.node_readiness(cfg, ["second"]) == {"second": None}
+        assert node_onboard.ready_gate(cfg, cfg.projects) is cfg
+        assert capsys.readouterr().out == ""
+
+    def test_a_node_without_an_account_is_still_no_token(self, answers):
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        cfg = pool("second", projects=[_pinned("api", "second")])
+        assert node_onboard.node_readiness(cfg, ["second"]) == {
+            "second": node_onboard.NO_TOKEN
+        }
+
+    def test_a_project_with_its_own_account_is_not_skipped_for_no_token(
+        self, answers, capsys
+    ):
+        # Only that project: a sibling on the same tokenless node is skipped.
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        own = dataclasses.replace(_pinned("api", "second"), node_account="2")
+        cfg = pool("second", projects=[own, _pinned("web", "second")])
+        gated = node_onboard.ready_gate(cfg, cfg.projects)
+        assert _enabled(gated) == ["api"]
+        out = capsys.readouterr().out
+        assert "web" in out
+        assert "api: skipped" not in out
+
+    def test_a_project_account_does_not_cover_an_unanswering_node(self, answers):
+        own = dataclasses.replace(_pinned("api", "second"), node_account="2")
+        cfg = pool("second", projects=[own])
+        assert _enabled(node_onboard.ready_gate(cfg, cfg.projects)) == []
 
     def test_a_recent_window_is_read_without_a_live_reading(self, answers):
         _, asked = answers
@@ -345,3 +394,77 @@ class TestGo:
         assert result.exit_code == 0, result.output
         assert asked == []
         assert _enabled(seen[0]) == ["api", "web"]
+
+
+def _with_account(cfg, nick: str, account: str):
+    import dataclasses
+
+    nodes = dict(cfg.settings.nodes)
+    nodes[nick] = dataclasses.replace(nodes[nick], account=account)
+    return dataclasses.replace(
+        cfg, settings=dataclasses.replace(cfg.settings, nodes=nodes)
+    )
+
+
+class TestAnAccountIsNotATokenProblem:
+    """A node that starts its chats through `aswap run <account>` does not
+    need the Claude subscription token file, so its absence is not a reason to
+    skip the node's projects."""
+
+    def test_a_tokenless_node_is_no_token_without_an_account(self, answers):
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        cfg = pool("second")
+        assert node_onboard.node_readiness(cfg, ["second"]) == {
+            "second": node_onboard.NO_TOKEN
+        }
+
+    def test_a_tokenless_node_with_an_account_is_ready(self, answers):
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        cfg = _with_account(pool("second"), "second", "7")
+        assert node_onboard.node_readiness(cfg, ["second"]) == {"second": None}
+
+    def test_an_account_does_not_make_a_silent_node_ready(self, answers):
+        cfg = _with_account(pool("second"), "second", "7")
+        assert node_onboard.node_readiness(cfg, ["second"]) == {
+            "second": node_onboard.UNANSWERED
+        }
+
+    def test_the_gate_keeps_a_project_on_a_tokenless_node_with_an_account(
+        self, answers, capsys, no_setup
+    ):
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        cfg = _with_account(
+            pool("second", projects=[_pinned("api", "second")]), "second", "7"
+        )
+        assert node_onboard.ready_gate(cfg, cfg.projects) is cfg
+        assert capsys.readouterr().out == ""
+
+    def test_a_project_account_keeps_it_on_a_tokenless_node(
+        self, answers, capsys, no_setup
+    ):
+        replies, _ = answers
+        replies["second"] = _reading(ready=False)
+        mine = ProjectConfig(
+            path="/work/mine", title="mine", node="second", node_account="3"
+        )
+        other = _pinned("other", "second")
+        cfg = pool("second", projects=[mine, other])
+        gated = node_onboard.ready_gate(cfg, cfg.projects)
+        assert _enabled(gated) == ["mine"]
+        out = capsys.readouterr().out
+        assert "other: skipped" in out
+        assert "mine" not in out
+
+    def test_a_project_account_does_not_excuse_a_node_that_did_not_answer(
+        self, answers, capsys, no_setup
+    ):
+        mine = ProjectConfig(
+            path="/work/mine", title="mine", node="second", node_account="3"
+        )
+        cfg = pool("second", projects=[mine])
+        gated = node_onboard.ready_gate(cfg, cfg.projects)
+        assert _enabled(gated) == []
+        assert "magent node setup second" in capsys.readouterr().out

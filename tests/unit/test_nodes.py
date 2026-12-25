@@ -3208,3 +3208,230 @@ class TestSessionRows:
         assert [nodes.malformed_entry(e) for e in seen] == [
             "web" if damage == "malformed-entry" else None
         ]
+
+
+class TestNodeForNickCarriesAccountAndCap:
+    def test_the_account_and_cap_reach_the_node(self):
+        pool = _pool(
+            {
+                "second": NodeConfig(
+                    nick="second",
+                    host="box-second",
+                    user="demo",
+                    account="7",
+                    max_chats=3,
+                )
+            }
+        )
+        node = node_for_nick(pool, "second", local_user="whoever")
+        assert (node.account, node.max_chats) == ("7", 3)
+
+    def test_both_default_to_none(self):
+        node = node_for_nick(_pool(), "second", local_user="whoever")
+        assert (node.account, node.max_chats) == (None, None)
+
+    def test_resolve_carries_them_too(self):
+        pool = _pool(
+            {"second": NodeConfig(nick="second", host="h", user="u", max_chats=2)}
+        )
+        node = nodes.resolve(
+            pool, ProjectConfig(path="api", node="second"), local_user="whoever"
+        )
+        assert node.max_chats == 2
+
+    def test_a_recipe_has_no_account_until_one_is_set(self):
+        assert (
+            nodes.chat_recipe(
+                ProjectConfig(path="notes"), NODE, home=Path("h"), project_dir=None
+            ).account
+            is None
+        )
+
+
+def _tree(root: Path, files: dict[str, bytes]) -> None:
+    for rel, data in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def _rels(root: Path, paths) -> list[str]:
+    base = root.resolve()
+    return [p.relative_to(base).as_posix() for p in paths]
+
+
+class TestChatFolderFiles:
+    def test_it_lists_regular_files_sorted_under_the_resolved_folder(self, tmp_path):
+        _tree(tmp_path, {"b.txt": b"b", "a.md": b"a", "sub/c.txt": b"c"})
+        files, warnings = nodes.chat_folder_files(tmp_path)
+        assert _rels(tmp_path, files) == ["a.md", "b.txt", "sub/c.txt"]
+        assert all(p.is_absolute() for p in files)
+        assert warnings == ()
+
+    def test_skip_dirs_are_left_out_without_a_warning(self, tmp_path):
+        _tree(
+            tmp_path,
+            {
+                "keep.txt": b"k",
+                "node_modules/pkg/index.js": b"x",
+                ".git/config": b"x",
+                "deep/node_modules/y.js": b"x",
+                "deep/ok.txt": b"x",
+                "__pycache__/m.pyc": b"x",
+            },
+        )
+        files, warnings = nodes.chat_folder_files(tmp_path)
+        assert _rels(tmp_path, files) == ["deep/ok.txt", "keep.txt"]
+        assert warnings == ()
+
+    def test_a_file_symlink_is_not_followed(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("s")
+        folder = tmp_path / "chat"
+        folder.mkdir()
+        (folder / "real.txt").write_text("r")
+        try:
+            (folder / "link.txt").symlink_to(outside / "secret.txt")
+        except OSError:
+            pytest.skip("this account cannot create symlinks")
+        files, _ = nodes.chat_folder_files(folder)
+        assert _rels(folder, files) == ["real.txt"]
+
+    def test_a_directory_symlink_is_not_descended(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("s")
+        folder = tmp_path / "chat"
+        folder.mkdir()
+        (folder / "real.txt").write_text("r")
+        try:
+            (folder / "linked").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("this account cannot create symlinks")
+        files, warnings = nodes.chat_folder_files(folder)
+        assert _rels(folder, files) == ["real.txt"]
+        assert warnings == ("1 linked folder(s) (symlink or junction) not followed",)
+
+    def test_a_folder_link_is_not_descended(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("s")
+        folder = tmp_path / "chat"
+        folder.mkdir()
+        (folder / "real.txt").write_text("r")
+        _folder_link(folder / "linked", outside)
+        files, warnings = nodes.chat_folder_files(folder)
+        assert _rels(folder, files) == ["real.txt"]
+        assert warnings == ("1 linked folder(s) (symlink or junction) not followed",)
+
+    @pytest.mark.parametrize(
+        "name", ["server.pem", "KEY.PEM", "id.key", "x.cred", "sa.credentials.json"]
+    )
+    def test_a_credential_shaped_file_is_counted_not_copied(self, tmp_path, name):
+        _tree(tmp_path, {"ok.txt": b"o", name: b"s"})
+        files, warnings = nodes.chat_folder_files(tmp_path)
+        assert _rels(tmp_path, files) == ["ok.txt"]
+        assert warnings == ("1 credential file(s) (.cred, .key, .pem) not copied",)
+
+    def test_an_over_size_file_is_counted_not_copied(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(nodes, "CHAT_FILE_MAX_BYTES", 10)
+        _tree(
+            tmp_path,
+            {"small.txt": b"x" * 10, "big1.bin": b"x" * 11, "big2.bin": b"x" * 99},
+        )
+        files, warnings = nodes.chat_folder_files(tmp_path)
+        assert _rels(tmp_path, files) == ["small.txt"]
+        assert warnings == ("2 file(s) over 0 MB not copied",)
+
+    def test_the_total_cap_stops_further_files_and_counts_them(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(nodes, "CHAT_TOTAL_MAX_BYTES", 25)
+        _tree(tmp_path, dict.fromkeys(("a", "b", "c", "d"), b"x" * 10))
+        files, warnings = nodes.chat_folder_files(tmp_path)
+        assert _rels(tmp_path, files) == ["a", "b"]
+        assert warnings == ("2 file(s) past the 0 MB total not copied",)
+
+    def test_each_kind_is_one_counted_warning(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(nodes, "CHAT_FILE_MAX_BYTES", 5)
+        monkeypatch.setattr(nodes, "CHAT_TOTAL_MAX_BYTES", 8)
+        _tree(
+            tmp_path,
+            {
+                "a.txt": b"aaaa",
+                "b.txt": b"bbbb",
+                "c.txt": b"cccc",
+                "d.pem": b"p",
+                "huge.bin": b"x" * 50,
+            },
+        )
+        files, warnings = nodes.chat_folder_files(tmp_path)
+        assert _rels(tmp_path, files) == ["a.txt", "b.txt"]
+        assert len(warnings) == 3
+        assert [w.split()[0] for w in warnings] == ["1", "1", "1"]
+
+    def test_a_folder_that_cannot_be_walked_raises_oserror(self, tmp_path):
+        with pytest.raises(OSError):
+            nodes.chat_folder_files(tmp_path / "missing")
+
+    def test_an_empty_folder_is_no_files_and_no_warnings(self, tmp_path):
+        assert nodes.chat_folder_files(tmp_path) == ((), ())
+
+
+class TestChatRecipe:
+    def test_a_folder_lands_under_the_nodes_root_by_its_name(self, tmp_path):
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        keep = folder / "a.txt"
+        keep.write_text("a")
+        recipe = nodes.chat_recipe(
+            ProjectConfig(path=str(folder), node="second"),
+            NODE,
+            home=tmp_path / "home",
+            project_dir=folder,
+            files=(keep,),
+        )
+        assert recipe.remote_root == "~/magent/notes"
+        assert recipe.repos == ()
+        assert recipe.push_files == (keep,)
+        assert recipe.local_root == folder.resolve()
+        assert (recipe.project, recipe.sid) == ("notes", "notes")
+        assert recipe.memory_dir is None
+
+    def test_a_plain_bring_up_pushes_no_files(self, tmp_path):
+        recipe = nodes.chat_recipe(
+            ProjectConfig(path=str(tmp_path), node="second"),
+            NODE,
+            home=tmp_path / "home",
+            project_dir=tmp_path,
+        )
+        assert recipe.push_files == ()
+
+    def test_the_folders_memory_is_found_under_home(self, tmp_path):
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        home = tmp_path / "home"
+        memory = (
+            home / ".claude" / "projects" / nodes.encoded_project_dir(str(folder))
+        ) / "memory"
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- x\n")
+        recipe = nodes.chat_recipe(
+            ProjectConfig(path=str(folder), node="second"),
+            NODE,
+            home=home,
+            project_dir=folder,
+        )
+        assert recipe.memory_dir == memory
+
+    def test_no_folder_names_the_root_after_the_session(self, tmp_path):
+        proj = ProjectConfig(path="", title="Sendly v2.0", node="second")
+        recipe = nodes.chat_recipe(proj, NODE, home=tmp_path, project_dir=None)
+        assert recipe.sid == psmux.session_name("Sendly v2.0") == "Sendly-v2-0"
+        assert recipe.project == "Sendly v2.0"
+        assert recipe.remote_root == "~/magent/Sendly-v2-0"
+        assert recipe.local_root is None
+        assert recipe.memory_dir is None
+        assert recipe.repos == ()
+        assert recipe.push_files == ()

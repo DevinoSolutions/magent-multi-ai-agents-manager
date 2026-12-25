@@ -4656,3 +4656,321 @@ class TestANodeSessionStartsOnTheSubscription:
             tmp_path, CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-DECOY-inherited"
         )
         assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+
+
+class TestAnAccountCommand:
+    @pytest.mark.parametrize(
+        ("cmd", "account", "want"),
+        [
+            (
+                "claude --continue",
+                "7",
+                "aswap run 7 --share-history -- --continue",
+            ),
+            ("claude", "7", "aswap run 7 --share-history --"),
+            (
+                "claude --resume abc",
+                "a.b+c@example.com",
+                "aswap run a.b+c@example.com --share-history -- --resume abc",
+            ),
+            (
+                "claude  --model  opus",
+                "Acct_1",
+                "aswap run Acct_1 --share-history -- --model  opus",
+            ),
+        ],
+    )
+    def test_claude_becomes_aswap_run(self, cmd, account, want):
+        assert remote_mux.account_command(cmd, account) == want
+
+    @pytest.mark.parametrize("cmd", ["codex", "gemini --yolo", "claude-code", "", " "])
+    def test_a_command_that_is_not_claude_is_refused(self, cmd):
+        with pytest.raises(NodeConfigError, match="Claude Code only"):
+            remote_mux.account_command(cmd, "7")
+
+    @pytest.mark.parametrize("account", ["-x", "a b", "", "x;rm", "$(id)", "a'b"])
+    def test_a_bad_account_is_refused_before_it_reaches_a_shell(self, account):
+        with pytest.raises(NodeConfigError, match="not an aswap account"):
+            remote_mux.account_command("claude", account)
+
+
+class TestAnAccountSessionStart:
+    def test_the_account_prelude_reads_no_token_file(self):
+        prelude = remote_mux.ACCOUNT_AUTH_PRELUDE
+        assert "claude-oauth-token" not in prelude
+        assert ".magent" not in prelude
+        assert "export" not in prelude
+        for var in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ):
+            assert var in prelude
+        assert "\n" not in prelude
+
+    def test_an_account_runs_through_aswap_after_its_own_prelude(self):
+        argv = remote_mux._login_argv("claude --continue", "7")
+        assert argv == [
+            "bash",
+            "-lc",
+            remote_mux.ACCOUNT_AUTH_PRELUDE
+            + "exec aswap run 7 --share-history -- --continue",
+        ]
+        assert "claude-oauth-token" not in argv[2]
+
+    def test_no_account_is_byte_identical_to_before(self):
+        want = [
+            "bash",
+            "-lc",
+            remote_mux.SESSION_AUTH_PRELUDE + "exec claude --continue",
+        ]
+        assert remote_mux._login_argv("claude --continue") == want
+        assert remote_mux._login_argv("claude --continue", None) == want
+        assert remote_mux._login_argv("claude --continue", "") == want
+
+    def test_no_command_is_empty_even_with_an_account(self):
+        assert remote_mux._login_argv("", "7") == []
+
+    def test_the_start_commands_both_run_as_the_account(self, tmp_path):
+        recipe = _recipe(tmp_path, account="7")
+        main, fresh = remote_mux._start_argvs(recipe, None)
+        prelude = remote_mux.ACCOUNT_AUTH_PRELUDE
+        assert main[2] == f"{prelude}exec aswap run 7 --share-history -- --continue"
+        assert fresh[2] == f"{prelude}exec aswap run 7 --share-history --"
+
+    def test_a_resume_id_runs_as_the_account_with_no_fresh_form(self, tmp_path):
+        recipe = _recipe(tmp_path, account="7")
+        main, fresh = remote_mux._start_argvs(recipe, "abc")
+        resume = build_resume_command("claude", "claude --continue", "abc")
+        assert main[2] == (
+            f"{remote_mux.ACCOUNT_AUTH_PRELUDE}exec "
+            + remote_mux.account_command(resume, "7")
+        )
+        assert fresh == []
+
+    def test_a_recipe_without_an_account_starts_as_before(self, tmp_path):
+        recipe = _recipe(tmp_path)
+        main, fresh = remote_mux._start_argvs(recipe, None)
+        assert main == remote_mux._login_argv("claude --continue")
+        assert fresh == remote_mux._login_argv("claude")
+
+    def test_a_non_claude_tool_with_an_account_is_refused(self, tmp_path):
+        recipe = _recipe(tmp_path, account="7", command="codex", fresh_command=None)
+        with pytest.raises(NodeConfigError, match="Claude Code only"):
+            remote_mux._start_argvs(recipe, None)
+
+
+class TestSendKeys:
+    def test_the_keys_go_to_the_exact_session_in_one_call(self, fake_ssh):
+        assert remote_mux.send_keys(NODE, "api", ["Enter"]) is True
+        (call,) = fake_ssh.calls()
+        assert call.argv[-1] == _wrapped(
+            ["tmux", "-L", "magent", "send-keys", "-t", "=api:", "Enter"]
+        )
+
+    def test_several_keys_keep_their_order(self, fake_ssh):
+        assert remote_mux.send_keys(NODE, "api", ["Escape", "Up", "Enter"]) is True
+        (call,) = fake_ssh.calls()
+        assert call.argv[-1].endswith("=api: Escape Up Enter'")
+
+    @pytest.mark.parametrize("key", ["ls", "Enter; rm", "enter", "-l", "M-x", ""])
+    def test_a_key_outside_the_set_is_refused_and_never_sent(self, fake_ssh, key):
+        with pytest.raises(ValueError, match="not tmux key names"):
+            remote_mux.send_keys(NODE, "api", ["Enter", key])
+        assert fake_ssh.calls() == []
+
+    def test_no_keys_is_refused(self, fake_ssh):
+        with pytest.raises(ValueError, match="none given"):
+            remote_mux.send_keys(NODE, "api", [])
+        assert fake_ssh.calls() == []
+
+    @pytest.mark.parametrize("rc", [1, 255, 127])
+    def test_a_failed_send_is_false(self, fake_ssh, rc):
+        fake_ssh.set_reply("send-keys", rc=rc)
+        assert remote_mux.send_keys(NODE, "api", ["Enter"]) is False
+
+    def test_a_hung_node_is_false(self, fake_ssh, monkeypatch):
+        fake_ssh.set_mode("timeout")
+        monkeypatch.setattr(remote_mux, "SEND_TIMEOUT_S", 1.0)
+        assert remote_mux.send_keys(NODE, "api", ["Enter"]) is False
+
+    def test_no_ssh_client_is_false(self):
+        assert remote_mux.send_keys(NODE, "api", ["Enter"]) is False
+
+
+class TestSendText:
+    def test_the_text_is_literal_after_a_double_dash(self, fake_ssh):
+        assert remote_mux.send_text(NODE, "api", "hello world") is True
+        (call,) = fake_ssh.calls()
+        assert call.argv[-1] == _wrapped(
+            [
+                "tmux",
+                "-L",
+                "magent",
+                "send-keys",
+                "-l",
+                "-t",
+                "=api:",
+                "--",
+                "hello world",
+            ]
+        )
+
+    def test_a_leading_dash_and_shell_syntax_stay_text(self, fake_ssh):
+        text = "-rf $(id); `x` 'q' \"d\""
+        assert remote_mux.send_text(NODE, "api", text) is True
+        (call,) = fake_ssh.calls()
+        assert call.argv[-1] == _wrapped(
+            ["tmux", "-L", "magent", "send-keys", "-l", "-t", "=api:", "--", text]
+        )
+
+    def test_it_never_presses_enter(self, fake_ssh):
+        remote_mux.send_text(NODE, "api", "hi")
+        (call,) = fake_ssh.calls()
+        assert "Enter" not in call.argv[-1]
+
+    @pytest.mark.parametrize("rc", [1, 255, 127])
+    def test_a_failed_send_is_false(self, fake_ssh, rc):
+        fake_ssh.set_reply("send-keys", rc=rc)
+        assert remote_mux.send_text(NODE, "api", "hi") is False
+
+    def test_a_hung_node_is_false(self, fake_ssh, monkeypatch):
+        fake_ssh.set_mode("timeout")
+        monkeypatch.setattr(remote_mux, "SEND_TIMEOUT_S", 1.0)
+        assert remote_mux.send_text(NODE, "api", "hi") is False
+
+    def test_no_ssh_client_is_false(self):
+        assert remote_mux.send_text(NODE, "api", "hi") is False
+
+    @pytest.mark.parametrize("text", ["", "a\0b"])
+    def test_nothing_to_type_or_a_nul_is_refused(self, fake_ssh, text):
+        with pytest.raises(ValueError, match="nothing to type"):
+            remote_mux.send_text(NODE, "api", text)
+        assert fake_ssh.calls() == []
+
+
+class TestAccountCheck:
+    def test_the_probe_runs_what_a_session_runs_with_version(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="2.1.358 (Claude Code)\n")
+        remote_mux.account_check(NODE, "7")
+        (call,) = fake_ssh.calls()
+        line = call.argv[-1]
+        assert "aswap run 7 --share-history -- --version" in line
+        assert "command -v aswap" in line
+        assert "login" not in line  # it never signs in
+
+    def test_a_good_account_is_ready(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="2.1.358 (Claude Code)\n")
+        check = remote_mux.account_check(NODE, "7")
+        assert check == remote_mux.AccountCheck(
+            "7", "ready", detail="2.1.358 (Claude Code)"
+        )
+        assert check.fix == ""
+
+    def test_the_version_may_follow_other_lines(self, fake_ssh):
+        fake_ssh.set_reply(
+            "share-history", stdout="switching to 7\n2.1.358 (Claude Code)\n"
+        )
+        assert remote_mux.account_check(NODE, "7").state == "ready"
+
+    def test_a_missing_aswap_is_no_aswap(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="MAGENT-NO-ASWAP\n")
+        check = remote_mux.account_check(NODE, "7")
+        assert check.state == "no-aswap"
+        assert check.fix == "ssh -t demo@box-second aswap login 7"
+        assert "demo@box-second" in check.detail
+
+    def test_aswap_saying_the_account_is_missing_is_no_account_though_it_exits_0(
+        self, fake_ssh
+    ):
+        fake_ssh.set_reply(
+            "share-history", stdout="Error: Account-99 does not exist\n", rc=0
+        )
+        check = remote_mux.account_check(NODE, "99")
+        assert check.state == "no-account"
+        assert check.fix == "ssh -t demo@box-second aswap login 99"
+        assert "99" in check.detail
+
+    def test_anything_else_is_unknown_and_names_the_login(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="segfault\n", rc=139)
+        check = remote_mux.account_check(NODE, "7")
+        assert check.state == "unknown"
+        assert check.fix == "ssh -t demo@box-second aswap login 7"
+        assert check.detail == "segfault"
+
+    def test_a_good_looking_line_with_a_failing_exit_is_not_ready(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="2.1.358 (Claude Code)\n", rc=1)
+        assert remote_mux.account_check(NODE, "7").state == "unknown"
+
+    def test_a_silent_node_is_unknown(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="")
+        assert remote_mux.account_check(NODE, "7").state == "unknown"
+
+    def test_the_detail_is_printable_and_bounded(self, fake_ssh):
+        fake_ssh.set_reply("share-history", stdout="x\x1b[31m" + "y" * 500 + "\n")
+        detail = remote_mux.account_check(NODE, "7").detail
+        assert len(detail) <= 200
+        assert "\x1b" not in detail
+
+    def test_an_unreachable_node_is_unknown(self):
+        check = remote_mux.account_check(NODE, "7")
+        assert (check.account, check.state) == ("7", "unknown")
+
+    def test_a_hung_node_is_unknown(self, fake_ssh, monkeypatch):
+        fake_ssh.set_mode("timeout")
+        monkeypatch.setattr(remote_mux, "ACCOUNT_CHECK_TIMEOUT_S", 1.0)
+        assert remote_mux.account_check(NODE, "7").state == "unknown"
+
+    def test_a_bad_account_is_refused_before_ssh(self, fake_ssh):
+        with pytest.raises(NodeConfigError, match="not an aswap account"):
+            remote_mux.account_check(NODE, "-x")
+        assert fake_ssh.calls() == []
+
+
+class TestPushRepo:
+    def test_it_pushes_head_with_upstream_in_the_given_folder(self, fake_ssh):
+        fake_ssh.set_reply(
+            "push -u origin HEAD",
+            stdout="branch 'main' set up to track 'origin/main'.\n",
+        )
+        pushed, said = remote_mux.push_repo(NODE, "~/magent/api")
+        assert (pushed, said) == (True, "branch 'main' set up to track 'origin/main'.")
+        (call,) = fake_ssh.calls()
+        assert 'git -C "$HOME"/magent/api push -u origin HEAD' in call.argv[-1]
+
+    def test_an_absolute_folder_is_quoted(self, fake_ssh):
+        remote_mux.push_repo(NODE, "/srv/my api")
+        (call,) = fake_ssh.calls()
+        _, _, line = shlex.split(shlex.split(call.argv[-1])[2])
+        assert "git -C '/srv/my api' push -u origin HEAD" in line
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            " ! [rejected]        main -> main (fetch first)\n",
+            "fatal: could not read from remote repository.\n",
+            "error: failed to push some refs to 'origin'\n",
+        ],
+    )
+    def test_a_refusal_in_gits_words_is_not_pushed(self, fake_ssh, reply):
+        # `| tail` makes the shell's exit 0, so git's words decide.
+        fake_ssh.set_reply("push -u origin HEAD", stdout=reply, rc=0)
+        pushed, said = remote_mux.push_repo(NODE, "~/magent/api")
+        assert pushed is False
+        assert said == reply.strip()
+
+    def test_a_non_zero_exit_is_not_pushed(self, fake_ssh):
+        fake_ssh.set_reply(
+            "push -u origin HEAD", stdout="Everything up-to-date\n", rc=1
+        )
+        assert remote_mux.push_repo(NODE, "~/magent/api")[0] is False
+
+    def test_an_unreachable_node_is_not_pushed_and_never_raises(self):
+        pushed, said = remote_mux.push_repo(NODE, "~/magent/api")
+        assert pushed is False
+        assert isinstance(said, str)
+
+    def test_a_hung_node_is_not_pushed(self, fake_ssh, monkeypatch):
+        fake_ssh.set_mode("timeout")
+        monkeypatch.setattr(remote_mux, "GIT_PUSH_TIMEOUT_S", 1.0)
+        assert remote_mux.push_repo(NODE, "~/magent/api")[0] is False

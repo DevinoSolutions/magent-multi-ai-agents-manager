@@ -465,3 +465,97 @@ class TestSetEnabled:
         with pytest.raises(projects.ProjectError) as err:
             projects.set_enabled(str(cfg), "ghost", True)
         assert err.value.code == "not_found"
+
+
+class TestSetNode:
+    @pytest.fixture
+    def nodecfg(self, tmp_path):
+        path = tmp_path / "magent.config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 4,
+                    "settings": {
+                        "nodes": {
+                            "second": {"host": "box-second", "user": "demo"},
+                            "third": {"host": "box-third", "user": "demo"},
+                        }
+                    },
+                    "projects": [
+                        {"path": "work/api", "group": "WORK"},
+                        {"path": "work/web", "title": "Site"},
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    @staticmethod
+    def _project(path, index=0):
+        return json.loads(path.read_text(encoding="utf-8"))["projects"][index]
+
+    def test_it_records_the_node(self, nodecfg):
+        projects.set_node(str(nodecfg), "api", "second")
+        assert self._project(nodecfg)["node"] == "second"
+        assert "nodeAccount" not in self._project(nodecfg)
+
+    def test_it_returns_the_project_and_leaves_the_others_alone(self, nodecfg):
+        shown = projects.set_node(str(nodecfg), "Site", "second")
+        assert (shown.name, shown.node) == ("Site", "second")
+        assert "node" not in self._project(nodecfg, 0)
+        assert self._project(nodecfg, 1)["node"] == "second"
+
+    def test_it_records_an_account_with_the_node(self, nodecfg):
+        projects.set_node(str(nodecfg), "api", "second", account="7")
+        entry = self._project(nodecfg)
+        assert (entry["node"], entry["nodeAccount"]) == ("second", "7")
+
+    def test_no_account_keeps_the_one_already_there(self, nodecfg):
+        projects.set_node(str(nodecfg), "api", "second", account="7")
+        projects.set_node(str(nodecfg), "api", "third")
+        entry = self._project(nodecfg)
+        assert (entry["node"], entry["nodeAccount"]) == ("third", "7")
+
+    def test_none_removes_the_node_and_its_account(self, nodecfg):
+        projects.set_node(str(nodecfg), "api", "second", account="7")
+        projects.set_node(str(nodecfg), "api", None)
+        entry = self._project(nodecfg)
+        assert "node" not in entry
+        assert "nodeAccount" not in entry
+        assert entry["group"] == "WORK"
+
+    def test_clearing_a_project_that_has_none_is_fine(self, nodecfg):
+        projects.set_node(str(nodecfg), "api", None)
+        assert self._project(nodecfg) == {"path": "work/api", "group": "WORK"}
+
+    def test_an_unknown_project_is_not_found_and_writes_nothing(self, nodecfg):
+        before = nodecfg.read_bytes()
+        with pytest.raises(projects.ProjectError) as info:
+            projects.set_node(str(nodecfg), "nope", "second")
+        assert info.value.code == "not_found"
+        assert nodecfg.read_bytes() == before
+
+    def test_an_unknown_nick_is_refused_and_writes_nothing(self, nodecfg):
+        before = nodecfg.read_bytes()
+        with pytest.raises(projects.ProjectError) as info:
+            projects.set_node(str(nodecfg), "api", "ghost")
+        assert info.value.code == "invalid_request"
+        assert nodecfg.read_bytes() == before
+
+    def test_a_bad_account_is_refused_and_writes_nothing(self, nodecfg):
+        before = nodecfg.read_bytes()
+        with pytest.raises(projects.ProjectError) as info:
+            projects.set_node(str(nodecfg), "api", "second", account="-x")
+        assert info.value.code == "invalid_request"
+        assert nodecfg.read_bytes() == before
+
+    def test_a_node_beside_needs_local_browser_is_refused(self, nodecfg):
+        data = json.loads(nodecfg.read_text(encoding="utf-8"))
+        data["projects"][0]["needsLocalBrowser"] = True
+        nodecfg.write_text(json.dumps(data), encoding="utf-8")
+        before = nodecfg.read_bytes()
+        with pytest.raises(projects.ProjectError):
+            projects.set_node(str(nodecfg), "api", "second")
+        assert nodecfg.read_bytes() == before

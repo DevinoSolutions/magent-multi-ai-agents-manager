@@ -2394,8 +2394,8 @@ class TestNodePlan:
 
 @pytest.fixture
 def one_repo(monkeypatch, api_dir):
-    """api_dir as the one repo D's git read finds: its recipe builder refuses
-    a project with none (a node clones the project from its origin)."""
+    """api_dir as the one repo D's git read finds (a project with none is a
+    chat: no repos in its recipe)."""
     state = LocalGitState(
         path=api_dir,
         url="git@github.com:demo/api.git",
@@ -2543,19 +2543,18 @@ class TestNodePush:
             if r.name == "magent.nodes"
         )
 
-    def test_push_of_a_project_with_no_repo_names_the_recipe_refusal(
+    def test_push_of_a_project_with_no_repo_is_a_chat_push(
         self, runner, tmp_config, api_dir, no_states, shipped
     ):
-        # D's recipe builder: a node clones the project, so a project with no
-        # repo has no recipe -- and nothing is dialed.
+        # A project with no repo is a chat (a recipe with no repos, nothing to
+        # clone), not a refusal: its push set goes through like any other.
         cfg = tmp_config(config_json(("second",), [_project(api_dir, "second")]))
 
         result = runner.invoke(cli.main, ["--config", cfg, "node", "push", "api"])
 
-        assert result.exit_code == 2
-        assert "cannot build api's recipe" in result.stderr
-        assert "has no git repo" in result.stderr
-        assert shipped == []
+        assert result.exit_code == 0, result.output
+        assert shipped == [("second", "api")]
+        assert "has no git repo" not in result.output
 
     def test_a_file_refused_on_this_pc_is_named_by_its_class(
         self, runner, tmp_config, api_dir, one_repo, monkeypatch

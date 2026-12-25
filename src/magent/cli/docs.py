@@ -83,6 +83,27 @@ _PROJECT_FIELD_DOCS: list[tuple[str, str, str, str]] = [
             "task, it loads but its cloud session is never created."
         ),
     ),
+    (
+        "nodeAccount",
+        "string",
+        "the node's `account`",
+        (
+            "The aswap account (a slot number or an email) this chat runs as on "
+            "its node, over the node's own `account`. magent never signs in: it "
+            "runs `aswap run <account>` there, and `magent node check` names the "
+            "`aswap login` to run when the account is not on the node."
+        ),
+    ),
+    (
+        "needsLocalBrowser",
+        "bool",
+        "`false`",
+        (
+            "This chat drives a browser on this PC, so it cannot run on a node. "
+            "`magent move` refuses it and a config that also sets `node` does "
+            "not load."
+        ),
+    ),
 ]
 
 
@@ -241,7 +262,11 @@ _SETTINGS_FIELD_DOCS: list[tuple[str, str, str, str]] = [
             "characters of `a-z`, `0-9` and `-` (it is drawn in the status bar); "
             "`auto` and `cloud` are not nicks: they are a project's `node` "
             "placements. `user` defaults to your local username at use time; "
-            "`root` is where project clones live on the node."
+            "`root` is where project clones live on the node. Optional: `account`, "
+            "the aswap account (slot number or email) every chat there runs as "
+            "(`aswap run <account>`; without it a session uses the node's Claude "
+            "subscription token), and `maxChats`, the most sessions magent starts "
+            "on that node."
         ),
     ),
     (
@@ -609,7 +634,9 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
             "bodies included -- because a lone Enter would submit the prompt early, "
             "one line at a time. `--wait-idle` holds until the agent is between "
             "turns and `--compact` runs `/compact` first, both bounded by "
-            "`--timeout` (180s). Exit 2 no such live session, 3 psmux error, 4 the "
+            "`--timeout` (180s). A session placed on a node is typed into over ssh, "
+            "in its tmux pane there, when the last pull saw it live (else exit 2). "
+            "Exit 2 no such live session, 3 psmux (or node) error, 4 the "
             "send went unconfirmed or the session never went idle. `--json` prints "
             "the `/api/v1` envelope `POST /sessions/<s>/send` answers, same exit codes."
         ),
@@ -661,8 +688,9 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
             "a menu) with option N, 1-9. The digit is pressed alone, without Enter, "
             "and only while the pane reads as a dialog, so a digit can never land "
             "in a half-typed prompt. Exit 2 when no dialog is showing, 4 when the "
-            "dialog is still up afterwards. `--json` prints the `/api/v1` envelope "
-            "`POST /sessions/<s>/choose` answers."
+            "dialog is still up afterwards. A session placed on a node is answered "
+            "over ssh, in its tmux pane there. `--json` prints the `/api/v1` "
+            "envelope `POST /sessions/<s>/choose` answers."
         ),
     ),
     (
@@ -670,7 +698,8 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
         (
             "Press Escape in a session: Claude Code's interrupt for a running turn. "
             "The same keystroke as the desktop app's stop button; nothing is typed. "
-            "`--json` prints the `/api/v1` envelope `POST /sessions/<s>/interrupt` "
+            "A session placed on a node is interrupted over ssh, in its tmux pane "
+            "there. `--json` prints the `/api/v1` envelope `POST /sessions/<s>/interrupt` "
             "answers."
         ),
     ),
@@ -685,14 +714,72 @@ _CLI_COMMAND_DOCS: list[tuple[str, str]] = [
         ),
     ),
     (
-        "magent node add <host> [--nick N] [--user U] [--key F]",
+        (
+            "magent node add <host> [--nick N] [--user U] [--key F] "
+            "[--account A] [--max-chats N] [--no-setup [--json]]"
+        ),
         (
             "THE way a machine joins the pool: writes `settings.nodes` (creating "
             "the config when there is none), then runs `node setup` inline and "
             "ends on one verdict. HOST may be an ssh-config alias; it is kept as "
             "written, and the real host it resolves to is shown. The nick comes "
             "from the host (`gpu-server` -> `server`) unless given. A failed "
-            "step leaves the node in the pool: rerun `magent node setup <nick>`."
+            "step leaves the node in the pool: rerun `magent node setup <nick>`. "
+            "`--no-setup` only records the node (no root login, no installs, no "
+            "questions) and names `magent node check <nick>` as the next step; "
+            "`--account` and `--max-chats` set the node's aswap account and its "
+            "chat cap."
+        ),
+    ),
+    (
+        "magent node list [--json]",
+        (
+            "Every node with its ssh target, account, the chats running there "
+            "against its cap, and its load and free memory right now (one ssh "
+            "call per node)."
+        ),
+    ),
+    (
+        "magent node check [<nick>] [--json]",
+        (
+            "Can a node take a chat: `node doctor`'s rows, then the aswap "
+            "account (can `aswap run <account>` start claude there), load, "
+            "memory and the chat cap. Read-only. Every failing row names the "
+            "command that fixes it (`next`). Exit 1 when a row failed."
+        ),
+    ),
+    (
+        "magent node account <nick> [<account> | --clear] [--restart] [--json]",
+        (
+            "Print or set the aswap account every chat on a node runs as. "
+            "magent never signs in: it checks the node can start that account, "
+            "and when it cannot it prints the `aswap login` command and writes "
+            "nothing. `--restart` restarts the chats running there so each "
+            "resumes as the new account."
+        ),
+    ),
+    (
+        (
+            "magent move <chat> --to <nick> [--account A] [--allow-dirty] [--force] "
+            "[--dry-run] [--no-window] [--json]"
+        ),
+        (
+            "Move a chat from this PC to a node with its history: stop it here, "
+            "copy the conversation and resume it there by id, answer the "
+            "start-up dialogs, tell the chat it moved, and write `node` to the "
+            "config. Refused with nothing changed (exit 2) for "
+            "`needsLocalBrowser`, a node at `maxChats`, a busy node or a chat "
+            "mid-turn (unless `--force`), or an account the node cannot start."
+        ),
+    ),
+    (
+        "magent move <chat> --to local [--push] [--start] [--force] [--json]",
+        (
+            "Bring a chat home: one last pull, every working tree left on the "
+            "node listed with what is uncommitted or not pushed (`--push` "
+            "pushes), the session stopped, the conversation installed where "
+            "Claude Code reads it here, and `node` removed. `--start` starts "
+            "it here after."
         ),
     ),
     (

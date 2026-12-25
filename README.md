@@ -273,17 +273,55 @@ magent up                                   # bring it up there
 
 A node that is not ready when you run `magent up` or `magent --go` (never set up, not answering, or without a Claude token while this PC has none to give it) is set up inline at a terminal. You get one question, `Set up @<nick> now? [Y/n]`, and the bring-up goes on. Without a terminal (a daemon, the `up` that `magent attach` runs on a host, a script), nothing is asked or minted. That project is skipped for this run, in one line that names the command that fixes it.
 
+### Set up a node (steps an agent can follow)
+
+This path needs no root login and asks no questions. It suits a machine whose user already has `tmux`, `git`, `claude` and [aswap](https://pypi.org/project/claude-swap/) on PATH. Every command takes `--json` and, when it fails, names the next command to run (`error.details.next` in JSON, a `next:` line on a terminal).
+
+```bash
+magent node add build-box --user alice --no-setup --account 7 --max-chats 6 --json
+magent node check second --json      # ssh, tmux, claude, git, the account, load, memory, room
+magent move my-chat --to second --dry-run --json
+magent move my-chat --to second --json
+```
+
+1. `node add --no-setup` only writes `settings.nodes`; nothing runs on the machine. It prints the nick it chose and `magent node check <nick>` as the next step.
+2. `node check` is read-only. Fix each failing row with the command in its `next`, then run it again until it exits 0. `magent node list --json` gives every node's live chats, cap, load and free memory in one call.
+3. **magent never signs in.** `--account` is an account `aswap list` shows on the node (a number or an email); magent starts chats there with `aswap run <account> --share-history -- ...`. When aswap or the account is missing, the row says so and `next` is the exact command for a person to run, for example `ssh -t alice@build-box aswap login 7`. `--share-history` keeps one conversation store on the node (`~/.claude/projects`), so changing the account later keeps the history.
+4. `magent node account <nick> <account> [--restart]` changes the account for a node. It checks the node can start that account before it writes; `--restart` restarts every chat running there so each resumes as the new account. A project's own `"nodeAccount"` wins over the node's.
+
+A node with no `account` keeps working as before: its chats sign in with the Claude subscription token `magent node setup` ships.
+
+### Move a chat to a node and back
+
+```bash
+magent move my-chat --to second      # stop it here, copy its conversation, resume it there
+magent peek my-chat                  # read its screen from this PC
+magent send my-chat "status?"        # type into it from this PC
+magent move my-chat --to local       # bring it home with the turns it made there
+```
+
+`move --to <nick>` does, in order: checks (below), stops the local session, copies the conversation and resumes it on the node by id, answers the start-up dialogs nobody is at the node to answer (trust this folder, auto mode, a missing MCP server, resume from summary), tells the chat in one message that it moved (new folder, new machine, background agents and timers gone, no browser), opens its window here, and writes `"node"` to the config. If the chat exits on the node right after starting, the move fails, the config is unchanged and the chat still runs here.
+
+- A git project travels as a clone of its pushed branch, as with `magent up` (`--allow-dirty` lets uncommitted work stay behind).
+- A folder with no git repo is copied as files (no `node_modules`, `.venv`, `.git`, key or credential files; 16 MB per file, 40 MB in total, with each skipped group counted in the output).
+- A chat known only by its conversation (a window command with `--resume <id>`, a folder that is not on this PC) moves as the conversation alone and gets an empty folder on the node.
+- It refuses, with nothing changed (exit 2): a project with `"needsLocalBrowser": true` (a node has no browser); a node already running `maxChats` chats; a node over 2.0 load per core or under 10% free memory, or a chat in the middle of a turn (`--force` moves anyway); an account the node cannot start.
+
+`move --to local` pulls one last time, lists every working tree left on the node with what is uncommitted or not pushed (`--push` runs `git push` there for the unpushed ones), stops the session, installs the conversation where Claude Code reads it on this PC, and removes `"node"`. `--start` starts the chat here afterwards. Nothing is stopped or cleared when the last pull fails; `--force` goes on with what was already pulled.
+
+While a chat runs on a node, `magent status`, `magent sessions`, `magent watch` and the attention daemon show it with the others, and `send`, `choose`, `interrupt` and `peek` reach it over ssh.
+
 ### A project on a pool machine
 
 `settings.nodes` lists the pool machines a project can run on, keyed by nick:
 
 ```json
 "settings": {
-  "nodes": {"second": {"host": "build-box", "user": "alice", "root": "~/magent"}}
+  "nodes": {"second": {"host": "build-box", "user": "alice", "root": "~/magent", "account": "7", "maxChats": 6}}
 }
 ```
 
-A nick is 1-6 characters of `a-z`, `0-9` and `-` (it is drawn in the status bar); `auto` and `cloud` are not nicks. `user` defaults to your local username at use time; `root` is where project clones live on the node.
+A nick is 1-6 characters of `a-z`, `0-9` and `-` (it is drawn in the status bar); `auto` and `cloud` are not nicks. `user` defaults to your local username at use time; `root` is where project clones live on the node. `account` is the aswap account chats run as there, and `maxChats` caps how many run at once; both are optional.
 
 A project's `"node": "second"` runs its session on that machine. The node holds a git clone at your current branch, so `magent up` refuses a local tree the node could not reproduce: uncommitted or unpushed work (`--allow-dirty` lets it through, and the node gets origin's copy), no origin, a detached HEAD, or a branch with no commits. `node` is exclusive with `host`. The gitignored files a session needs (`.env*`, `.claude/settings.local.json`, `CLAUDE.local.md`, `.mcp.json`, plus a project's `push` list) are shipped at bring-up.
 

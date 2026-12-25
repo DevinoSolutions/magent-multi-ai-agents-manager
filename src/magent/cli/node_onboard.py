@@ -137,6 +137,23 @@ def _check_login(nick: str, host: str, user: str | None) -> MagentConfig:
     type=click.Path(dir_okay=False, path_type=Path),
     help="This PC's ssh PUBLIC key to authorize (default: ~/.ssh/id_ed25519.pub, ...).",
 )
+@click.option(
+    "--account",
+    help="The aswap account chats run as there (magent calls `aswap run "
+    "<account>` on the node and never signs in).",
+)
+@click.option(
+    "--max-chats", type=click.IntRange(min=1), help="At most this many chats there."
+)
+@click.option(
+    "--no-setup",
+    is_flag=True,
+    help="Only record the node: no root login, no installs, no questions. For "
+    "a machine whose user already has tmux, git, claude and aswap.",
+)
+@click.option(
+    "--json", "as_json", is_flag=True, help="With --no-setup: print one JSON envelope."
+)
 @click.pass_context
 def node_add_cmd(
     ctx: click.Context,
@@ -144,8 +161,17 @@ def node_add_cmd(
     nick: str | None,
     user: str | None,
     key_file: Path | None,
+    account: str | None,
+    max_chats: int | None,
+    *,
+    no_setup: bool,
+    as_json: bool,
 ) -> None:
     """Add a machine to the node pool and set it up, in one go.
+
+    With --no-setup nothing runs on the node and nothing is asked: the node is
+    written to settings.nodes and `magent node check <nick>` says what, if
+    anything, it still lacks.
 
     HOST is a name or an alias from your ssh config; setup logs in as
     root@HOST once. Writes settings.nodes (creating the config if there is
@@ -176,6 +202,12 @@ def node_add_cmd(
     entry["host"] = host
     if user is not None:
         entry["user"] = user
+    if account is not None:
+        entry["account"] = account
+    if max_chats is not None:
+        entry["maxChats"] = max_chats
+    if as_json and not no_setup:
+        _usage("--json needs --no-setup: setup asks questions")
     stored_user = entry.get("user")
     probe = _check_login(
         nick, host, stored_user if isinstance(stored_user, str) else None
@@ -184,6 +216,25 @@ def node_add_cmd(
     why = _validate_config_text(json.dumps(data))
     if why is not None:
         _usage(f"not saved: {why}")
+    if no_setup:
+        _save_raw_config_atomic(path, data)
+        check = f"magent node check {nick}"
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "data": {"nick": nick, "config": str(path), "next": check},
+                    }
+                )
+            )
+            return
+        click.echo(
+            f"  {style('magent node add', bold=True)} {host}  "
+            f"{style(f'as @{nick} in {path} (not set up)', dim=True)}"
+        )
+        click.echo(f"  Next: {check}")
+        return
     real = remote_mux.ssh_config_hostname(host)
     shown = f"{host} ({real})" if real and real != host else host
     try:
@@ -212,6 +263,147 @@ def node_add_cmd(
         f"  Next: magent config add <project> --node {nick}  "
         f"{style('(or --node auto)', dim=True)}, then magent up"
     )
+
+
+@node_group.command("account")
+@click.argument("nick")
+@click.argument("account", required=False)
+@click.option("--clear", is_flag=True, help="Remove the node's account.")
+@click.option(
+    "--restart",
+    is_flag=True,
+    help="Restart every chat running there, so each resumes as the new account.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print one JSON envelope.")
+@click.pass_context
+def node_account_cmd(
+    ctx: click.Context,
+    nick: str,
+    account: str | None,
+    *,
+    clear: bool,
+    restart: bool,
+    as_json: bool,
+) -> None:
+    """Set the aswap account every chat on NICK runs as (a number or an email
+    `aswap list` shows there), or print it.
+
+    magent never signs in: it starts chats with `aswap run <account>` on the
+    node. If the node cannot start that account, the command that signs it in
+    is printed and nothing is written. A project's own "nodeAccount" wins
+    over the node's. Exit 0 done, 1 the node cannot use the account, 2 not a
+    node.
+    """
+    # heavy subsystem: in-body per policy (remote_mux/nodes/launch: ssh)
+    from magent import launch, nodes, remote_mux
+
+    def out(ok: bool, body: dict[str, object], code: int) -> NoReturn:
+        if as_json:
+            key = "data" if ok else "error"
+            click.echo(json.dumps({"ok": ok, key: body}))
+        sys.exit(code)
+
+    path = find_config(ctx.obj.get("config_path"))
+    cfg = _load_config_or_exit(path, as_json=as_json)
+    if nick not in cfg.settings.nodes:
+        if not as_json:
+            click.echo(f"Error: no node {nick!r}; see: magent node list", err=True)
+        out(
+            False,
+            {
+                "code": "not_found",
+                "message": f"no node {nick!r} in settings.nodes",
+                "details": {"next": "magent node list"},
+            },
+            2,
+        )
+    current = cfg.settings.nodes[nick].account
+    if account is None and not clear:
+        if not as_json:
+            click.echo(f"  @{nick}: {current or 'no account (uses the Claude token)'}")
+        out(True, {"nick": nick, "account": current}, 0)
+    if account is not None and clear:
+        _usage("give an ACCOUNT or --clear, not both")
+    node = nodes.node_for_nick(cfg, nick, local_user=env.local_username())
+    if account is not None:
+        data = _load_raw_config(path)
+        _sub(_sub(_sub(data, "settings"), "nodes"), nick)["account"] = account
+        why = _validate_config_text(json.dumps(data))
+        if why is not None:
+            _usage(f"not saved: {why}")
+        check = remote_mux.account_check(node, account)
+        if check.state != "ready":
+            if not as_json:
+                click.echo(
+                    f"  {style('x', fg='red', bold=True)} @{nick} cannot start a chat"
+                    f" as account {account}: {check.detail or check.state}",
+                    err=True,
+                )
+                if check.fix:
+                    click.echo(f"    next: {check.fix}", err=True)
+                click.echo("    nothing was written", err=True)
+            out(
+                False,
+                {
+                    "code": "unavailable",
+                    "message": f"@{nick} cannot start a chat as account {account}: "
+                    f"{check.detail or check.state}",
+                    "details": {"next": check.fix, "reason": f"account_{check.state}"},
+                },
+                1,
+            )
+    else:
+        data = _load_raw_config(path)
+        _sub(_sub(_sub(data, "settings"), "nodes"), nick).pop("account", None)
+    _save_raw_config_atomic(path, data)
+    restarted: list[str] = []
+    failed: dict[str, str] = {}
+    if restart:
+        cfg = _load_config_or_exit(path, as_json=as_json)
+        live = set(remote_mux.list_sessions(node) or [])
+        for proj in cfg.projects:
+            sid = nodes.node_sid(proj)
+            if proj.node != nick or sid not in live:
+                continue
+            remote_mux.kill_session(node, sid)
+            done = launch.bring_up_node_project(
+                cfg, proj, allow_dirty=True, window=True
+            )
+            if done.ok:
+                restarted.append(sid)
+            else:
+                failed[sid] = done.error or "see nodes.log"
+    if not as_json:
+        said = f"account {account}" if account is not None else "no account"
+        click.echo(f"  {style('+', fg='green', bold=True)} @{nick}: {said}")
+        for sid in restarted:
+            click.echo(f"  {style('+', fg='green', bold=True)} restarted {sid}")
+        for sid, why in failed.items():
+            click.echo(f"  {style('x', fg='red', bold=True)} {sid}: {why}", err=True)
+            click.echo(f"    next: magent up {sid}", err=True)
+        if not restart:
+            click.echo(
+                "  Chats already running keep their old account until restarted:"
+                f" magent node account {nick} "
+                f"{account if account is not None else '--clear'} --restart"
+            )
+    if failed:
+        out(
+            False,
+            {
+                "code": "unavailable",
+                "message": f"{len(failed)} chat(s) on @{nick} did not restart: "
+                + ", ".join(failed),
+                "details": {
+                    "next": f"magent up {next(iter(failed))}",
+                    "account": account,
+                    "restarted": restarted,
+                    "failed": failed,
+                },
+            },
+            1,
+        )
+    out(True, {"nick": nick, "account": account, "restarted": restarted}, 0)
 
 
 def _stranded(
@@ -392,7 +584,13 @@ def node_readiness(
             states[nick] = UNANSWERED
             continue
         latest = max(window, key=lambda s: s.ts)
-        tokenless = latest.claude_auth is False and not can_ship
+        # A node with an aswap account starts its chats through `aswap run`:
+        # the token file is not what signs them in.
+        tokenless = (
+            latest.claude_auth is False
+            and not can_ship
+            and not cfg.settings.nodes[nick].account
+        )
         states[nick] = NO_TOKEN if tokenless else None
     return states
 
@@ -459,7 +657,9 @@ def ready_gate(
     first = next(iter(unready.items()), None) if len(unready) == len(states) else None
     skipped: set[int] = set()
     for proj in scope:
-        if proj.node in unready:
+        if proj.node in unready and not (
+            unready[proj.node] == NO_TOKEN and proj.node_account
+        ):
             nick, state = proj.node, unready[proj.node]
         elif proj.node == NODE_AUTO and first is not None:
             nick, state = first

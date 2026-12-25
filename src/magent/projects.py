@@ -318,3 +318,33 @@ def set_enabled(config_path: str | None, query: str, enabled: bool) -> Project:
                 _save(config_file, data)
                 return _project(entry)
     raise ProjectError("not_found", f"no project matching {query!r}")
+
+
+def set_node(
+    config_path: str | None,
+    query: str,
+    node: str | None,
+    *,
+    account: str | None = None,
+) -> Project:
+    """Record where the FIRST project answering to ``query`` runs: ``node``
+    is a nick from ``settings.nodes``, or None for this PC (the key is
+    removed, and ``nodeAccount`` with it: an account is a node matter).
+    ``account`` sets ``nodeAccount``; None leaves what is there. The one
+    writer behind ``magent move``; ``_save`` validates the result, so an
+    unknown nick is ``invalid_request`` and nothing is written."""
+    config_file = _config_file(config_path)
+    with _locked():
+        data = _load(config_file)
+        for entry in _entries(data):
+            if _matches(entry, query):
+                if node is None:
+                    entry.pop("node", None)
+                    entry.pop("nodeAccount", None)
+                else:
+                    entry["node"] = node
+                    if account is not None:
+                        entry["nodeAccount"] = account
+                _save(config_file, data)
+                return _project(entry)
+    raise ProjectError("not_found", f"no project matching {query!r}")
