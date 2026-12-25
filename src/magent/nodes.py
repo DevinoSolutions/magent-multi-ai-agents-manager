@@ -3038,7 +3038,7 @@ _CHAT_SECRET_SUFFIXES = (".cred", ".credentials.json", ".pem", ".key")
 # Windows reparse tags that make a directory a LINK to somewhere else: a
 # symlink and a junction (mount point). ``os.path.islink`` is False for a
 # junction, and ``os.path.isjunction`` is 3.12+. Other reparse points (a
-# OneDrive folder is one) are ordinary folders and are walked.
+# cloud-drive folder is one) are ordinary folders and are walked.
 _LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
 
 
