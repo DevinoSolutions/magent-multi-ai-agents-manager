@@ -376,24 +376,23 @@ def send_cmd(
 
     Resolves SESSION case-insensitively (exact, then unique substring/prefix),
     refuses if it is not live, pastes the text literally and presses Enter,
-    then confirms the prompt left the input line.
+    then confirms the prompt left the input line. A node session is typed
+    into over ssh, in its tmux pane on the node.
 
-    Exit codes: 0 sent, 2 refused: ``not_found`` (no live session matches, or
-    one died between the name lookup and the send) or ``conflict`` (a node
-    session, not supported yet; a cloud session, which takes no typed input --
-    its ``--json`` ``details`` name ``cloud_session_id`` and
-    ``cloud_session_title`` when known), 3 psmux
-    error, 4 send not confirmed (the pane could not be read back, or the
-    session never went idle).
+    Exit codes: 0 sent, 2 refused: ``not_found`` (no live session matches, one
+    died between the name lookup and the send, or a node session the last pull
+    did not see live) or ``conflict`` (a cloud session, which takes no typed
+    input -- its ``--json`` ``details`` name ``cloud_session_id`` and
+    ``cloud_session_title`` when known), 3 psmux (or node) error, 4 send not
+    confirmed (the pane could not be read back, or the session never went
+    idle).
     """
     from pathlib import Path
 
     from magent import control, fleet  # heavy subsystem: in-body per policy
 
     config_path = ctx.obj.get("config_path")
-    name, node = _resolve_target(config_path, session, drives="send", as_json=as_json)
-    if node is not None:
-        _refuse_node(name, node, "send", as_json=as_json)
+    name, _node = _resolve_target(config_path, session, drives="send", as_json=as_json)
     body = Path(file).read_text(encoding="utf-8") if file else (text or "")
     if not compact and not body.strip():
         raise click.UsageError("no prompt text (pass TEXT, --file, or --compact alone)")
@@ -680,16 +679,17 @@ def choose_cmd(ctx: click.Context, session: str, option: int, as_json: bool) -> 
     """Answer the numbered dialog on SESSION's screen with OPTION (1-9).
 
     The digit is pressed alone, and only while the pane shows a dialog -- a
-    digit is never typed into a prompt. Exit codes: 0 chosen, 2 session not
-    found or no dialog on screen (``not_found``), a node session or a cloud
-    session (``conflict``), 3 psmux
-    error, 4 the dialog is still showing afterwards."""
+    digit is never typed into a prompt. A node session is answered over ssh.
+    Exit codes: 0 chosen, 2 session not found (a node session the last pull
+    did not see live included), no dialog on screen, or a cloud session
+    (``conflict``), 3 psmux (or node) error, 4 the dialog is still showing
+    afterwards."""
     from magent import control  # heavy subsystem: in-body per policy
 
     config_path = ctx.obj.get("config_path")
-    name, node = _resolve_target(config_path, session, drives="choose", as_json=as_json)
-    if node is not None:
-        _refuse_node(name, node, "choose", as_json=as_json)
+    name, _node = _resolve_target(
+        config_path, session, drives="choose", as_json=as_json
+    )
     try:
         result = control.choose(config_path, name, option)
     except control.ControlError as exc:
@@ -717,16 +717,15 @@ def choose_cmd(ctx: click.Context, session: str, option: int, as_json: bool) -> 
 def interrupt_cmd(ctx: click.Context, session: str, as_json: bool) -> None:
     """Press Escape in SESSION -- Claude Code's interrupt for a running turn.
 
-    Exit codes: 0 pressed, 2 session not found (or a node or cloud session),
-    3 psmux error."""
+    A node session is interrupted over ssh. Exit codes: 0 pressed, 2 session
+    not found (a node session the last pull did not see live included) or a
+    cloud session, 3 psmux (or node) error."""
     from magent import control  # heavy subsystem: in-body per policy
 
     config_path = ctx.obj.get("config_path")
-    name, node = _resolve_target(
+    name, _node = _resolve_target(
         config_path, session, drives="interrupt", as_json=as_json
     )
-    if node is not None:
-        _refuse_node(name, node, "interrupt", as_json=as_json)
     try:
         result = control.interrupt(config_path, name)
     except control.ControlError as exc:

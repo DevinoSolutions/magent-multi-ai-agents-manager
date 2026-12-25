@@ -752,3 +752,193 @@ class TestNodeProjectsAreValidated:
     def test_a_pool_nobody_uses_is_fine(self, tmp_config):
         cfg = load_config(_cfg(tmp_config, nodes=_TWO, projects=[{"path": "api"}]))
         assert cfg.projects[0].node is None
+
+
+class TestTheNodeAccountAndCapParse:
+    def test_account_and_max_chats_load_into_the_typed_model(self, tmp_config):
+        cfg = load_config(
+            _cfg(
+                tmp_config,
+                nodes={"second": {"host": "h", "account": "7", "maxChats": 3}},
+            )
+        )
+        node = cfg.settings.nodes["second"]
+        assert (node.account, node.max_chats) == ("7", 3)
+
+    def test_both_default_to_none(self, tmp_config):
+        cfg = load_config(_cfg(tmp_config, nodes={"second": {"host": "h"}}))
+        node = cfg.settings.nodes["second"]
+        assert (node.account, node.max_chats) == (None, None)
+
+    def test_the_project_keys_load(self, tmp_config):
+        cfg = load_config(
+            _cfg(
+                tmp_config,
+                nodes=_POOL,
+                projects=[{"path": "api", "node": "second", "nodeAccount": "2"}],
+            )
+        )
+        assert cfg.projects[0].node_account == "2"
+        assert cfg.projects[0].needs_local_browser is False
+
+    def test_needs_local_browser_loads_on_a_local_project(self, tmp_config):
+        cfg = load_config(
+            _cfg(tmp_config, projects=[{"path": "api", "needsLocalBrowser": True}])
+        )
+        assert cfg.projects[0].needs_local_browser is True
+
+    def test_the_new_keys_are_not_unknown_keys(self, tmp_config, capsys):
+        load_config(
+            _cfg(
+                tmp_config,
+                nodes={"second": {"host": "h", "account": "7", "maxChats": 2}},
+                projects=[
+                    {"path": "api", "node": "second", "nodeAccount": "a@b.co"},
+                    {"path": "web", "needsLocalBrowser": True},
+                ],
+            )
+        )
+        assert "unknown config key" not in capsys.readouterr().err
+
+    def test_the_typed_view_skips_a_wrong_typed_value(self):
+        nodes = _parse_settings(
+            {"nodes": {"a": {"host": "h", "account": 7, "maxChats": "2"}}}
+        ).nodes
+        assert (nodes["a"].account, nodes["a"].max_chats) == (None, None)
+        assert (
+            _parse_settings({"nodes": {"a": {"host": "h", "maxChats": True}}})
+            .nodes["a"]
+            .max_chats
+            is None
+        )
+        proj = _parse_project({"path": "api", "nodeAccount": 3, "needsLocalBrowser": 1})
+        assert (proj.node_account, proj.needs_local_browser) == (None, False)
+
+
+class TestTheNodeAccountAndCapSerialize:
+    def test_they_round_trip(self):
+        settings = Settings(
+            nodes={
+                "second": NodeConfig(
+                    nick="second", host="h", user="demo", account="7", max_chats=4
+                )
+            }
+        )
+        emitted = settings_to_dict(settings)
+        assert emitted["nodes"]["second"]["account"] == "7"
+        assert emitted["nodes"]["second"]["maxChats"] == 4
+        assert _parse_settings(emitted) == settings
+
+    def test_unset_is_omitted(self):
+        settings = Settings(nodes={"third": NodeConfig(nick="third", host="h")})
+        written = settings_to_dict(settings)["nodes"]["third"]
+        assert "account" not in written
+        assert "maxChats" not in written
+
+
+class TestTheNodeAccountAndCapAreValidated:
+    @pytest.mark.parametrize(
+        "account", ["7", "a.b+c@example.com", "Account_1", "x" * 128]
+    )
+    def test_a_good_account_loads(self, tmp_config, account):
+        cfg = load_config(
+            _cfg(tmp_config, nodes={"second": {"host": "h", "account": account}})
+        )
+        assert cfg.settings.nodes["second"].account == account
+
+    @pytest.mark.parametrize(
+        "account", ["-x", "a b", "x;rm", "$(id)", "a/b", "x" * 129]
+    )
+    def test_a_bad_account_is_refused_naming_the_key(self, tmp_config, account):
+        with pytest.raises(
+            ConfigError, match=r"settings\.nodes\.second\.account must be an aswap"
+        ):
+            load_config(
+                _cfg(tmp_config, nodes={"second": {"host": "h", "account": account}})
+            )
+
+    def test_an_empty_account_is_refused_naming_the_key(self, tmp_config):
+        with pytest.raises(ConfigError, match=r"settings\.nodes\.second\.account"):
+            load_config(
+                _cfg(tmp_config, nodes={"second": {"host": "h", "account": ""}})
+            )
+
+    def test_a_non_string_account_is_refused(self, tmp_config):
+        with pytest.raises(ConfigError, match=r"settings\.nodes\.second\.account"):
+            load_config(_cfg(tmp_config, nodes={"second": {"host": "h", "account": 7}}))
+
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_max_chats_below_one_is_refused(self, tmp_config, value):
+        with pytest.raises(
+            ConfigError, match=r"settings\.nodes\.second\.maxChats must be at least 1"
+        ):
+            load_config(
+                _cfg(tmp_config, nodes={"second": {"host": "h", "maxChats": value}})
+            )
+
+    @pytest.mark.parametrize("value", ["3", 2.5, True])
+    def test_a_non_integer_max_chats_is_refused(self, tmp_config, value):
+        with pytest.raises(
+            ConfigError, match=r"settings\.nodes\.second\.maxChats must be an integer"
+        ):
+            load_config(
+                _cfg(tmp_config, nodes={"second": {"host": "h", "maxChats": value}})
+            )
+
+    def test_one_is_the_smallest_cap(self, tmp_config):
+        cfg = load_config(
+            _cfg(tmp_config, nodes={"second": {"host": "h", "maxChats": 1}})
+        )
+        assert cfg.settings.nodes["second"].max_chats == 1
+
+    @pytest.mark.parametrize("account", ["-x", "a b", "", "x;rm"])
+    def test_a_bad_node_account_on_a_project_is_refused(self, tmp_config, account):
+        with pytest.raises(ConfigError, match=r"projects\[0\]\.nodeAccount"):
+            load_config(
+                _cfg(
+                    tmp_config,
+                    nodes=_POOL,
+                    projects=[
+                        {"path": "api", "node": "second", "nodeAccount": account}
+                    ],
+                )
+            )
+
+    def test_a_bad_node_account_is_refused_even_without_a_node(self, tmp_config):
+        with pytest.raises(ConfigError, match=r"projects\[0\]\.nodeAccount"):
+            load_config(
+                _cfg(tmp_config, projects=[{"path": "api", "nodeAccount": "a b"}])
+            )
+
+    def test_a_non_string_node_account_is_refused(self, tmp_config):
+        with pytest.raises(ConfigError, match=r"projects\[0\]\.nodeAccount"):
+            load_config(_cfg(tmp_config, projects=[{"path": "api", "nodeAccount": 7}]))
+
+    def test_a_non_bool_needs_local_browser_is_refused(self, tmp_config):
+        with pytest.raises(ConfigError, match=r"projects\[0\]\.needsLocalBrowser"):
+            load_config(
+                _cfg(tmp_config, projects=[{"path": "api", "needsLocalBrowser": "yes"}])
+            )
+
+    @pytest.mark.parametrize("node", ["second", "auto"])
+    def test_needs_local_browser_with_a_pool_node_is_refused(self, tmp_config, node):
+        with pytest.raises(ConfigError, match=r"needsLocalBrowser"):
+            load_config(
+                _cfg(
+                    tmp_config,
+                    nodes=_POOL,
+                    projects=[{"path": "api", "node": node, "needsLocalBrowser": True}],
+                )
+            )
+
+    def test_needs_local_browser_false_with_a_pool_node_loads(self, tmp_config):
+        cfg = load_config(
+            _cfg(
+                tmp_config,
+                nodes=_POOL,
+                projects=[
+                    {"path": "api", "node": "second", "needsLocalBrowser": False}
+                ],
+            )
+        )
+        assert cfg.projects[0].needs_local_browser is False

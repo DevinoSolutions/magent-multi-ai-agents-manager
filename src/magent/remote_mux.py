@@ -53,6 +53,7 @@ from magent import json_depth, node_auth, node_scripts, nodes, psmux
 # find_ssh is the seam every remote_mux test fakes (fake_ssh repoints it).
 from magent.attach_client import SSH_MISSING_RC, SSH_TRANSPORT_RC, TMUX_SOCKET
 from magent.attach_client import find_ssh as _find_ssh_client
+from magent.config import ACCOUNT_RE
 from magent.env import git_child_env, spawn_child_env
 from magent.log import get_logger
 
@@ -1699,6 +1700,150 @@ def kill_session(node: Node, sid: str) -> bool | None:
     return {0: True, 1: False}.get(result.returncode)
 
 
+# Keys tmux names, as ``send_keys`` takes them: every other string would be
+# typed out letter by letter, which is ``send_text``'s job, never this one's.
+SEND_KEYS = frozenset({"Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "C-c"})
+SEND_TIMEOUT_S = 20.0
+
+
+def send_keys(node: Node, sid: str, keys: Sequence[str]) -> bool:
+    """Press named ``keys`` (``SEND_KEYS``) in ``sid``'s pane on ``node``, in
+    order, in one call. True when tmux took them; False for anything else --
+    unreachable, no such session, a timeout. ValueError for a key outside
+    ``SEND_KEYS``: a caller's bug, never sent."""
+    unknown = [key for key in keys if key not in SEND_KEYS]
+    if unknown or not keys:
+        raise ValueError(f"not tmux key names: {unknown or 'none given'}")
+    try:
+        result = run(
+            node,
+            tmux_argv("send-keys", "-t", f"={sid}:", *keys),
+            timeout_s=SEND_TIMEOUT_S,
+            check=False,
+        )
+    except RemoteError:
+        return False
+    return result.returncode == 0
+
+
+def send_text(node: Node, sid: str, text: str) -> bool:
+    """Type ``text`` into ``sid``'s pane on ``node`` as LITERAL characters
+    (``send-keys -l``: no key name is ever read out of it), without pressing
+    Enter -- the caller sends that as its own ``send_keys`` call, as the local
+    choreography does (``fleet``): a paste and its Enter in one call can land
+    as a newline inside the prompt. The text crosses as one quoted argument
+    after ``--``, so a leading ``-`` is text too. True when tmux took it."""
+    if not text or "\0" in text:
+        raise ValueError("nothing to type, or text with a NUL")
+    try:
+        result = run(
+            node,
+            tmux_argv("send-keys", "-l", "-t", f"={sid}:", "--", text),
+            timeout_s=SEND_TIMEOUT_S,
+            check=False,
+        )
+    except RemoteError:
+        return False
+    return result.returncode == 0
+
+
+ACCOUNT_CHECK_TIMEOUT_S = 60.0
+
+
+@dataclass(frozen=True)
+class AccountCheck:
+    """Whether a node can start a chat as an aswap account. ``state`` is
+    ``ready``, ``no-aswap`` (the program is not on the node user's PATH),
+    ``no-account`` (aswap does not hold that account) or ``unknown`` (the
+    node did not answer, or answered something else); ``fix`` is the command
+    that repairs it, to run on this PC, or "" when there is none to name."""
+
+    account: str
+    state: str
+    detail: str = ""
+    fix: str = ""
+
+
+def account_check(node: Node, account: str) -> AccountCheck:
+    """Ask ``node`` whether aswap can run Claude Code as ``account``, by
+    running exactly what a session start runs with ``--version`` in place of
+    the conversation: it proves aswap is there, holds the account, and that
+    the shared history is in place. Never signs in and never prints a token.
+    aswap exits 0 even for an account it does not hold, so its words decide."""
+    line = (
+        f"command -v {ASWAP} >/dev/null 2>&1 || {{ echo MAGENT-NO-ASWAP; exit 0; }}; "
+        f"{account_command('claude --version', account)} </dev/null 2>&1 | tail -n 3"
+    )
+    try:
+        result = run(
+            node,
+            ["bash", "-lc", line],
+            timeout_s=ACCOUNT_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except RemoteError as exc:
+        return AccountCheck(account, "unknown", detail=exc.row_text.strip()[-200:])
+    text = result.stdout.decode("utf-8", "replace").strip()
+    last = text.splitlines()[-1].strip() if text else ""
+    if "MAGENT-NO-ASWAP" in text:
+        return AccountCheck(
+            account,
+            "no-aswap",
+            detail=(
+                f"aswap is not on {node.target}'s PATH; install it there, then"
+                " sign the account in"
+            ),
+            fix=f"ssh -t {node.target} aswap login {account}",
+        )
+    if "does not exist" in text:
+        return AccountCheck(
+            account,
+            "no-account",
+            detail=f"aswap on {node.target} has no account {account}",
+            fix=f"ssh -t {node.target} aswap login {account}",
+        )
+    if result.returncode == 0 and "Claude Code" in last:
+        return AccountCheck(account, "ready", detail=last)
+    return AccountCheck(
+        account,
+        "unknown",
+        detail="".join(ch for ch in last[:200] if ch.isprintable()),
+        fix=f"ssh -t {node.target} aswap login {account}",
+    )
+
+
+GIT_PUSH_TIMEOUT_S = 120.0
+
+
+def push_repo(node: Node, remote_dir: str) -> tuple[bool, str]:
+    """``git push -u origin HEAD`` in ``remote_dir`` on ``node`` -- what
+    ``magent move --to local --push`` runs for a tree with commits the node
+    alone holds. ``(pushed, git's last line)``; never raises for a node or git
+    failure. ``remote_dir`` may start with ``~/`` (``repo_status``'s form)."""
+    _session_root(remote_dir)
+    where = (
+        '"$HOME"' + shlex.quote(remote_dir[1:])
+        if remote_dir.startswith("~")
+        else shlex.quote(remote_dir)
+    )
+    try:
+        result = run(
+            node,
+            ["bash", "-lc", f"git -C {where} push -u origin HEAD 2>&1 | tail -n 2"],
+            timeout_s=GIT_PUSH_TIMEOUT_S,
+            check=False,
+        )
+    except RemoteError as exc:
+        return False, exc.row_text.strip()[-200:]
+    text = result.stdout.decode("utf-8", "replace").strip()
+    last = text.splitlines()[-1] if text else ""
+    said = "".join(ch for ch in last[:200] if ch.isprintable())
+    failed = result.returncode != 0 or any(
+        word in text for word in ("fatal:", "error:", "rejected")
+    )
+    return not failed, said
+
+
 # A pane is a screenful of text; a reply far past that is not one.
 CAPTURE_MAX_BYTES = 256 * 1024
 
@@ -2685,21 +2830,66 @@ SESSION_AUTH_PRELUDE = (
 )
 
 
-def _login_argv(cmd: str) -> list[str]:
+# What a session that runs as an aswap account starts with instead: the same
+# variables dropped and NO token read -- the account's own login is the one
+# that must apply, and an exported subscription token would outrank it.
+ACCOUNT_AUTH_PRELUDE = (
+    "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; "
+)
+# ``aswap run <account> --share-history -- <claude args>``. --share-history
+# keeps ONE conversation store on the node (~/.claude/projects, the folder
+# every node script reads and writes) whichever account a chat runs as, so a
+# chat keeps its history when its account changes. magent never signs in: an
+# account that is not on the node is `aswap login`'s to add.
+ASWAP = "aswap"
+ASWAP_SHARE = "--share-history"
+
+
+def account_command(cmd: str, account: str) -> str:
+    """``cmd`` -- a tool command whose program is ``claude`` -- run as aswap
+    ``account``: ``claude --continue`` becomes ``aswap run <account>
+    --share-history -- --continue``. NodeConfigError for a command that is not
+    claude's (aswap runs Claude Code and nothing else) or an account outside
+    ``config.ACCOUNT_RE`` (it is spliced into a shell line)."""
+    if not ACCOUNT_RE.fullmatch(account):
+        raise NodeConfigError(f"{account!r} is not an aswap account")
+    words = cmd.split(None, 1)
+    if not words or words[0] != "claude":
+        raise NodeConfigError(
+            f"an account runs Claude Code only, and this tool's command is"
+            f" {cmd!r}; use a tool whose command starts with `claude`, or"
+            " remove the account"
+        )
+    rest = f" {words[1]}" if len(words) > 1 else ""
+    return f"{ASWAP} run {shlex.quote(account)} {ASWAP_SHARE} --{rest}"
+
+
+def _login_argv(cmd: str, account: str | None = None) -> list[str]:
     """``cmd`` run by the node user's LOGIN bash (so ~/.profile's PATH, where
     ``claude`` is usually installed, applies) after ``SESSION_AUTH_PRELUDE``,
-    and exec'd, so the agent IS the pane's process. Empty for no command."""
-    return ["bash", "-lc", f"{SESSION_AUTH_PRELUDE}exec {cmd}"] if cmd else []
+    and exec'd, so the agent IS the pane's process. Empty for no command.
+    With ``account`` the command runs through aswap (``account_command``)
+    after ``ACCOUNT_AUTH_PRELUDE``."""
+    if not cmd:
+        return []
+    if account:
+        line = f"{ACCOUNT_AUTH_PRELUDE}exec {account_command(cmd, account)}"
+        return ["bash", "-lc", line]
+    return ["bash", "-lc", f"{SESSION_AUTH_PRELUDE}exec {cmd}"]
 
 
 def _start_argvs(recipe: Recipe, resume_id: str | None) -> tuple[list[str], list[str]]:
     """``(start, fresh)``: the argv to run, and the one to run instead when the
     node has no transcript for this folder. An explicit resume has no fresh
     alternative -- the user named a session."""
+    account = recipe.account
     if resume_id:
         resume = build_resume_command(recipe.tool, recipe.command, resume_id)
-        return _login_argv(resume), []
-    return _login_argv(recipe.command), _login_argv(recipe.fresh_command or "")
+        return _login_argv(resume, account), []
+    return (
+        _login_argv(recipe.command, account),
+        _login_argv(recipe.fresh_command or "", account),
+    )
 
 
 def _header(

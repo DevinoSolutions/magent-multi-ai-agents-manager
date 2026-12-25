@@ -20,6 +20,7 @@ from magent.cli import (  # noqa: F401  # reason: side-effect import — runs ea
     link_cmd,
     menu,
     mobile,
+    move_cmd,
     node_cmd,
     node_onboard,
     open_cmd,

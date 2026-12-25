@@ -91,13 +91,18 @@ class NodeConfig:
     ``nick`` is the dict key: 1-6 characters of ``[a-z0-9-]``, because it is
     drawn into the cell-counted status bar as ``@<nick>`` (spec §9). ``user``
     None means "my local username", resolved at use time by ``nodes.resolve``
-    and never persisted.
+    and never persisted. ``account`` is the aswap account (a slot number or
+    an email) every chat on this node runs as; None runs the node's Claude
+    subscription token, as before. ``max_chats`` caps the sessions magent
+    starts there; None is no cap.
     """
 
     nick: str
     host: str
     user: str | None = None
     root: str = "~/magent"
+    account: str | None = None
+    max_chats: int | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,8 @@ class ProjectConfig:
     push: list[str] | None = None
     icon: str | None = None
     cloud_task: str | None = None
+    node_account: str | None = None
+    needs_local_browser: bool = False
 
 
 def is_cloud(proj: ProjectConfig) -> bool:
@@ -352,6 +359,13 @@ def _int(raw: dict[str, object], key: str, default: int) -> int:
     return value
 
 
+def _int_or_none(raw: dict[str, object], key: str) -> int | None:
+    value = raw.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _bool(raw: dict[str, object], key: str, default: bool) -> bool:
     value = raw.get(key, default)
     return value if isinstance(value, bool) else default
@@ -436,6 +450,8 @@ def _parse_nodes(raw: dict[str, object]) -> dict[str, NodeConfig]:
             host=host,
             user=_str_or_none(value, "user"),
             root=_str(value, "root", "~/magent"),
+            account=_str_or_none(value, "account"),
+            max_chats=_int_or_none(value, "maxChats"),
         )
     return nodes
 
@@ -490,13 +506,18 @@ def layout_to_dict(layout: LayoutConfig) -> dict[str, int]:
     return {"columns": layout.columns, "rows": layout.rows}
 
 
-def _node_to_dict(node: NodeConfig) -> dict[str, str]:
+def _node_to_dict(node: NodeConfig) -> dict[str, str | int]:
     # `user` is written only when the user wrote it: the fallback (the local
     # username) is resolved at use time and must never be baked into a file.
-    out = {"host": node.host}
+    # `account` and `maxChats` likewise: absent means "not set".
+    out: dict[str, str | int] = {"host": node.host}
     if node.user is not None:
         out["user"] = node.user
     out["root"] = node.root
+    if node.account is not None:
+        out["account"] = node.account
+    if node.max_chats is not None:
+        out["maxChats"] = node.max_chats
     return out
 
 
@@ -575,6 +596,8 @@ def _parse_project(raw: dict[str, object]) -> ProjectConfig:
         push=_str_list_or_none(raw, "push"),
         icon=_str_or_none(raw, "icon"),
         cloud_task=_str_or_none(raw, "cloudTask"),
+        node_account=_str_or_none(raw, "nodeAccount"),
+        needs_local_browser=_bool(raw, "needsLocalBrowser", False),
     )
 
 
@@ -696,6 +719,8 @@ _ALLOWED_PROJECT_KEYS = {
     "push",
     "icon",
     "cloudTask",
+    "nodeAccount",
+    "needsLocalBrowser",
 }
 _ALLOWED_WINDOW_KEYS = {"name", "tool", "command"}
 # The two reserved nicks. `"node": "auto"` is the placement request, not a
@@ -707,7 +732,26 @@ _RESERVED_NICKS = (NODE_AUTO, NODE_CLOUD)
 # A nick is drawn into the status bar as ` magent @<nick> `, whose width is
 # cell-counted (spec §9): six ASCII characters is the budget.
 _NODE_NICK_RE = re.compile(r"[a-z0-9-]{1,6}")
-_ALLOWED_NODE_KEYS = {"host", "user", "root"}
+_NODE_STR_KEYS = ("account", "host", "root", "user")
+_ALLOWED_NODE_KEYS = {*_NODE_STR_KEYS, "maxChats"}
+# An aswap account as `aswap run` takes it: a slot number or an email. It is
+# spliced into the node session's shell command, so the alphabet is closed
+# and a leading '-' (an option) is refused.
+ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
+
+
+def account_refusal(label: str, value: object) -> str | None:
+    """Why ``value`` cannot be an aswap account, in config words; or None."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not ACCOUNT_RE.fullmatch(value):
+        return (
+            f"{label} must be an aswap account: a slot number or an email "
+            f"(letters, digits and . _ @ + -), got {value!r}"
+        )
+    return None
+
+
 _ALLOWED_NODE_SYNC_KEYS = {"pullIntervalS", "sampleIntervalS", "historyH"}
 # The `node:` values that are placements rather than pool nicks, and the
 # subset of those that needs no pool at all. A reserved nick is not
@@ -786,11 +830,17 @@ def _check_node_pool(settings_raw: dict[str, object]) -> None:
         _warn_unknown_keys(value, _ALLOWED_NODE_KEYS, label)
         if "host" not in value:
             raise ConfigError(f"{label} must have a 'host' field")
-        for key in sorted(_ALLOWED_NODE_KEYS):
+        for key in _NODE_STR_KEYS:
             _require_type(value, key, str, f"{label}.{key}")
             v = value.get(key)
             if isinstance(v, str) and not v.strip():
                 raise ConfigError(f"{label}.{key} must not be empty")
+        refusal = account_refusal(f"{label}.account", value.get("account"))
+        if refusal:
+            raise ConfigError(refusal)
+        _require_type(value, "maxChats", int, f"{label}.maxChats")
+        if "maxChats" in value and _int(value, "maxChats", 1) < 1:
+            raise ConfigError(f"{label}.maxChats must be at least 1")
         # host and user both land in an ssh argv: a space would split the
         # destination, an '@' in either would re-target the login, and a
         # leading '-' would be parsed as an ssh option ("-oProxyCommand=...",
@@ -897,8 +947,16 @@ def _check_node_projects(
     placements = ", ".join(f'"{k}"' for k in NODE_PLACEMENTS)
     poolless = ", ".join(f'"{k}"' for k in _POOLLESS_PLACEMENTS)
     for i, proj in enumerate(projects):
+        refusal = account_refusal(f"projects[{i}].nodeAccount", proj.node_account)
+        if refusal:
+            raise ConfigError(refusal)
         if proj.node is None:
             continue
+        if proj.needs_local_browser and proj.node != NODE_CLOUD:
+            raise ConfigError(
+                f"projects[{i}]: needsLocalBrowser is set, so it cannot run on a "
+                'node (a node has no browser); remove "node" or the flag'
+            )
         if not proj.node.strip():
             raise ConfigError(
                 f"projects[{i}].node must not be empty (omit it to run locally)"
@@ -1080,6 +1138,10 @@ def load_config(path: str) -> MagentConfig:
                         f"projects[{i}].windows[{j}]",
                     )
         _require_type(p_obj, "node", str, f"projects[{i}].node")
+        _require_type(p_obj, "nodeAccount", str, f"projects[{i}].nodeAccount")
+        _require_type(
+            p_obj, "needsLocalBrowser", bool, f"projects[{i}].needsLocalBrowser"
+        )
         _check_push(p_obj, i)
         projects.append(_parse_project(p_obj))
     _backfill_colors(projects)

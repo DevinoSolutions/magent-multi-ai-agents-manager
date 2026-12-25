@@ -665,13 +665,13 @@ class TestANodeHostsAProjectEndToEnd:
         rig.reset_shim()
         tok = token()
         sent = rig.magent("send", rig.name, f"poke {tok}", tag="send")
-        # `send` knows a node session by name since ff082b08 and refuses it
-        # plainly (2): "not supported for node sessions yet", never "no live
-        # session matches" (it is live), and never a send that went somewhere
-        # and then failed to confirm (4).
+        # `send` types into a node session over ssh, but only one the last
+        # pull saw live. Nothing has pulled yet, so this one is "stale": it is
+        # refused plainly (2) as `not_found` on that node, never "no live
+        # session matches" (it is named), and never a send that went
+        # somewhere and then failed to confirm (4).
         assert sent.rc == 2, sent.show()
-        _said_line(rig, sent, f"runs on node {NICK}: `magent send` is not")
-        _said_line(rig, sent, "supported for node sessions yet")
+        _said_line(rig, sent, f"is stale on node {NICK}")
         assert not any("send-keys" in call for call in rig.shim_calls())
         # Nor did the text reach the node: no turn, and not even typed.
         assert [r for r in rig.agent_log() if r.get("tok") == tok] == []

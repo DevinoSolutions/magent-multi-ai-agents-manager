@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from magent import control, fleetview, launch, psmux
+from magent import control, fleetview, launch, nodes, psmux, remote_mux
 from magent import fleet as fleet_mod
 from tests.unit._fake_psmux import make_fake_psmux
 
@@ -44,6 +44,33 @@ def _node_row(session: str, nick: str, state: str) -> fleetview.SessionRow:
     )
 
 
+class _FakeNode:
+    """``remote_mux``'s three pane functions, recorded: what the node was
+    typed (``events``: ``("text", ...)`` / ``("keys", [...])``) and a pane
+    scripted per read. ``panes`` is consumed one read at a time, the last one
+    sticking; pressing Enter swaps in ``after_enter`` (the agent reacting)."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, object]] = []
+        self.panes: list[str | None] = [IDLE]
+        self.after_enter: str | None = None
+        self.accept_text = True
+        self.accept_keys = True
+
+    def capture(self, _node, _sid) -> str | None:
+        return self.panes.pop(0) if len(self.panes) > 1 else self.panes[0]
+
+    def text(self, _node, _sid, text) -> bool:
+        self.events.append(("text", text))
+        return self.accept_text
+
+    def keys(self, _node, _sid, keys) -> bool:
+        self.events.append(("keys", list(keys)))
+        if self.accept_keys and "Enter" in keys and self.after_enter is not None:
+            self.panes = [self.after_enter]
+        return self.accept_keys
+
+
 def _slow_pane(fake, monkeypatch) -> None:
     """Make every capture outrun the clock (the recorder sleeps for real: the
     in-process ``time.sleep`` stub does not reach the child)."""
@@ -75,6 +102,22 @@ def fleet(tmp_config, tmp_path, monkeypatch):
             ],
         }
     )
+    return fake, cfg
+
+
+@pytest.fixture
+def node(fleet, monkeypatch):
+    """A LIVE pool-node session ``remote1`` on node ``box``: its row comes
+    from the sync daemon's last pull and every ssh call is the ``_FakeNode``'s."""
+    _fake, cfg = fleet
+    fake = _FakeNode()
+    monkeypatch.setattr(
+        fleetview, "row_for", lambda *_a, **_k: _node_row("remote1", "box", "live")
+    )
+    monkeypatch.setattr(nodes, "node_for_nick", lambda *_a, **_k: "the-node")
+    monkeypatch.setattr(remote_mux, "capture_pane", fake.capture)
+    monkeypatch.setattr(remote_mux, "send_text", fake.text)
+    monkeypatch.setattr(remote_mux, "send_keys", fake.keys)
     return fake, cfg
 
 
@@ -118,13 +161,13 @@ class TestTargets:
             control.interrupt(cfg, "caramel")
         assert err.value.code == "unavailable"
 
-    def test_a_pool_node_session_is_a_conflict(self, fleet, monkeypatch):
+    def test_set_model_still_refuses_a_pool_node_session(self, fleet, monkeypatch):
         fake, cfg = fleet
         monkeypatch.setattr(
             fleetview, "row_for", lambda *_a, **_k: _node_row("remote1", "box", "live")
         )
         with pytest.raises(control.ControlError) as err:
-            control.send(cfg, "remote1", "hello there friend")
+            control.set_model(cfg, "remote1", "opus")
         assert (err.value.code, err.value.details) == ("conflict", {"reason": "node"})
         assert "node box" in err.value.message
         assert fake.send_key_calls() == []
@@ -765,6 +808,229 @@ class TestSetModel:
         with pytest.raises(control.ControlError) as err:
             control.set_model(cfg, "caramel", "opus")
         assert err.value.code == "timeout"
+        assert fake.send_key_calls() == []
+
+
+class TestNodeSessions:
+    """send / choose / interrupt on a LIVE node session are typed over ssh
+    into the node's tmux pane (``remote_mux``), never through local psmux."""
+
+    def test_send_types_the_text_then_presses_enter_on_its_own(self, node, fleet):
+        fake_node, cfg = node
+        local, _cfg = fleet
+        result = control.send(cfg, "remote1", "Refactor the parser thoroughly")
+        assert result == control.SendResult("remote1", True, "idle")
+        assert fake_node.events == [
+            ("text", "Refactor the parser thoroughly"),
+            ("keys", ["Enter"]),
+        ]
+        assert local.send_key_calls() == []
+
+    def test_send_flattens_newlines_as_the_local_paste_does(self, node):
+        fake_node, cfg = node
+        control.send(cfg, "remote1", "first line here\nsecond line here\n")
+        assert fake_node.events[0] == ("text", "first line here second line here")
+
+    def test_a_prompt_still_on_the_input_line_is_not_confirmed(self, node):
+        fake_node, cfg = node
+        fake_node.after_enter = (
+            f"{CARET} Refactor the parser thoroughly\nFable 5.1 {MID} high"
+        )
+        result = control.send(cfg, "remote1", "Refactor the parser thoroughly")
+        assert result.confirmed is False
+
+    def test_an_unreadable_read_back_is_unconfirmed_with_a_timeout_state(self, node):
+        fake_node, cfg = node
+        fake_node.after_enter = None
+        fake_node.panes = [None]
+        result = control.send(cfg, "remote1", "Refactor the parser thoroughly")
+        assert result == control.SendResult("remote1", False, fleet_mod.TIMEOUT_STATE)
+        assert [e[0] for e in fake_node.events] == ["text", "keys"]
+
+    def test_text_the_node_did_not_take_is_unavailable_and_no_enter_follows(self, node):
+        fake_node, cfg = node
+        fake_node.accept_text = False
+        with pytest.raises(control.ControlError) as err:
+            control.send(cfg, "remote1", "Refactor the parser thoroughly")
+        assert err.value.code == "unavailable"
+        assert fake_node.events == [("text", "Refactor the parser thoroughly")]
+
+    def test_an_enter_the_node_did_not_take_is_unavailable(self, node):
+        fake_node, cfg = node
+        fake_node.accept_keys = False
+        with pytest.raises(control.ControlError) as err:
+            control.send(cfg, "remote1", "Refactor the parser thoroughly")
+        assert err.value.code == "unavailable"
+
+    def test_text_with_a_nul_is_refused_before_anything_is_typed(self, node):
+        fake_node, cfg = node
+        with pytest.raises(control.ControlError) as err:
+            control.send(cfg, "remote1", "bad\0text here")
+        assert err.value.code == "invalid_request"
+        assert fake_node.events == []
+
+    def test_wait_idle_polls_the_node_pane_until_it_is_idle(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [BUSY, BUSY, IDLE]
+        result = control.send(
+            cfg, "remote1", "Refactor the parser thoroughly", wait_idle=True
+        )
+        assert result.confirmed is True
+        assert fake_node.events == [
+            ("text", "Refactor the parser thoroughly"),
+            ("keys", ["Enter"]),
+        ]
+
+    def test_wait_idle_that_never_comes_types_nothing(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [BUSY]
+        with pytest.raises(control.ControlError) as err:
+            control.send(
+                cfg, "remote1", "Refactor the parser thoroughly",
+                wait_idle=True, timeout_s=0.05,
+            )  # fmt: skip
+        assert (err.value.code, err.value.details) == (
+            "timeout",
+            {"reason": "not_idle"},
+        )
+        assert fake_node.events == []
+
+    def test_compact_is_typed_the_same_way_then_the_prompt_follows(self, node):
+        fake_node, cfg = node
+        result = control.send(
+            cfg, "remote1", "Refactor the parser thoroughly", compact=True
+        )
+        assert result.confirmed is True
+        assert fake_node.events == [
+            ("text", "/compact"),
+            ("keys", ["Enter"]),
+            ("text", "Refactor the parser thoroughly"),
+            ("keys", ["Enter"]),
+        ]
+
+    def test_compact_alone_reports_whether_it_finished(self, node):
+        fake_node, cfg = node
+        result = control.send(cfg, "remote1", "", compact=True)
+        assert result == control.SendResult("remote1", True, "idle")
+        assert fake_node.events == [("text", "/compact"), ("keys", ["Enter"])]
+
+    def test_choose_presses_the_digit_alone_in_a_dialog(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [DIALOG, IDLE]
+        result = control.choose(cfg, "remote1", 2)
+        assert result == control.ChooseResult("remote1", 2, True, "idle")
+        assert fake_node.events == [("text", "2")]
+
+    def test_choose_never_types_a_digit_outside_a_dialog(self, node):
+        fake_node, cfg = node
+        with pytest.raises(control.ControlError) as err:
+            control.choose(cfg, "remote1", 1)
+        assert (err.value.code, err.value.details["reason"]) == (
+            "conflict",
+            "not_in_dialog",
+        )
+        assert fake_node.events == []
+
+    def test_choose_on_an_unreadable_pane_is_a_timeout_with_nothing_typed(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [None]
+        with pytest.raises(control.ControlError) as err:
+            control.choose(cfg, "remote1", 1)
+        assert (err.value.code, err.value.details) == (
+            "timeout",
+            {"reason": "pane_timeout", "delivered": False},
+        )
+        assert fake_node.events == []
+
+    def test_choose_that_is_still_in_the_dialog_is_unconfirmed(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [DIALOG]
+        result = control.choose(cfg, "remote1", 1)
+        assert (result.confirmed, result.pane_state_after) == (False, "dialog")
+
+    def test_choose_a_digit_the_node_did_not_take_is_unavailable(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [DIALOG]
+        fake_node.accept_text = False
+        with pytest.raises(control.ControlError) as err:
+            control.choose(cfg, "remote1", 1)
+        assert err.value.code == "unavailable"
+
+    def test_interrupt_presses_escape_and_reads_back(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [IDLE]
+        result = control.interrupt(cfg, "remote1")
+        assert result == control.InterruptResult("remote1", "Escape", "idle")
+        assert fake_node.events == [("keys", ["Escape"])]
+
+    def test_interrupt_an_escape_the_node_did_not_take_is_unavailable(self, node):
+        fake_node, cfg = node
+        fake_node.accept_keys = False
+        with pytest.raises(control.ControlError) as err:
+            control.interrupt(cfg, "remote1")
+        assert err.value.code == "unavailable"
+
+    def test_interrupt_that_cannot_read_back_is_a_timeout_after_delivery(self, node):
+        fake_node, cfg = node
+        fake_node.panes = [None]
+        with pytest.raises(control.ControlError) as err:
+            control.interrupt(cfg, "remote1")
+        assert (err.value.code, err.value.details) == (
+            "timeout",
+            {"reason": "pane_timeout", "delivered": True},
+        )
+
+    @pytest.mark.parametrize("state", ["stale", "dead"])
+    @pytest.mark.parametrize(
+        "verb",
+        [
+            lambda cfg: control.send(cfg, "remote1", "Refactor the parser thoroughly"),
+            lambda cfg: control.choose(cfg, "remote1", 1),
+            lambda cfg: control.interrupt(cfg, "remote1"),
+        ],
+        ids=["send", "choose", "interrupt"],
+    )
+    def test_a_node_session_that_is_not_live_is_not_found_without_dialling(
+        self, node, monkeypatch, state, verb
+    ):
+        fake_node, cfg = node
+        monkeypatch.setattr(
+            fleetview, "row_for", lambda *_a, **_k: _node_row("remote1", "box", state)
+        )
+        with pytest.raises(control.ControlError) as err:
+            verb(cfg)
+        assert (err.value.code, err.value.details) == (
+            "not_found",
+            {"reason": f"node_{state}"},
+        )
+        assert err.value.message == f"remote1 is {state} on node box"
+        assert fake_node.events == []
+
+    def test_a_node_the_config_no_longer_names_is_unavailable(self, node, monkeypatch):
+        fake_node, cfg = node
+
+        def _gone(*_a, **_k):
+            raise nodes.NodeConfigError("no node named box")
+
+        monkeypatch.setattr(nodes, "node_for_nick", _gone)
+        with pytest.raises(control.ControlError) as err:
+            control.interrupt(cfg, "remote1")
+        assert err.value.code == "unavailable"
+        assert fake_node.events == []
+
+    def test_a_cloud_row_is_still_refused_by_every_node_verb(self, fleet, monkeypatch):
+        fake, cfg = fleet
+        monkeypatch.setattr(
+            fleetview, "row_for", lambda *_a, **_k: _node_row("sky", "cloud", "live")
+        )
+        for verb in (
+            lambda: control.send(cfg, "sky", "hello there friend"),
+            lambda: control.choose(cfg, "sky", 1),
+            lambda: control.interrupt(cfg, "sky"),
+        ):
+            with pytest.raises(control.ControlError) as err:
+                verb()
+            assert err.value.details["reason"] == "cloud"
         assert fake.send_key_calls() == []
 
 

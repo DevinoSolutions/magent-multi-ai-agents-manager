@@ -280,10 +280,15 @@ imports the cli package (LS-A-001); none prints, prompts or exits (MD001).
   `attention` events: hooks every second, panes every fifth, subscribed pane
   tails on hash change. It only ticks while somebody listens.
 - **`control.py`** — the verbs as frozen results, exact socket ids only.
-  `send`, `choose`, `interrupt` and `set_model` refuse node and cloud rows with
-  `conflict`; `read_pane` reads a live node pane over one bounded ssh capture,
-  and `start`/`stop` drive node sessions too. `choose` refuses unless the pane
-  reads `dialog` and presses the digit alone.
+  `send`, `choose` and `interrupt` type into a LIVE node session over ssh
+  (`remote_mux.send_text`/`send_keys`/`capture_pane`; a stale or dead one is
+  `not_found`, an ssh send tmux did not take is `unavailable`), with the
+  local choreography: literal text, Enter as its own call, a settle, a read-back
+  under the session's keys lock. `set_model` still refuses node rows with
+  `conflict`, and every verb refuses a cloud row; `read_pane` reads a live node
+  pane over one bounded ssh capture, and `start`/`stop` drive node sessions
+  too. `choose` refuses unless the pane reads `dialog` and presses the digit
+  alone.
 - **`config_io.py` / `projects.py`** — the one config write (validate, back
   up, atomic replace) under `config_io.locked()`: a thread lock, then the
   persistent `config.lock` sidecar with a 2 s wait; MD011.
@@ -3331,6 +3336,52 @@ member), `tests/unit/test_node_onboard.py`, `tests/unit/test_node_ready_gate.py`
 `tests/unit/test_node_token_renewal.py`, `tests/unit/test_config_node_pin.py`,
 `tests/unit/test_node_sync_lifetime.py`, and `tests/e2e/test_nodes_real.py`
 D7 (the session starts on the node, the folder trusted).
+
+### A chat moves with its history, and the account is a name (2026-12-25)
+
+**`magent move` is the node bring-up plus three steps, not a second
+mechanism.** `node_move.move_out` runs the checks, then
+`remote_mux.install_transcripts` (the conversation this PC holds, by the one
+encoder, from the node's own physical path), then
+`launch.bring_up_node_project(resume_id=...)`, the same call `--go`, `up` and
+`recall --to` make. What it adds: the local session is stopped first (one
+conversation is never written from two machines), the start-up dialogs are
+answered (`node_move.settle`), the chat is told in ONE line where it runs
+(`handoff_text`; a newline would submit early), and `"node"` is written by
+`projects.set_node` only after the session is seen alive. A session that is
+gone from the node (`has_session` False, never a failed probe) fails the move,
+clears the placement the bring-up recorded and leaves the config alone, so the
+chat is where the config says it is. `move_back` is the recall-local order
+(pull, report trees, stop, install, clear) returning data, with `--push`.
+
+**A dialog is answered by reading where the cursor is.** Claude Code's trust
+prompt opens on "No, exit": a bare Enter closed a freshly moved chat (measured
+on the first proof run). `node_move.option_keys` finds the wanted option's
+line and the cursor glyph near it and presses the difference; the fixed keys
+in `_DIALOG_ANSWERS` are the fallback only when no cursor is on screen.
+
+**A project with no git repo is a chat.** `nodes.chat_recipe` has no repos:
+`bring_up.sh` creates the folder and the files `nodes.chat_folder_files`
+picked (capped, no dependency folders, no credential-looking names) land in
+it. Files are passed by `magent move` alone, so a later plain `up` never
+overwrites what the chat wrote on the node. A project whose folder is not on
+this PC is accepted only when its window names a conversation
+(`launch.window_resume_id`).
+
+**The account is a setting, never a login.** `settings.nodes.<nick>.account`
+or a project's `nodeAccount` turns the pane command `claude X` into
+`aswap run <account> --share-history -- X` (`remote_mux.account_command`,
+under `ACCOUNT_AUTH_PRELUDE`, which drops API-key variables and reads no token
+file). `--share-history` makes `~/.claude/projects` the one store on the node,
+so the sync daemon, the transcript install and the encoder are unchanged and a
+later account change keeps the history. `remote_mux.account_check` starts
+`claude --version` through aswap and reads the words, not the exit code (aswap
+prints "does not exist" and exits 0); its `fix` is `ssh -t <target> aswap
+login <account>`, a command for a person. magent runs no login.
+
+**Driving a node chat is the local choreography over ssh.** `control.send`,
+`choose` and `interrupt` use `remote_mux.send_text` (`send-keys -l`, text
+after `--`) and `send_keys` (a closed set of key names), list argv end to end.
 
 ### The cloud pane is typed once (2026-09-24)
 

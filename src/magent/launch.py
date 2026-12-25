@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import socket
 import sys
 import threading
@@ -3030,16 +3031,44 @@ def node_git_states(config: MagentConfig, proj: ProjectConfig) -> list[LocalGitS
     return [remote_mux.git_state(path) for path in remote_mux.repo_paths(project_dir)]
 
 
+_WINDOW_RESUME_RE = re.compile(
+    r"(?:^|\s)--resume[\s=]+([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?=\s|$)"
+)
+
+
+def window_resume_id(proj: ProjectConfig) -> str | None:
+    """The conversation a project's first window names (``--resume <id>`` in
+    its ``command``), or None. Such a project is a CHAT known by its
+    conversation, not by a folder: its ``path`` need not exist on this PC."""
+    for window in proj.windows or ():
+        found = _WINDOW_RESUME_RE.search(window.command or "")
+        if found:
+            return found.group(1).lower()
+        break
+    return None
+
+
 def node_recipe(
-    config: MagentConfig, proj: ProjectConfig, node: Node, states: list[LocalGitState]
+    config: MagentConfig,
+    proj: ProjectConfig,
+    node: Node,
+    states: list[LocalGitState],
+    *,
+    chat_files: Sequence[Path] = (),
 ) -> Recipe:
     """``nodes.recipe_for`` plus what only the config knows: the tool, its
-    command, and the command's fresh form (C1). Raises NodeConfigError."""
+    command, the command's fresh form (C1) and the aswap account the session
+    runs as (the project's ``nodeAccount``, else the node's ``account``). A
+    project with no git repo is a chat (``nodes.chat_recipe``): nothing is
+    cloned, and ``chat_files`` -- passed by ``magent move`` alone -- are what
+    lands in its node folder. A folder that is not on this PC is a chat only
+    when its window names a conversation (``window_resume_id``). Raises
+    NodeConfigError."""
     # heavy subsystem: in-body per policy
     from magent import nodes
 
     project_dir = _node_project_dir(config, proj)
-    if project_dir is None:
+    if project_dir is None and (states or window_resume_id(proj) is None):
         raise nodes.NodeConfigError(f"{proj.path}: not found on this PC")
     tool = proj.tool or config.settings.default_tool
     command = config.settings.tools.get(tool)
@@ -3047,14 +3076,36 @@ def node_recipe(
         raise nodes.NodeConfigError(
             f"{proj.path}: unknown tool '{tool}' (add under settings.tools)"
         )
-    recipe = nodes.recipe_for(
-        proj, node, states, home=Path.home(), project_dir=project_dir
-    )
+    if states and project_dir is not None:
+        recipe = nodes.recipe_for(
+            proj, node, states, home=Path.home(), project_dir=project_dir
+        )
+    else:
+        recipe = nodes.chat_recipe(
+            proj, node, home=Path.home(), project_dir=project_dir, files=chat_files
+        )
     return replace(
         recipe,
         tool=tool,
         command=command,
         fresh_command=fresh_start_command(tool, command),
+        account=proj.node_account or node.account,
+    )
+
+
+def node_cap_refusal(node: Node, sid: str, live: Sequence[str] | None) -> str | None:
+    """Why ``node`` takes no new session: it already runs ``maxChats`` of
+    them. None when there is no cap, ``sid`` is already one of them (an
+    attach is not a new chat), or the node could not be asked (``live`` None:
+    the bring-up itself reports an unreachable node)."""
+    if node.max_chats is None or live is None or sid in live:
+        return None
+    if len(live) < node.max_chats:
+        return None
+    return (
+        f"@{node.nick} already runs {len(live)} chat(s), its cap"
+        f" (settings.nodes.{node.nick}.maxChats = {node.max_chats}); bring one"
+        " home with `magent move <chat> --to local`, or raise the cap"
     )
 
 
@@ -3128,10 +3179,11 @@ def bring_up_node_project(
     allow_dirty: bool = False,
     window: bool = False,
     resume_id: str | None = None,
+    chat_files: Sequence[Path] = (),
 ) -> NodeBringUpOutcome:
     """Bring ``proj`` up on its node. ``resume_id`` names the conversation to
-    resume (only G's ``recall --to`` passes one, after shipping that
-    conversation to the node -- DECISION-23); None lets the NODE pick --
+    resume (G's ``recall --to`` and ``magent move`` pass one, after shipping
+    that conversation to the node -- DECISION-23); None lets the NODE pick --
     ``--continue`` over its own transcripts for this folder, else the tool's
     fresh form, so a fresh clone never starts a dead ``claude --continue``
     (DECISION-11c). Then: resolve the node (the map's placement for
@@ -3167,14 +3219,11 @@ def bring_up_node_project(
             placed=held.nick if held else None,
         )
         nick = node.nick
-        if _node_project_dir(config, proj) is None:
+        if _node_project_dir(config, proj) is None and window_resume_id(proj) is None:
             raise nodes.NodeConfigError(f"{proj.path}: not found on this PC")
+        # No repo: a chat (node_recipe). Nothing is cloned, so nothing below
+        # can refuse its tree.
         states = node_git_states(config, proj)
-        if not states:
-            raise nodes.NodeConfigError(
-                f"{proj.path}: no git repository; a node clones the project "
-                "from its origin"
-            )
         refusals = [
             text
             for state in states
@@ -3250,7 +3299,15 @@ def bring_up_node_project(
                     node=nick,
                     error=f"provisioning: {_node_error_text(exc)}",
                 )
-            recipe = node_recipe(config, proj, node, states)
+            recipe = node_recipe(config, proj, node, states, chat_files=chat_files)
+            # Asked only of a node that has a cap: no cap, no extra ssh call.
+            live = (
+                remote_mux.list_sessions(node) if node.max_chats is not None else None
+            )
+            full = node_cap_refusal(node, recipe.sid, live)
+            if full is not None:
+                log.info("node %s: refused %s: %s", nick, sid, full)
+                return NodeBringUpOutcome(ok=False, sid=sid, node=nick, error=full)
             # Spec section 13: a sync tick holds this same per-node lock for
             # its pull, across PROCESSES, which _bring_up_lock cannot reach.
             # DECISION-19: wait out one pull and no longer -- a node still

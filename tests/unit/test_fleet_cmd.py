@@ -914,17 +914,14 @@ class TestTheFleetCommandsKnowNodeSessions:
         assert result.exit_code == 2
         assert "live: caramel, api" in result.stderr
 
-    @pytest.mark.parametrize(
-        ("command", "args"), [("send", ["hello"]), ("model", ["opus"])]
-    )
-    def test_send_and_model_refuse_a_node_session_by_name(
-        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh, command, args
+    def test_model_refuses_a_node_session_by_name(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh
     ):
         fake = make_fake_psmux(tmp_path, live=["caramel"])
         monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
         self._node_state(monkeypatch, tmp_path, ts=time.time())
 
-        result = self._invoke(runner, tmp_config, tmp_path, command, "api", *args)
+        result = self._invoke(runner, tmp_config, tmp_path, "model", "api", "opus")
 
         assert result.exit_code == 2
         assert "api runs on node second" in result.stderr
@@ -933,6 +930,111 @@ class TestTheFleetCommandsKnowNodeSessions:
         # Nothing was typed anywhere: not on the node, not into a local pane.
         assert fake_ssh.calls() == []
         assert not [c for c in fake.calls() if "send-keys" in c]
+
+    @pytest.fixture
+    def _node_drive(self, tmp_path, monkeypatch):
+        """No local psmux session, a live node session ``api``, and no waits."""
+        from magent import control
+
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=time.time())
+        for name in ("SEND_SETTLE_S", "REACT_S", "NODE_ENTER_SETTLE_S"):
+            monkeypatch.setattr(control, name, 0.0)
+        return fake
+
+    @staticmethod
+    def _node_keys(fake_ssh):
+        return [c.argv[-1] for c in fake_ssh.calls() if "send-keys" in c.argv[-1]]
+
+    def test_send_types_into_the_node_pane_over_ssh(
+        self, runner, tmp_config, tmp_path, fake_ssh, _node_drive
+    ):
+        fake_ssh.set_reply(
+            "capture-pane", stdout=f"done.\n{CARET} \nFable {MID} high\n"
+        )
+
+        result = self._invoke(
+            runner, tmp_config, tmp_path, "send", "api", "Refactor the parser"
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "sent to api" in result.stdout
+        typed, enter = self._node_keys(fake_ssh)
+        assert "send-keys -l -t =api: -- " in typed
+        assert "Refactor the parser" in typed
+        assert enter.endswith("send-keys -t =api: Enter'")
+        assert not [c for c in _node_drive.calls() if "send-keys" in c]
+
+    def test_interrupt_presses_escape_on_the_node(
+        self, runner, tmp_config, tmp_path, fake_ssh, _node_drive
+    ):
+        fake_ssh.set_reply(
+            "capture-pane", stdout=f"done.\n{CARET} \nFable {MID} high\n"
+        )
+
+        result = self._invoke(runner, tmp_config, tmp_path, "interrupt", "api")
+
+        assert result.exit_code == 0, result.output
+        (escape,) = self._node_keys(fake_ssh)
+        assert escape.endswith("send-keys -t =api: Escape'")
+
+    def test_choose_types_the_digit_only_into_a_dialog(
+        self, runner, tmp_config, tmp_path, fake_ssh, _node_drive
+    ):
+        dialog = f"Proceed?\n{CARET} 1. Yes\n  2. No\nFable {MID} high\n"
+        fake_ssh.set_reply("capture-pane", stdout=dialog)
+
+        result = self._invoke(runner, tmp_config, tmp_path, "choose", "api", "2")
+
+        # The fake pane never changes, so the dialog is "still showing" (4):
+        # the digit went in once, literally, with no Enter.
+        assert result.exit_code == 4, result.output
+        (digit,) = self._node_keys(fake_ssh)
+        assert "send-keys -l -t =api: -- 2" in digit
+        assert "Enter" not in digit
+
+    def test_choose_outside_a_dialog_types_nothing_on_the_node(
+        self, runner, tmp_config, tmp_path, fake_ssh, _node_drive
+    ):
+        fake_ssh.set_reply(
+            "capture-pane", stdout=f"done.\n{CARET} \nFable {MID} high\n"
+        )
+
+        result = self._invoke(runner, tmp_config, tmp_path, "choose", "api", "1")
+
+        assert result.exit_code == 2
+        assert "not showing a dialog" in result.stderr
+        assert self._node_keys(fake_ssh) == []
+
+    @pytest.mark.parametrize(
+        "args",
+        [["send", "api", "hello there"], ["choose", "api", "1"], ["interrupt", "api"]],
+    )
+    def test_a_stale_node_session_is_not_typed_into(
+        self, runner, tmp_config, tmp_path, monkeypatch, fake_ssh, args
+    ):
+        fake = make_fake_psmux(tmp_path, live=[])
+        monkeypatch.setattr("magent.psmux.find_psmux", lambda: fake.path)
+        self._node_state(monkeypatch, tmp_path, ts=0.0)
+
+        result = self._invoke(runner, tmp_config, tmp_path, *args)
+
+        assert result.exit_code == 2
+        assert "api is stale on node second" in result.stderr
+        assert fake_ssh.calls() == []
+
+    def test_a_node_that_does_not_take_the_send_is_exit_3(
+        self, runner, tmp_config, tmp_path, fake_ssh, _node_drive
+    ):
+        fake_ssh.set_reply("send-keys", stderr="ssh: connect refused", rc=255)
+
+        result = self._invoke(
+            runner, tmp_config, tmp_path, "send", "api", "hello there"
+        )
+
+        assert result.exit_code == 3
+        assert "could not type into api on node second" in result.stderr
 
 
 class _BusyMap:

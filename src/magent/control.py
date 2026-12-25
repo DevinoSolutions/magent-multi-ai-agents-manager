@@ -6,6 +6,10 @@ EXACT psmux socket id (fuzzy resolution stays in the CLI shells), returns a
 frozen dataclass, and refuses by raising ``ControlError`` -- it never exits,
 prints or prompts (MD001, CLAUDE.md "subsystems return data").
 
+``send``, ``choose`` and ``interrupt`` also drive a LIVE pool-node session, typed
+over ssh into the node's tmux pane (``remote_mux``); ``set_model`` still refuses
+one. A cloud pane is refused by every verb.
+
 A leaf over ``fleet``, ``fleetview``, ``psmux`` and ``launch``; never imports
 the cli package (LS-A-001).
 """
@@ -26,11 +30,20 @@ from magent.wire import WireError
 
 if TYPE_CHECKING:
     from magent.config import MagentConfig
+    from magent.nodes import Node
 
 # How long a pane gets to react before it is re-read (choose / interrupt).
 REACT_S = 1.0
 # How long a pasted prompt gets before the input line is checked (send).
 SEND_SETTLE_S = 1.5
+# The beat between a node pane's pasted text and its Enter: the same 0.3s
+# ``fleet.paste_and_enter`` leaves between the two psmux calls, because the
+# paste and the Enter are two calls on purpose and a prompt must not take the
+# Enter as a newline inside itself.
+NODE_ENTER_SETTLE_S = 0.3
+# How often a node pane is re-read while a send waits for it to go idle. Each
+# read is an ssh call, so no tighter than ``fleet.wait_for_idle``'s poll.
+NODE_IDLE_POLL_S = 2.0
 # How long a model switch gets before the footer is re-read.
 MODEL_SETTLE_S = 1.0
 # The longest wait a caller may ask ``send`` for. A bound, not a default:
@@ -263,7 +276,11 @@ def _writable(config_path: str | None, session: str) -> str:
     """The psmux binary, once ``session`` is proven a live LOCAL session.
     Node and cloud sessions are refused with ``conflict`` (they are driven
     elsewhere); a configured session that is not running is ``not_found``."""
-    row = _row(config_path, session)
+    return _local_binary(_row(config_path, session), session)
+
+
+def _local_binary(row: fleetview.SessionRow, session: str) -> str:
+    """``_writable``'s verdict on an already-read ``row``."""
     if row.node is not None:
         if node_is_cloud(row.node):
             raise cloud_conflict(session)
@@ -280,6 +297,101 @@ def _writable(config_path: str | None, session: str) -> str:
             "not_found", f"{session} is not running", {"reason": "not_live"}
         )
     return binary
+
+
+@dataclass(frozen=True)
+class _NodePane:
+    """A LIVE node session's pane, driven over ssh through ``remote_mux``:
+    the three things a verb does to a pane (type text, press a key, read it).
+    ``remote_mux`` is imported in-body (it pulls in ssh), so the module stays
+    cheap to import and a test fakes the three functions on ``remote_mux``."""
+
+    session: str
+    nick: str
+    node: Node
+
+    def type(self, text: str) -> bool:
+        from magent import remote_mux  # in-body: nodes pull in ssh
+
+        return remote_mux.send_text(self.node, self.session, text)
+
+    def press(self, key: str) -> bool:
+        from magent import remote_mux  # in-body: nodes pull in ssh
+
+        return remote_mux.send_keys(self.node, self.session, [key])
+
+    def read(self) -> str | None:
+        """The pane's text, or None when the node did not answer."""
+        from magent import remote_mux  # in-body: nodes pull in ssh
+
+        return remote_mux.capture_pane(self.node, self.session)
+
+
+def _target(config_path: str | None, session: str) -> str | _NodePane:
+    """What a verb that types into a pane drives: the psmux binary for a live
+    LOCAL session (``_writable``'s answer, unchanged), or a ``_NodePane`` for a
+    LIVE node session. A node session the last pull saw stale or dead is
+    ``not_found`` without dialling (``read_pane``'s wording); a cloud pane is
+    ``cloud_conflict`` as ever."""
+    row = _row(config_path, session)
+    if row.node is None or node_is_cloud(row.node):
+        return _local_binary(row, session)
+    if row.node_state != "live":
+        state = row.node_state or "unknown"
+        raise ControlError(
+            "not_found",
+            f"{session} is {state} on node {row.node}",
+            {"reason": f"node_{state}"},
+        )
+    node = _node_for(_typed(config_path), row)
+    return _NodePane(session, row.node, node)
+
+
+def _node_state(pane: _NodePane, *, delivered: bool = False) -> str:
+    """``_pane_state`` for a node pane: a read that fails is a ``timeout``
+    refusal, never a made-up state."""
+    text = pane.read()
+    if text is None:
+        raise ControlError(
+            "timeout",
+            f"{pane.session}'s pane on node {pane.nick} did not answer in time",
+            {"reason": "pane_timeout", "delivered": delivered},
+        )
+    return fleet.classify_state(text)
+
+
+def _node_send_failed(pane: _NodePane) -> ControlError:
+    """The refusal for a node keystroke tmux did not take. ssh cannot tell a
+    session that ended from a node that did not answer, so this is never
+    ``not_found`` (which would point a client at ``start``)."""
+    return ControlError(
+        "unavailable",
+        f"could not type into {pane.session} on node {pane.nick}",
+        {"reason": "node_send"},
+    )
+
+
+def _node_paste_and_enter(pane: _NodePane, text: str) -> bool:
+    """``fleet.paste_and_enter`` on a node pane: the flattened text typed
+    literally, a beat, then Enter as its own call. True only if both landed."""
+    flat = fleet.flatten(text)
+    if not flat or not pane.type(flat):
+        return False
+    time.sleep(NODE_ENTER_SETTLE_S)
+    return pane.press("Enter")
+
+
+def _node_wait_idle(pane: _NodePane, deadline: float, *, settle: float = 0.0) -> bool:
+    """``fleet.wait_for_idle`` on a node pane. A read that fails is not idle."""
+    if settle > 0:
+        time.sleep(settle)
+    while time.monotonic() < deadline:
+        text = pane.read()
+        if text is not None and fleet.classify_state(text) == "idle":
+            return True
+        time.sleep(NODE_IDLE_POLL_S)
+    text = pane.read()
+    return text is not None and fleet.classify_state(text) == "idle"
 
 
 def _pane_state(session: str, binary: str, *, delivered: bool = False) -> str:
@@ -349,7 +461,12 @@ def send(
     if not text.strip() and not compact:
         raise ControlError("invalid_request", "no prompt text")
     timeout_s = _valid_timeout(timeout_s)
-    binary = _writable(config_path, session)
+    target = _target(config_path, session)
+    if isinstance(target, _NodePane):
+        return _node_send(
+            target, text, wait_idle=wait_idle, compact=compact, timeout_s=timeout_s
+        )
+    binary = target
     deadline = time.monotonic() + timeout_s
     not_idle = (
         f"{session} still busy after /compact; prompt not sent"
@@ -424,6 +541,69 @@ def _paste_and_read_back(
             raise ControlError("timeout", not_idle, {"reason": "not_idle"})
 
 
+def _node_send(
+    pane: _NodePane,
+    text: str,
+    *,
+    wait_idle: bool,
+    compact: bool,
+    timeout_s: float,
+) -> SendResult:
+    """``send`` on a live node session: the same choreography over ssh --
+    ``/compact`` first and an idle wait when asked, the text typed literally
+    and Enter pressed on its own, a settle, then a read-back -- with the
+    same refusals. Newlines are flattened, as the local paste does."""
+    session = pane.session
+    if "\0" in text:
+        raise ControlError("invalid_request", "prompt text cannot contain NUL")
+    deadline = time.monotonic() + timeout_s
+    not_idle = (
+        f"{session} still busy after /compact; prompt not sent"
+        if compact
+        else f"{session} did not go idle within {timeout_s:g}s"
+    )
+    if compact:
+        with _keys_lock(session):
+            compacted = _node_paste_and_enter(pane, "/compact")
+        if not compacted:
+            raise _node_send_failed(pane)
+        idle = _node_wait_idle(pane, deadline, settle=fleet.COMMAND_SETTLE_S)
+        if not text.strip():
+            return SendResult(session, idle, _node_state(pane, delivered=True))
+        if not idle:
+            raise ControlError("timeout", not_idle, {"reason": "not_idle"})
+    elif wait_idle and not _node_wait_idle(pane, deadline):
+        raise ControlError("timeout", not_idle, {"reason": "not_idle"})
+    seen = _node_paste_and_read_back(
+        pane,
+        text,
+        deadline=deadline if compact or wait_idle else None,
+        not_idle=not_idle,
+    )
+    if seen is None:
+        return SendResult(session, False, fleet.TIMEOUT_STATE)
+    return SendResult(
+        session, not fleet.looks_unsent(seen, text), fleet.classify_state(seen)
+    )
+
+
+def _node_paste_and_read_back(
+    pane: _NodePane, text: str, *, deadline: float | None, not_idle: str
+) -> str | None:
+    """``_paste_and_read_back`` on a node pane: the paste, Enter, settle and
+    read-back as one hold of the session's lock, the pane re-checked idle
+    under it first when a ``deadline`` is given. None = the read-back failed."""
+    while True:
+        with _keys_lock(pane.session):
+            if deadline is None or _node_state(pane) == "idle":
+                if not _node_paste_and_enter(pane, text):
+                    raise _node_send_failed(pane)
+                time.sleep(SEND_SETTLE_S)
+                return pane.read()
+        if time.monotonic() >= deadline or not _node_wait_idle(pane, deadline):
+            raise ControlError("timeout", not_idle, {"reason": "not_idle"})
+
+
 def choose(config_path: str | None, session: str, option: int) -> ChooseResult:
     """Pick numbered option ``option`` (1-9) of the dialog on screen: the
     digit is pressed alone (no Enter -- Claude Code's menus act on the digit),
@@ -433,7 +613,10 @@ def choose(config_path: str | None, session: str, option: int) -> ChooseResult:
     (see ``_KEYS_LOCKS``)."""
     if not 1 <= option <= CHOOSE_MAX:
         raise ControlError("invalid_request", f"option must be 1-{CHOOSE_MAX}")
-    binary = _writable(config_path, session)
+    target = _target(config_path, session)
+    if isinstance(target, _NodePane):
+        return _node_choose(target, option)
+    binary = target
     with _keys_lock(session):
         before = _pane_state(session, binary)
         if before != "dialog":
@@ -452,10 +635,38 @@ def choose(config_path: str | None, session: str, option: int) -> ChooseResult:
     return ChooseResult(session, option, after != "dialog", after)
 
 
+def _node_choose(pane: _NodePane, option: int) -> ChooseResult:
+    """``choose`` on a live node session: the same dialog check, the digit
+    typed alone (a literal, no Enter) and the read-back, as one hold of the
+    session's lock."""
+    session = pane.session
+    with _keys_lock(session):
+        before = _node_state(pane)
+        if before != "dialog":
+            raise ControlError(
+                "conflict",
+                f"{session} is not showing a dialog (pane is {before})",
+                {"reason": "not_in_dialog", "pane_state": before},
+            )
+        if not pane.type(str(option)):
+            raise _node_send_failed(pane)
+        time.sleep(REACT_S)
+        after = _node_state(pane, delivered=True)
+    return ChooseResult(session, option, after != "dialog", after)
+
+
 def interrupt(config_path: str | None, session: str) -> InterruptResult:
     """Press Escape in the pane -- Claude Code's interrupt for a running
     turn -- and report the pane state a moment later."""
-    binary = _writable(config_path, session)
+    target = _target(config_path, session)
+    if isinstance(target, _NodePane):
+        with _keys_lock(session):
+            pressed = target.press("Escape")
+        if not pressed:
+            raise _node_send_failed(target)
+        time.sleep(REACT_S)
+        return InterruptResult(session, "Escape", _node_state(target, delivered=True))
+    binary = target
     with _keys_lock(session):
         pressed = psmux.send_key(session, "Escape", psmux=binary)
     if not pressed:
@@ -544,20 +755,28 @@ def node_pane(cfg: MagentConfig, row: fleetview.SessionRow) -> str:
     """``row``'s pane read on its node (one bounded ssh capture), with the
     typed config a caller already holds -- the event poller's, which must
     not load one per tick."""
-    from magent import env, nodes, remote_mux  # in-body: nodes pulls in ssh
+    from magent import remote_mux  # in-body: nodes pulls in ssh
 
-    if row.node is None:
-        raise ControlError("not_found", f"{row.session} is placed on no node")
-    try:
-        node = nodes.node_for_nick(cfg, row.node, local_user=env.local_username())
-    except nodes.NodeConfigError as exc:
-        raise ControlError("unavailable", str(exc)) from exc
+    node = _node_for(cfg, row)
     pane = remote_mux.capture_pane(node, row.session)
     if pane is None:
         raise ControlError(
             "unavailable", f"could not read {row.session}'s pane on node {row.node}"
         )
     return pane
+
+
+def _node_for(cfg: MagentConfig, row: fleetview.SessionRow) -> Node:
+    """The configured ``Node`` ``row`` runs on (``unavailable`` when the
+    config no longer describes it)."""
+    from magent import env, nodes  # in-body: nodes pulls in ssh
+
+    if row.node is None:
+        raise ControlError("not_found", f"{row.session} is placed on no node")
+    try:
+        return nodes.node_for_nick(cfg, row.node, local_user=env.local_username())
+    except nodes.NodeConfigError as exc:
+        raise ControlError("unavailable", str(exc)) from exc
 
 
 def _typed(config_path: str | None) -> MagentConfig:

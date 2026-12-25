@@ -92,6 +92,11 @@ class Node:
     host: str
     user: str
     root: str
+    # The aswap account every chat here runs as (None: the node's Claude
+    # subscription token), and the most sessions magent starts here (None: no
+    # cap). Defaulted, so every construction that predates them compiles.
+    account: str | None = None
+    max_chats: int | None = None
 
     @property
     def target(self) -> str:
@@ -153,6 +158,9 @@ class Recipe:
     tool: str = ""
     command: str = ""
     fresh_command: str | None = None
+    # The aswap account the session runs as (the project's ``nodeAccount``,
+    # else the node's ``account``); None runs the node's subscription token.
+    account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1935,7 +1943,14 @@ def node_for_nick(
             f"settings.nodes.{nick}: magent is running as root and would run "
             'sessions as root on the node; write "user": "root" to mean it (D4)'
         )
-    return Node(nick=nick, host=entry.host, user=user, root=entry.root)
+    return Node(
+        nick=nick,
+        host=entry.host,
+        user=user,
+        root=entry.root,
+        account=entry.account,
+        max_chats=entry.max_chats,
+    )
 
 
 def resolve(
@@ -2994,6 +3009,153 @@ def recipe_for(
         memory_dir=memory if has_memory else None,
         remote_root=remote_root,
         warnings=(*repo_warnings, *push_warned, *memory_warned),
+        local_root=root,
+    )
+
+
+# What a chat folder never ships: dependency trees, build output and caches a
+# node rebuilds, and git's own store (a repo travels as a clone, never a copy).
+CHAT_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".next",
+        ".turbo",
+        ".cache",
+        ".venv",
+        "venv",
+        "node_modules",
+        "dist",
+        "build",
+        "__pycache__",
+        "graphify-out",
+    }
+)
+CHAT_FILE_MAX_BYTES = 16 * 1024 * 1024
+CHAT_TOTAL_MAX_BYTES = 40 * 1024 * 1024
+_CHAT_SECRET_SUFFIXES = (".cred", ".credentials.json", ".pem", ".key")
+
+
+# Windows reparse tags that make a directory a LINK to somewhere else: a
+# symlink and a junction (mount point). ``os.path.islink`` is False for a
+# junction, and ``os.path.isjunction`` is 3.12+. Other reparse points (a
+# OneDrive folder is one) are ordinary folders and are walked.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def _is_dir_link(path: str) -> bool:
+    """True when ``path`` is a symlink or a Windows junction -- a folder whose
+    files live outside the tree being walked. Unreadable counts as a link:
+    what cannot be examined is not descended."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return getattr(info, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def chat_folder_files(project_dir: Path) -> tuple[tuple[Path, ...], tuple[str, ...]]:
+    """The files of a folder that is NOT a git repo, for ``magent move``: every
+    regular file under it except ``CHAT_SKIP_DIRS`` (dependency and tool
+    folders, left out without a word), linked folders (symlinks and Windows
+    junctions, never descended), credential-shaped names, a file over
+    ``CHAT_FILE_MAX_BYTES`` and whatever would take the whole past
+    ``CHAT_TOTAL_MAX_BYTES``. Linked folders, credential files and files left
+    out for size are each one warning with a count. Paths are under the
+    RESOLVED folder, sorted. Raises OSError when the folder cannot be walked."""
+    root = _resolved(project_dir)
+    found: list[Path] = []
+    big = secret = over = linked = 0
+    total = 0
+
+    def _raise(err: OSError) -> None:
+        raise err
+
+    for here, dirs, names in os.walk(root, onerror=_raise):
+        keep: list[str] = []
+        for d in sorted(dirs):
+            if d in CHAT_SKIP_DIRS:
+                continue
+            if _is_dir_link(os.path.join(here, d)):
+                linked += 1
+                continue
+            keep.append(d)
+        dirs[:] = keep
+        for name in sorted(names):
+            path = Path(here) / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if name.lower().endswith(_CHAT_SECRET_SUFFIXES):
+                secret += 1
+            elif info.st_size > CHAT_FILE_MAX_BYTES:
+                big += 1
+            elif total + info.st_size > CHAT_TOTAL_MAX_BYTES:
+                over += 1
+            else:
+                total += info.st_size
+                found.append(path)
+    warnings = [
+        text
+        for count, text in (
+            (big, f"file(s) over {CHAT_FILE_MAX_BYTES // 2**20} MB not copied"),
+            (secret, "credential file(s) (.cred, .key, .pem) not copied"),
+            (linked, "linked folder(s) (symlink or junction) not followed"),
+            (
+                over,
+                f"file(s) past the {CHAT_TOTAL_MAX_BYTES // 2**20} MB total not copied",
+            ),
+        )
+        if count
+        for text in (f"{count} {text}",)
+    ]
+    return tuple(sorted(found, key=str)), tuple(warnings)
+
+
+def chat_recipe(
+    proj: ProjectConfig,
+    node: Node,
+    *,
+    home: Path,
+    project_dir: Path | None,
+    files: Sequence[Path] = (),
+) -> Recipe:
+    """The recipe of a project with NO git repo -- a chat: a folder of notes,
+    or a conversation whose folder is not on this PC at all. Nothing is cloned;
+    the node folder is ``<root>/<folder name>`` (the project's name when there
+    is no folder) and ``files`` -- ``chat_folder_files``, passed by ``magent
+    move`` only -- land in it. A plain bring-up passes none, so files the chat
+    wrote on the node are never overwritten from here. Raises NodeConfigError
+    for a name that cannot be a node folder."""
+    project = project_name(proj)
+    sid = session_name(project)
+    remote_root = remote_root_for(node, project_dir or Path(sid))
+    memory_dir: Path | None = None
+    warned: tuple[str, ...] = ()
+    root: Path | None = None
+    if project_dir is not None:
+        root = _resolved(project_dir)
+        memory = (
+            home
+            / ".claude"
+            / "projects"
+            / encoded_project_dir(str(project_dir))
+            / "memory"
+        )
+        has_memory, warned = _memory_state(memory)
+        memory_dir = memory if has_memory else None
+    return Recipe(
+        project=project,
+        sid=sid,
+        repos=(),
+        push_files=tuple(files),
+        memory_dir=memory_dir,
+        remote_root=remote_root,
+        warnings=warned,
         local_root=root,
     )
 

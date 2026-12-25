@@ -416,3 +416,292 @@ def test_the_nick_rule_is_config_loads():
     from magent import config
 
     assert node_onboard.NICK_RE.pattern == config._NODE_NICK_RE.pattern
+
+
+class TestNodeAddNoSetup:
+    def _add(self, runner, cfg, *args):
+        return _run(runner, cfg, "add", *args)
+
+    def test_it_records_the_node_and_runs_nothing_remote(
+        self, runner, tmp_path, fake_ssh
+    ):
+        cfg = _write(tmp_path / "magent.config.json", {"projects": []})
+        result = self._add(
+            runner,
+            cfg,
+            "box-second",
+            "--user",
+            "demo",
+            "--no-setup",
+            "--account",
+            "7",
+            "--max-chats",
+            "3",
+            "--json",
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            "ok": True,
+            "data": {
+                "nick": "second",
+                "config": str(cfg),
+                "next": "magent node check second",
+            },
+        }
+        assert fake_ssh.calls() == []
+        written = _pool(cfg)["second"]
+        assert isinstance(written, dict)
+        assert written["host"] == "box-second"
+        assert written["user"] == "demo"
+        assert written["account"] == "7"
+        assert written["maxChats"] == 3
+
+    def test_the_plain_output_says_it_was_not_set_up_and_what_is_next(
+        self, runner, tmp_path, fake_ssh
+    ):
+        cfg = _write(tmp_path / "magent.config.json", {"projects": []})
+        result = self._add(runner, cfg, "box-second", "--user", "demo", "--no-setup")
+        assert result.exit_code == 0, result.output
+        assert "not set up" in result.output
+        assert "Next: magent node check second" in result.output
+        assert fake_ssh.calls() == []
+
+    def test_an_account_and_cap_are_optional(self, runner, tmp_path, fake_ssh):
+        cfg = _write(tmp_path / "magent.config.json", {"projects": []})
+        self._add(runner, cfg, "box-second", "--user", "demo", "--no-setup")
+        written = _pool(cfg)["second"]
+        assert isinstance(written, dict)
+        assert "account" not in written
+        assert "maxChats" not in written
+
+    def test_a_bad_account_is_refused_and_nothing_is_written(
+        self, runner, tmp_path, fake_ssh
+    ):
+        cfg = _write(tmp_path / "magent.config.json", {"projects": []})
+        before = cfg.read_bytes()
+        result = self._add(
+            runner,
+            cfg,
+            "box-second",
+            "--user",
+            "demo",
+            "--no-setup",
+            "--account",
+            "a b",
+        )
+        assert result.exit_code == 2
+        assert "account" in result.output
+        assert cfg.read_bytes() == before
+
+    def test_a_cap_below_one_is_refused(self, runner, tmp_path, fake_ssh):
+        cfg = _write(tmp_path / "magent.config.json", {"projects": []})
+        result = self._add(runner, cfg, "box-second", "--no-setup", "--max-chats", "0")
+        assert result.exit_code == 2
+
+    def test_json_without_no_setup_is_a_usage_error(self, runner, tmp_path, fake_ssh):
+        cfg = _write(tmp_path / "magent.config.json", {"projects": []})
+        before = cfg.read_bytes()
+        result = self._add(runner, cfg, "box-second", "--user", "demo", "--json")
+        assert result.exit_code == 2
+        assert "--no-setup" in result.output
+        assert cfg.read_bytes() == before
+        assert fake_ssh.calls() == []
+
+
+def _account_cfg(tmp_path, *, account=None, projects=None) -> Path:
+    node: dict[str, object] = {"host": "box-second", "user": "demo"}
+    if account is not None:
+        node["account"] = account
+    return _write(
+        tmp_path / "magent.config.json",
+        {"settings": {"nodes": {"second": node}}, "projects": projects or []},
+    )
+
+
+@pytest.fixture
+def account_state(monkeypatch):
+    """``remote_mux.account_check`` answers what the test sets; every
+    session call is recorded."""
+    from magent import launch, remote_mux
+
+    state: dict[str, object] = {
+        "check": remote_mux.AccountCheck("7", "ready", detail="2.1.358 (Claude Code)"),
+        "asked": [],
+        "killed": [],
+        "brought": [],
+        "live": [],
+        "up_ok": True,
+    }
+
+    def check(node, account):
+        state["asked"].append((node.nick, account))
+        return state["check"]
+
+    def bring_up(cfg, proj, **kwargs):
+        state["brought"].append(nodes.node_sid(proj))
+        return launch.NodeBringUpOutcome(
+            ok=bool(state["up_ok"]),
+            sid=nodes.node_sid(proj),
+            error=None if state["up_ok"] else "boom",
+        )
+
+    monkeypatch.setattr(remote_mux, "account_check", check)
+    monkeypatch.setattr(remote_mux, "list_sessions", lambda node: list(state["live"]))
+    monkeypatch.setattr(
+        remote_mux,
+        "kill_session",
+        lambda node, sid: state["killed"].append(sid) or True,
+    )
+    monkeypatch.setattr(launch, "bring_up_node_project", bring_up)
+    return state
+
+
+class TestNodeAccount:
+    def test_it_prints_the_current_account(self, runner, tmp_path, account_state):
+        cfg = _account_cfg(tmp_path, account="7")
+        result = _run(runner, cfg, "account", "second")
+        assert result.exit_code == 0
+        assert "@second: 7" in result.output
+        assert account_state["asked"] == []
+
+    def test_it_says_when_there_is_none(self, runner, tmp_path, account_state):
+        cfg = _account_cfg(tmp_path)
+        result = _run(runner, cfg, "account", "second", "--json")
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == {
+            "ok": True,
+            "data": {"nick": "second", "account": None},
+        }
+
+    def test_an_unknown_node_is_exit_2_with_the_list_command(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(tmp_path)
+        result = _run(runner, cfg, "account", "ghost", "7", "--json")
+        assert result.exit_code == 2
+        error = json.loads(result.stdout)["error"]
+        assert error["code"] == "not_found"
+        assert error["details"]["next"] == "magent node list"
+
+    def test_a_ready_account_is_written(self, runner, tmp_path, account_state):
+        cfg = _account_cfg(tmp_path)
+        result = _run(runner, cfg, "account", "second", "7", "--json")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            "ok": True,
+            "data": {
+                "nick": "second",
+                "account": "7",
+                "restarted": [],
+            },
+        }
+        assert account_state["asked"] == [("second", "7")]
+        assert _pool(cfg)["second"]["account"] == "7"
+
+    def test_the_plain_output_says_running_chats_keep_the_old_account(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(tmp_path)
+        result = _run(runner, cfg, "account", "second", "7")
+        assert result.exit_code == 0
+        assert "account 7" in result.output
+        assert "--restart" in result.output
+
+    def test_an_account_the_node_cannot_start_is_refused_and_not_written(
+        self, runner, tmp_path, account_state
+    ):
+        from magent import remote_mux
+
+        fix = "ssh -t demo@box-second aswap login 9"
+        account_state["check"] = remote_mux.AccountCheck(
+            "9", "no-account", detail="no account 9", fix=fix
+        )
+        cfg = _account_cfg(tmp_path)
+        before = cfg.read_bytes()
+        result = _run(runner, cfg, "account", "second", "9", "--json")
+        assert result.exit_code == 1
+        error = json.loads(result.stdout)["error"]
+        assert error["code"] == "unavailable"
+        assert error["details"] == {"next": fix, "reason": "account_no-account"}
+        assert cfg.read_bytes() == before
+
+    def test_the_plain_refusal_names_the_login_and_says_nothing_was_written(
+        self, runner, tmp_path, account_state
+    ):
+        from magent import remote_mux
+
+        fix = "ssh -t demo@box-second aswap login 9"
+        account_state["check"] = remote_mux.AccountCheck(
+            "9", "no-aswap", detail="aswap is not on the PATH", fix=fix
+        )
+        cfg = _account_cfg(tmp_path)
+        result = _run(runner, cfg, "account", "second", "9")
+        assert result.exit_code == 1
+        assert f"next: {fix}" in result.output
+        assert "nothing was written" in result.output
+
+    def test_a_malformed_account_is_a_usage_error_before_the_node_is_asked(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(tmp_path)
+        before = cfg.read_bytes()
+        result = _run(runner, cfg, "account", "second", "a b")
+        assert result.exit_code == 2
+        assert account_state["asked"] == []
+        assert cfg.read_bytes() == before
+
+    def test_clear_removes_it_without_asking_the_node(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(tmp_path, account="7")
+        result = _run(runner, cfg, "account", "second", "--clear", "--json")
+        assert result.exit_code == 0, result.output
+        assert "account" not in _pool(cfg)["second"]
+        assert json.loads(result.stdout)["data"]["account"] is None
+        assert account_state["asked"] == []
+
+    def test_an_account_and_clear_together_is_a_usage_error(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(tmp_path, account="7")
+        before = cfg.read_bytes()
+        result = _run(runner, cfg, "account", "second", "9", "--clear")
+        assert result.exit_code == 2
+        assert cfg.read_bytes() == before
+
+    def test_restart_restarts_only_the_chats_running_there(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(
+            tmp_path,
+            projects=[
+                {"path": "/work/api", "node": "second"},
+                {"path": "/work/web", "node": "second"},
+                {"path": "/work/local"},
+            ],
+        )
+        account_state["live"] = ["api", "local"]
+        result = _run(runner, cfg, "account", "second", "7", "--restart", "--json")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["data"]["restarted"] == ["api"]
+        assert account_state["killed"] == ["api"]
+        assert account_state["brought"] == ["api"]
+        assert _pool(cfg)["second"]["account"] == "7"
+
+    def test_a_restart_that_fails_is_exit_1_and_names_the_chat(
+        self, runner, tmp_path, account_state
+    ):
+        cfg = _account_cfg(tmp_path, projects=[{"path": "/work/api", "node": "second"}])
+        account_state["live"] = ["api"]
+        account_state["up_ok"] = False
+        result = _run(runner, cfg, "account", "second", "7", "--restart", "--json")
+        assert result.exit_code == 1
+        error = json.loads(result.stdout)["error"]
+        assert error["code"] == "unavailable"
+        assert "api" in error["message"]
+        assert error["details"] == {
+            "next": "magent up api",
+            "account": "7",
+            "restarted": [],
+            "failed": {"api": "boom"},
+        }

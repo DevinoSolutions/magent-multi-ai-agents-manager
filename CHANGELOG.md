@@ -5,6 +5,55 @@ All notable changes to magent are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.25.0] - 2026-12-25
+
+### Added
+
+- **`magent move <chat> --to <nick>` moves a chat to a node with its history,
+  and `--to local` brings it back.** Out: the local session is stopped, the
+  conversation is copied to the node and resumed there by id, the start-up
+  dialogs are answered (trust this folder, auto mode, a missing MCP server,
+  resume from summary), the chat is told in one message that it moved, and
+  `"node"` is written to the config. A chat that exits on the node right after
+  starting fails the move and leaves the config alone. Back: one last pull,
+  every working tree left on the node is listed with what is uncommitted or
+  not pushed (`--push` pushes), the session is stopped, the conversation is
+  installed on this PC and `"node"` is removed. `--dry-run`, `--force`,
+  `--no-window`, `--start`.
+- **A chat with no git repo can run on a node.** A plain folder is copied as
+  files (no `node_modules`, `.venv`, `.git`, key or credential files; 16 MB
+  per file, 40 MB in total), and a chat known only by its conversation (a
+  window command with `--resume <id>`) moves as the conversation alone. Until
+  now a node refused every project without a git origin.
+- **Node chats can run as an aswap account.** `settings.nodes.<nick>.account`
+  and a project's `nodeAccount` make the node start the chat with
+  `aswap run <account> --share-history -- ...` in place of the subscription
+  token. magent never signs in: when aswap or the account is missing, the
+  message names the command to run (`ssh -t <user>@<host> aswap login
+  <account>`). `magent node account <nick> <account> [--restart]` changes it
+  for a node and can restart the chats there.
+- **`send`, `choose` and `interrupt` reach a chat on a node.** They type into
+  its tmux pane over ssh; until now they refused a node session. `peek`
+  already read it.
+- **`magent node list` and `magent node check [<nick>]`.** `list` shows each
+  node's chats against its cap, load and free memory. `check` adds the
+  doctor's rows and whether the account can start, and every failing row
+  names the command that fixes it.
+- **`magent node add --no-setup --account A --max-chats N`** records a node
+  without the root set-up, for a machine that already has its tools.
+- **`settings.nodes.<nick>.maxChats`** caps the chats on a node; a bring-up or
+  a move past the cap is refused and names the node.
+- **`needsLocalBrowser`** on a project keeps it off nodes: the config refuses
+  it together with a `node`, and `magent move` refuses it.
+- **Every new command takes `--json`** (the `/api/v1` envelope) and asks no
+  questions; a refusal carries the next command in `error.details.next`.
+  README has a "Set up a node" section an agent can follow from start to end.
+
+### Changed
+
+- A node that has an `account` is no longer reported as having no Claude
+  token by `magent up`'s readiness check or `magent node check`.
+
 ## [3.24.2] - 2026-12-24
 
 ### Added
@@ -2496,6 +2545,7 @@ tool, every screen.
   notifications (`toast`) and QR rendering (`qr`). Sentry error reporting is
   env-gated via `MAGENT_SENTRY_DSN`.
 
+[3.25.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.24.2...v3.25.0
 [3.24.2]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.24.1...v3.24.2
 [3.24.1]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.24.0...v3.24.1
 [3.24.0]: https://github.com/DevinoSolutions/magent-multi-ai-agents-manager/compare/v3.23.0...v3.24.0
